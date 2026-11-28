@@ -442,10 +442,20 @@ def _date_scope(kind, supplied):
     return {}
 
 
-@login_required
+from tracker.mobile_auth import bearer_or_session_view
+
+
+def _share_manage_workspace(request):
+    header_ws = (request.headers.get('X-Learning-Workspace') or '').strip().lower()
+    if header_ws in ('drill', 'ei'):
+        return header_ws
+    return practice_site(request)
+
+
+@bearer_or_session_view
 @require_http_methods(['GET', 'POST'])
 def manage_learning_shares(request):
-    workspace = practice_site(request)
+    workspace = _share_manage_workspace(request)
     if workspace not in ('drill', 'ei'):
         raise Http404
     if request.method == 'GET':
@@ -504,10 +514,10 @@ def manage_learning_shares(request):
                   'scope': share.scope, 'include_notes': share.include_notes}, status=201)
 
 
-@login_required
+@bearer_or_session_view
 @require_http_methods(['DELETE'])
 def revoke_learning_share(request, share_id):
-    workspace = practice_site(request)
+    workspace = _share_manage_workspace(request)
     share = get_object_or_404(LearningShare, pk=share_id, owner=request.user, workspace=workspace)
     if share.revoked_at is None:
         share.revoked_at = timezone.now()

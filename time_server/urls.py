@@ -1,4 +1,13 @@
 from tracker.user_preferences import UserPreferencesView
+from tracker.mobile_api_views import (
+    MobileBootstrapView,
+    MobileLoginView,
+    MobileLogoutView,
+    MobileSessionListView,
+    MobileSessionRevokeView,
+    MobileWebHandoffExchangeView,
+    mobile_web_handoff_start,
+)
 from django.contrib import admin
 from django.urls import include, path, re_path
 from drill.learning_shares import public_learning_share
@@ -94,6 +103,13 @@ urlpatterns = [
     ),
     path('api/auth/session/', auth_session, name='auth_session'),
     path('api/auth/logout/', auth_logout, name='auth_logout'),
+    path('api/mobile/auth/login/', MobileLoginView.as_view(), name='mobile_auth_login'),
+    path('api/mobile/auth/web-handoff/', mobile_web_handoff_start, name='mobile_auth_web_handoff'),
+    path('api/mobile/auth/exchange/', MobileWebHandoffExchangeView.as_view(), name='mobile_auth_exchange'),
+    path('api/mobile/auth/logout/', MobileLogoutView.as_view(), name='mobile_auth_logout'),
+    path('api/mobile/auth/sessions/', MobileSessionListView.as_view(), name='mobile_auth_sessions'),
+    path('api/mobile/auth/sessions/<int:pk>/revoke/', MobileSessionRevokeView.as_view(), name='mobile_auth_session_revoke'),
+    path('api/mobile/bootstrap/', MobileBootstrapView.as_view(), name='mobile_bootstrap'),
     path('api/stress-test/probe/', StressTestProbeView.as_view(), name='stress_test_probe'),
     path('api/sessions/', SessionListCreateView.as_view(), name='session_list'),
     path('api/sessions/<int:pk>/', SessionDetailView.as_view(), name='session_detail'),

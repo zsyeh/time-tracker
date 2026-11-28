@@ -507,8 +507,20 @@ class SessionShareView(APIView):
                 session=session,
                 expires_at=serializer.validated_data.get('expires_at'),
             )
+        from django.conf import settings as django_settings
+
         payload = _share_payload(share)
-        payload['share_url'] = request.build_absolute_uri(f'/share/{raw_token}')
+        external_host = request.META.get('HTTP_X_TIME_TRACKER_EXTERNAL_HOST', '')
+        host_name = (request.get_host().partition(':')[0] or '').lower()
+        is_local_test = host_name in {'testserver', 'localhost', '127.0.0.1'}
+        if (
+            external_host in {'47.95.10.128', 'timer.47-95-10-128.sslip.io'}
+            or host_name in {'47.95.10.128', 'timer.47-95-10-128.sslip.io'}
+            or (request.META.get('HTTP_AUTHORIZATION', '').lower().startswith('bearer ') and not is_local_test)
+        ):
+            payload['share_url'] = f'{django_settings.DRILL_AUTH_ORIGIN.rstrip("/")}/share/{raw_token}'
+        else:
+            payload['share_url'] = request.build_absolute_uri(f'/share/{raw_token}')
         payload['warning'] = 'This URL is shown once because only its hash is stored.'
         return Response(payload, status=status.HTTP_201_CREATED)
 
@@ -780,6 +792,17 @@ class LearningIssueListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         return LearningIssue.objects.filter(user=self.request.user).select_related('study_session')
+
+    def create(self, request, *args, **kwargs):
+        from .mobile_auth import idempotency_lookup, idempotency_store
+
+        cached = idempotency_lookup(request, 'tracker-issue')
+        if cached is not None:
+            return Response(cached['data'], status=cached['status'])
+        response = super().create(request, *args, **kwargs)
+        if response.status_code == status.HTTP_201_CREATED:
+            idempotency_store(request, 'tracker-issue', response.status_code, response.data)
+        return response
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)

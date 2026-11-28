@@ -18,14 +18,25 @@ def public_share_url(request, workspace, raw_token, suffix=''):
     47 node.  Literal-IP and sslip.io URLs work in browsers, but are rejected by
     several link-preview/AI fetchers as private or unsafe dynamic-DNS targets.
     """
+    from django.conf import settings
+
     prefix = request.META.get('HTTP_X_FORWARDED_PREFIX', '').rstrip('/')
     external_host = request.META.get('HTTP_X_TIME_TRACKER_EXTERNAL_HOST', '')
+    host_name = (request.get_host().partition(':')[0] or '').lower()
+    explicit_ws = (request.headers.get('X-Learning-Workspace') or '').strip().lower()
     expected_prefix = f'/{workspace}'
-    if prefix == expected_prefix and external_host in {
-        '47.95.10.128', f'{workspace}.47-95-10-128.sslip.io',
-    }:
-        public_host = f'{workspace}.ehzsy.site'
-        return f'https://{quote(public_host, safe=".:-")}/share/{raw_token}{suffix}'
+    is_local_test = host_name in {'testserver', 'localhost', '127.0.0.1'}
+    use_canonical_domain = (
+        (prefix == expected_prefix and external_host in {
+            '47.95.10.128', f'{workspace}.47-95-10-128.sslip.io',
+        })
+        or external_host in {'47.95.10.128', 'timer.47-95-10-128.sslip.io', f'{workspace}.47-95-10-128.sslip.io'}
+        or host_name in {'47.95.10.128', 'timer.47-95-10-128.sslip.io', f'{workspace}.47-95-10-128.sslip.io'}
+        or (explicit_ws in {'drill', 'ei'} and not is_local_test)
+    )
+    if use_canonical_domain:
+        origin = (settings.EI_ORIGIN if workspace == 'ei' else settings.DRILL_ORIGIN).rstrip('/')
+        return f'{origin}/share/{raw_token}{suffix}'
     return request.build_absolute_uri(f'/share/{raw_token}{suffix}')
 
 

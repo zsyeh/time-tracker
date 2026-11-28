@@ -332,7 +332,9 @@ def patch_preferences(user, payload):
 
 
 class UserPreferencesView(APIView):
-    authentication_classes = [SessionAuthentication]
+    from .mobile_auth import MobileTokenAuthentication
+
+    authentication_classes = [SessionAuthentication, MobileTokenAuthentication]
     permission_classes = [IsAuthenticated]
     parser_classes = [JSONParser]
     http_method_names = ['get', 'patch', 'head', 'options']

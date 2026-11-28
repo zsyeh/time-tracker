@@ -730,3 +730,102 @@ class UserPreferences(models.Model):
     values = models.JSONField(default=dict)
     field_revisions = models.JSONField(default=dict)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class MobileAuthToken(models.Model):
+    """Hashed bearer token for native iOS/iPadOS clients.
+
+    Raw tokens are returned once on creation and never persisted in plaintext.
+    """
+
+    PLATFORM_CHOICES = [
+        ('ios', 'iOS'),
+        ('ipados', 'iPadOS'),
+    ]
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='mobile_auth_tokens',
+    )
+    token_digest = models.CharField(max_length=64, unique=True, db_index=True)
+    token_prefix = models.CharField(max_length=16, blank=True)
+    device_name = models.CharField(max_length=120, blank=True)
+    platform = models.CharField(max_length=24, choices=PLATFORM_CHOICES, default='ios')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('-created_at',)
+        indexes = [
+            models.Index(fields=('user', 'is_active'), name='mobile_tok_user_active_idx'),
+        ]
+
+    @staticmethod
+    def digest(raw_token):
+        return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
+
+    @classmethod
+    def issue(cls, *, user, device_name='', platform='ios', ttl_days=90):
+        clean_platform = platform if platform in {'ios', 'ipados'} else 'ios'
+        raw_token = f'los_{secrets.token_urlsafe(32)}'
+        now = timezone.now()
+        token = cls.objects.create(
+            user=user,
+            token_digest=cls.digest(raw_token),
+            token_prefix=raw_token[:12],
+            device_name=(device_name or '')[:120].strip(),
+            platform=clean_platform,
+            expires_at=now + datetime.timedelta(days=ttl_days),
+        )
+        return token, raw_token
+
+    @property
+    def usable(self):
+        return (
+            self.is_active
+            and self.revoked_at is None
+            and self.expires_at > timezone.now()
+        )
+
+    def revoke(self):
+        if self.is_active or self.revoked_at is None:
+            self.is_active = False
+            self.revoked_at = timezone.now()
+            self.save(update_fields=['is_active', 'revoked_at'])
+
+
+class MobileAuthHandoff(models.Model):
+    """Short-lived one-time code to exchange a Web/Passkey login for a mobile token."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='mobile_auth_handoffs',
+    )
+    code_digest = models.CharField(max_length=64, unique=True, db_index=True)
+    device_name = models.CharField(max_length=120, blank=True)
+    platform = models.CharField(max_length=24, default='ios')
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    @staticmethod
+    def digest(raw_code):
+        return hashlib.sha256(raw_code.encode('utf-8')).hexdigest()
+
+    @classmethod
+    def issue(cls, *, user, device_name='', platform='ios', ttl_seconds=120):
+        clean_platform = platform if platform in {'ios', 'ipados'} else 'ios'
+        raw_code = secrets.token_urlsafe(32)
+        handoff = cls.objects.create(
+            user=user,
+            code_digest=cls.digest(raw_code),
+            device_name=(device_name or '')[:120].strip(),
+            platform=clean_platform,
+            expires_at=timezone.now() + datetime.timedelta(seconds=ttl_seconds),
+        )
+        return handoff, raw_code

@@ -45,6 +45,12 @@ from .serializers import (
 
 
 def request_workspace(request):
+    headers = getattr(request, 'headers', None)
+    path = getattr(request, 'path', '') or ''
+    if headers and path.startswith('/api/drill/'):
+        header_ws = (headers.get('X-Learning-Workspace') or '').strip().lower()
+        if header_ws in ('drill', 'ei'):
+            return header_ws
     from .web_views import practice_site
     return practice_site(request) or 'drill'
 
@@ -1245,6 +1251,11 @@ class DrillErratumView(APIView):
         return paginator.get_paginated_response([self._payload(item) for item in page])
 
     def post(self, request):
+        from tracker.mobile_auth import idempotency_lookup, idempotency_store
+
+        cached = idempotency_lookup(request, f'drill-erratum:{request_workspace(request)}')
+        if cached is not None:
+            return Response(cached['data'], status=cached['status'])
         question_uuid = str(request.data.get('question_uuid', '')).strip()
         description = str(request.data.get('description', '')).strip()
         kind = str(request.data.get('kind', 'other')).strip()
@@ -1259,7 +1270,9 @@ class DrillErratumView(APIView):
         item = QuestionErratum.objects.create(
             question=question, reporter=request.user, kind=kind, description=description,
         )
-        return Response(self._payload(item), status=status.HTTP_201_CREATED)
+        payload = self._payload(item)
+        idempotency_store(request, f'drill-erratum:{request_workspace(request)}', status.HTTP_201_CREATED, payload)
+        return Response(payload, status=status.HTTP_201_CREATED)
 
     @staticmethod
     def _payload(item):
