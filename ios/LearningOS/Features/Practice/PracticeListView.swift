@@ -1,0 +1,364 @@
+import SwiftUI
+
+public struct PracticeFilterState: Equatable {
+    public var query: String = ""
+    public var documentId: Int? = nil
+    public var topicId: Int? = nil
+    public var status: String = "all" // all | unattempted | mastered | review | overdue
+    public var typeGroup: String = ""
+    public var examType: String = ""
+    public var sourceCategory: String = ""
+    public var onlyFavorite: Bool = false
+    public var onlyReviewLater: Bool = false
+    public var includeStructure: Bool = false
+    public var sort: String = "source" // source | relevance
+
+    public init() {}
+
+    public func toQueryItems(page: Int) -> [URLQueryItem] {
+        var items = [URLQueryItem(name: "page", value: String(page))]
+        if !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if let doc = documentId { items.append(URLQueryItem(name: "document", value: String(doc))) }
+        if let topic = topicId { items.append(URLQueryItem(name: "topic", value: String(topic))) }
+        if status != "all" { items.append(URLQueryItem(name: "status", value: status)) }
+        if !typeGroup.isEmpty { items.append(URLQueryItem(name: "type_group", value: typeGroup)) }
+        if !examType.isEmpty { items.append(URLQueryItem(name: "exam_type", value: examType)) }
+        if !sourceCategory.isEmpty { items.append(URLQueryItem(name: "source_category", value: sourceCategory)) }
+        if onlyFavorite { items.append(URLQueryItem(name: "favorite", value: "1")) }
+        if onlyReviewLater { items.append(URLQueryItem(name: "review_later", value: "1")) }
+        if includeStructure { items.append(URLQueryItem(name: "include_structure", value: "1")) }
+        if sort != "source" { items.append(URLQueryItem(name: "sort", value: sort)) }
+        return items
+    }
+
+    public var activeFilterCount: Int {
+        var c = 0
+        if documentId != nil { c += 1 }
+        if topicId != nil { c += 1 }
+        if status != "all" { c += 1 }
+        if !typeGroup.isEmpty { c += 1 }
+        if !examType.isEmpty { c += 1 }
+        if !sourceCategory.isEmpty { c += 1 }
+        if onlyFavorite { c += 1 }
+        if onlyReviewLater { c += 1 }
+        return c
+    }
+}
+
+public struct PracticeListView: View {
+    public let workspace: LearningWorkspace
+    @Bindable public var sessionStore: AppSessionStore
+
+    @State private var catalog: DrillCatalogResponse?
+    @State private var questions: [QuestionSummary] = []
+    @State private var suggestions: [SearchSuggestionItem] = []
+    @State private var filters = PracticeFilterState()
+    @State private var page: Int = 1
+    @State private var totalCount: Int = 0
+    @State private var hasMore: Bool = false
+    @State private var isLoading: Bool = false
+    @State private var showFilters: Bool = false
+    @State private var showPreview: Bool = false
+    @State private var errorMessage: String?
+
+    public init(workspace: LearningWorkspace, sessionStore: AppSessionStore, initialDocumentId: Int? = nil, initialStatus: String = "all") {
+        self.workspace = workspace
+        self.sessionStore = sessionStore
+        var f = PracticeFilterState()
+        f.documentId = initialDocumentId
+        f.status = initialStatus
+        self._filters = State(initialValue: f)
+    }
+
+    public var body: some View {
+        List {
+            Section {
+                OfflineStatusBanner()
+                    .listRowInsets(EdgeInsets())
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        quickFilterChip("全部", active: filters.status == "all") { filters.status = "all" }
+                        quickFilterChip("未做", active: filters.status == "unattempted") { filters.status = "unattempted" }
+                        quickFilterChip("逾期", active: filters.status == "overdue") { filters.status = "overdue" }
+                        quickFilterChip("待复习", active: filters.status == "review") { filters.status = "review" }
+                        quickFilterChip("已掌握", active: filters.status == "mastered") { filters.status = "mastered" }
+                        quickFilterChip("收藏", active: filters.onlyFavorite) { filters.onlyFavorite.toggle() }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                if !suggestions.isEmpty && !filters.query.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(suggestions) { sug in
+                                Button(sug.label) {
+                                    filters.query = sug.query ?? sug.label
+                                    suggestions = []
+                                    Task { await loadQuestions(reset: true) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.footnote)
+                }
+            }
+
+            Section("共 \(totalCount) 题（按需打开缓存）") {
+                if questions.isEmpty && isLoading {
+                    ProgressView("正在加载题单…").frame(maxWidth: .infinity)
+                } else if questions.isEmpty {
+                    ContentUnavailableView("无匹配题目", systemImage: "doc.text.magnifyingglass", description: Text("尝试调整筛选条件或下拉刷新"))
+                } else {
+                    ForEach(questions) { q in
+                        NavigationLink {
+                            QuestionWorkspaceView(
+                                workspace: workspace,
+                                questionUUID: q.uuid,
+                                sessionStore: sessionStore
+                            )
+                        } label: {
+                            questionRow(q)
+                        }
+                    }
+                    if hasMore {
+                        Button("加载下一页") {
+                            Task { await loadQuestions(reset: false) }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+        .searchable(text: $filters.query, prompt: workspace == .ei ? "搜索 892 题目、书目或考点" : "搜索数学题目、题号或章节")
+        .onSubmit(of: .search) { Task { await loadQuestions(reset: true) } }
+        .onChange(of: filters.query) { _, newVal in
+            Task { await fetchSuggestions(newVal) }
+        }
+        .onChange(of: filters.status) { _, _ in Task { await loadQuestions(reset: true) } }
+        .onChange(of: filters.onlyFavorite) { _, _ in Task { await loadQuestions(reset: true) } }
+        .navigationTitle(workspace == .ei ? "892 题库练习" : "数学题库练习")
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showPreview = true
+                } label: {
+                    Label("全局预览", systemImage: "rectangle.grid.1x2")
+                }
+
+                Button {
+                    showFilters = true
+                } label: {
+                    Label("筛选", systemImage: filters.activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }
+            }
+        }
+        .refreshable { await loadQuestions(reset: true) }
+        .task(id: workspace) {
+            await loadCatalog()
+            await loadQuestions(reset: true)
+        }
+        .sheet(isPresented: $showFilters) {
+            PracticeFilterSheet(filters: $filters, catalog: catalog, workspace: workspace) {
+                Task { await loadQuestions(reset: true) }
+            }
+        }
+        .sheet(isPresented: $showPreview) {
+            NavigationStack {
+                CollectionPreviewView(
+                    workspace: workspace,
+                    source: "practice",
+                    extraParams: filters.toQueryItems(page: 1).filter { $0.name != "page" },
+                    sessionStore: sessionStore
+                )
+            }
+        }
+    }
+
+    private func quickFilterChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(active ? Color.accentColor : Color.primary.opacity(0.07), in: Capsule())
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func questionRow(_ q: QuestionSummary) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(q.titleText)
+                    .font(.headline)
+                    .lineLimit(1)
+                if q.isFavorite == true {
+                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
+                }
+                if q.reviewLater == true {
+                    Image(systemName: "bookmark.fill").font(.caption2).foregroundStyle(.indigo)
+                }
+                Spacer()
+                QuestionStateBadge(state: q.resolvedState, overdue: q.reviewOverdue == true)
+            }
+            HStack(spacing: 6) {
+                if !q.documentName.isEmpty {
+                    Text(q.documentName).lineLimit(1)
+                }
+                if !q.topicName.isEmpty {
+                    Text("· \(q.topicName)").lineLimit(1)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if let excerpt = q.promptExcerpt, !excerpt.isEmpty {
+                Text(excerpt).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func loadCatalog() async {
+        let scope = "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+        if let cached = await SQLiteStore.shared.loadCodable(DrillCatalogResponse.self, scope: scope, key: "catalog") {
+            catalog = cached
+        }
+        if let fresh = try? await APIClient.shared.request(DrillCatalogResponse.self, path: "/api/drill/catalog/", workspace: workspace) {
+            catalog = fresh
+            await SQLiteStore.shared.saveCodable(fresh, scope: scope, key: "catalog")
+        }
+    }
+
+    private func loadQuestions(reset: Bool) async {
+        if reset { page = 1 } else { page += 1 }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        let scope = "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+        let queryItems = filters.toQueryItems(page: page)
+        let cacheKey = "qlist_\(queryItems.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))"
+
+        do {
+            let resp = try await APIClient.shared.request(
+                QuestionListResponse.self,
+                path: "/api/drill/questions/",
+                queryItems: queryItems,
+                workspace: workspace
+            )
+            totalCount = resp.count
+            hasMore = resp.next != nil
+            if reset { questions = resp.results } else { questions.append(contentsOf: resp.results) }
+            await SQLiteStore.shared.saveCodable(resp, scope: scope, key: cacheKey)
+        } catch APIError.offline {
+            if reset, let cached = await SQLiteStore.shared.loadCodable(QuestionListResponse.self, scope: scope, key: cacheKey) {
+                totalCount = cached.count
+                questions = cached.results
+                hasMore = false
+            } else {
+                errorMessage = "当前离线，仅展示已浏览缓存过的列表"
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func fetchSuggestions(_ q: String) async {
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { suggestions = []; return }
+        try? await Task.sleep(for: .milliseconds(250))
+        guard trimmed == filters.query.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        if let resp = try? await APIClient.shared.request(
+            SearchSuggestionsResponse.self,
+            path: "/api/drill/search/suggestions/",
+            queryItems: [URLQueryItem(name: "q", value: trimmed), URLQueryItem(name: "limit", value: "6")],
+            workspace: workspace
+        ) {
+            suggestions = resp.results
+        }
+    }
+}
+
+private struct PracticeFilterSheet: View {
+    @Binding var filters: PracticeFilterState
+    let catalog: DrillCatalogResponse?
+    let workspace: LearningWorkspace
+    let onApply: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("书目与章节") {
+                    Picker("书目", selection: $filters.documentId) {
+                        Text("全部书目").tag(Int?.none)
+                        ForEach(catalog?.documents ?? []) { doc in
+                            Text(doc.label).tag(Int?.some(doc.id))
+                        }
+                    }
+                    let matchingTopics = (catalog?.topics ?? []).filter { filters.documentId == nil || $0.documentId == filters.documentId }
+                    Picker("知识点 / 章节", selection: $filters.topicId) {
+                        Text("全部章节").tag(Int?.none)
+                        ForEach(matchingTopics.prefix(200)) { topic in
+                            Text(topic.label).tag(Int?.some(topic.id))
+                        }
+                    }
+                }
+
+                Section("题型与来源") {
+                    Picker("大类", selection: $filters.typeGroup) {
+                        Text("全部题型").tag("")
+                        Text("小题").tag("small")
+                        Text("大题").tag("large")
+                    }
+                    Picker("细分题型", selection: $filters.examType) {
+                        Text("不限").tag("")
+                        Text("选择题").tag("choice")
+                        Text("填空题").tag("fill")
+                        if workspace == .ei {
+                            Text("判断题").tag("judgment")
+                            Text("简答题").tag("short_answer")
+                        }
+                        Text("解答大题").tag("large")
+                    }
+                    Picker("排序", selection: $filters.sort) {
+                        Text("按教材顺序").tag("source")
+                        Text("按搜索相关度").tag("relevance")
+                    }
+                }
+
+                Section("状态标记") {
+                    Toggle("仅看收藏", isOn: $filters.onlyFavorite)
+                    Toggle("仅看稍后复习", isOn: $filters.onlyReviewLater)
+                    Toggle("包含结构大纲题", isOn: $filters.includeStructure)
+                }
+
+                Section {
+                    Button("重置全部筛选", role: .destructive) {
+                        filters = PracticeFilterState()
+                    }
+                }
+            }
+            .navigationTitle("高级筛选")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        onApply()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}

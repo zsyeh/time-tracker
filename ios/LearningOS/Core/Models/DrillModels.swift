@@ -1,0 +1,909 @@
+import Foundation
+
+// MARK: - Drill & EI Catalog, Questions & Assets
+
+public struct DrillCatalogResponse: Codable {
+    public let summary: CatalogSummary?
+    public let documents: [CatalogDocument]
+    public let topics: [CatalogTopic]
+}
+
+public struct CatalogSummary: Codable {
+    public let importedCount: Int?
+    public let practiceableCount: Int?
+    public let outlineCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case importedCount = "imported_count"
+        case practiceableCount = "practiceable_count"
+        case outlineCount = "outline_count"
+    }
+}
+
+public struct CatalogDocument: Codable, Identifiable, Hashable {
+    public let id: Int
+    public let title: String
+    public let displayTitle: String?
+    public let questionCount: Int?
+    public let workspace: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, workspace
+        case displayTitle = "display_title"
+        case questionCount = "question_count"
+    }
+
+    public var label: String { displayTitle?.isEmpty == false ? displayTitle! : title }
+}
+
+public struct CatalogTopic: Codable, Identifiable, Hashable {
+    public let id: Int
+    public let documentId: Int?
+    public let parentId: Int?
+    public let title: String
+    public let displayTitle: String?
+    public let level: Int?
+    public let questionCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, level
+        case documentId = "document_id"
+        case parentId = "parent_id"
+        case displayTitle = "display_title"
+        case questionCount = "question_count"
+    }
+
+    public var label: String { displayTitle?.isEmpty == false ? displayTitle! : title }
+}
+
+public struct QuestionAssetRef: Codable, Identifiable, Hashable {
+    public let id: Int
+    public let url: String
+    public let width: Int?
+    public let height: Int?
+    public let position: Int?
+    public let assetType: String?
+    public let sha256: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, url, width, height, position, sha256
+        case assetType = "asset_type"
+    }
+}
+
+public struct QuestionSummary: Codable, Identifiable, Hashable {
+    public var id: String { uuid }
+    public let uuid: String
+    public let displayLabel: String?
+    public let sourceLabel: String?
+    public let label: String?
+    public let document: String?
+    public let documentTitle: String?
+    public let documentId: Int?
+    public let topic: String?
+    public let topicTitle: String?
+    public let topicId: Int?
+    public let sourceCategory: String?
+    public let questionType: String?
+    public let typeGroup: String?
+    public let isPastExam: Bool?
+    public let examYear: Int?
+    public let latestResult: String?
+    public let state: String?
+    public let attemptCount: Int?
+    public let isFavorite: Bool?
+    public let reviewLater: Bool?
+    public let reviewOverdue: Bool?
+    public let hasAnswer: Bool?
+    public let savedNote: String?
+    public let promptExcerpt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, label, document, topic, state
+        case displayLabel = "display_label"
+        case sourceLabel = "source_label"
+        case documentTitle = "document_title"
+        case documentId = "document_id"
+        case topicTitle = "topic_title"
+        case topicId = "topic_id"
+        case sourceCategory = "source_category"
+        case questionType = "question_type"
+        case typeGroup = "type_group"
+        case isPastExam = "is_past_exam"
+        case examYear = "exam_year"
+        case latestResult = "latest_result"
+        case attemptCount = "attempt_count"
+        case isFavorite = "is_favorite"
+        case reviewLater = "review_later"
+        case reviewOverdue = "review_overdue"
+        case hasAnswer = "has_answer"
+        case savedNote = "saved_note"
+        case promptExcerpt = "prompt_excerpt"
+    }
+
+    public var titleText: String {
+        if let d = displayLabel, !d.isEmpty { return d }
+        if let l = label, !l.isEmpty { return l }
+        if let s = sourceLabel, !s.isEmpty { return s }
+        return String(uuid.prefix(8))
+    }
+
+    public var documentName: String { documentTitle ?? document ?? "" }
+    public var topicName: String { topicTitle ?? topic ?? "" }
+    public var resolvedState: String {
+        if let s = state, !s.isEmpty { return s }
+        switch latestResult {
+        case "correct", "done": return "mastered"
+        case "review": return "review"
+        default: return "unattempted"
+        }
+    }
+}
+
+public struct QuestionListResponse: Codable {
+    public let count: Int
+    public let page: Int?
+    public let pageSize: Int?
+    public let totalPages: Int?
+    public let next: String?
+    public let previous: String?
+    public let results: [QuestionSummary]
+    public let typeStatistics: [String: JSONValue]?
+
+    enum CodingKeys: String, CodingKey {
+        case count, page, next, previous, results
+        case pageSize = "page_size"
+        case totalPages = "total_pages"
+        case typeStatistics = "type_statistics"
+    }
+}
+
+public struct SearchSuggestionItem: Codable, Identifiable, Hashable {
+    public var id: String { "\(kind):\(label)" }
+    public let kind: String
+    public let label: String
+    public let query: String?
+    public let reason: String?
+}
+
+public struct SearchSuggestionsResponse: Codable {
+    public let query: String
+    public let results: [SearchSuggestionItem]
+}
+
+// MARK: - Question Detail, Attempts, Diagnosis & Review Plan
+
+public struct AttemptDiagnosis: Codable, Identifiable, Hashable {
+    public let id: Int
+    public let result: String
+    public let timeSpentSeconds: Int?
+    public let createdAt: String?
+    public let outcome: String?
+    public let knowledgeLevel: String?
+    public let methodLevel: String?
+    public let executionLevel: String?
+    public let usedHint: Bool?
+    public let viewedAnswer: Bool?
+    public let isIndependent: Bool?
+    public let errorCodes: [String]?
+    public let primaryError: String?
+    public let note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, result, outcome, note
+        case timeSpentSeconds = "time_spent_seconds"
+        case createdAt = "created_at"
+        case knowledgeLevel = "knowledge_level"
+        case methodLevel = "method_level"
+        case executionLevel = "execution_level"
+        case usedHint = "used_hint"
+        case viewedAnswer = "viewed_answer"
+        case isIndependent = "is_independent"
+        case errorCodes = "error_codes"
+        case primaryError = "primary_error"
+    }
+}
+
+public struct QuestionReviewPlan: Codable, Hashable {
+    public let status: String?
+    public let step: Int?
+    public let checkpoint: String?
+    public let scheduleDays: [Int]?
+    public let nextReviewAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status, step, checkpoint
+        case scheduleDays = "schedule_days"
+        case nextReviewAt = "next_review_at"
+    }
+}
+
+public struct QuestionDetail: Codable, Identifiable {
+    public var id: String { uuid }
+    public let uuid: String
+    public let displayLabel: String?
+    public let sourceLabel: String?
+    public let documentTitle: String?
+    public let document: String?
+    public let topicTitle: String?
+    public let topic: String?
+    public let promptText: String?
+    public let latexText: String?
+    public let contentMode: String?
+    public let questionType: String?
+    public let typeGroup: String?
+    public let latestResult: String?
+    public let attemptCount: Int?
+    public let isFavorite: Bool?
+    public let reviewLater: Bool?
+    public let reviewOverdue: Bool?
+    public let note: String?
+    public let stateVersion: Int?
+    public let lastTimeSpentSeconds: Int?
+    public let lastTimedAt: String?
+    public let markers: [String]?
+    public let latestDiagnosis: AttemptDiagnosis?
+    public let reviewPlan: QuestionReviewPlan?
+    public let questionAssets: [QuestionAssetRef]?
+    public let answerAssets: [QuestionAssetRef]?
+    public let hasAnswer: Bool?
+    public let answerMarkdown: String?
+    public let previousQuestionUuid: String?
+    public let nextQuestionUuid: String?
+    public let sequentialNextQuestionUuid: String?
+    public let nextOverdueReviewUuid: String?
+    public let nextReviewUuid: String?
+    public let previousOverdueReviewUuid: String?
+    public let previousReviewUuid: String?
+    public let nextUnattemptedQuestionUuid: String?
+    public let previousUnattemptedQuestionUuid: String?
+    public let sourceContext: [String: JSONValue]?
+    public let originalSource: [String: JSONValue]?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, document, topic, note, markers
+        case displayLabel = "display_label"
+        case sourceLabel = "source_label"
+        case documentTitle = "document_title"
+        case topicTitle = "topic_title"
+        case promptText = "prompt_text"
+        case latexText = "latex_text"
+        case contentMode = "content_mode"
+        case questionType = "question_type"
+        case typeGroup = "type_group"
+        case latestResult = "latest_result"
+        case attemptCount = "attempt_count"
+        case isFavorite = "is_favorite"
+        case reviewLater = "review_later"
+        case reviewOverdue = "review_overdue"
+        case stateVersion = "state_version"
+        case lastTimeSpentSeconds = "last_time_spent_seconds"
+        case lastTimedAt = "last_timed_at"
+        case latestDiagnosis = "latest_diagnosis"
+        case reviewPlan = "review_plan"
+        case questionAssets = "question_assets"
+        case answerAssets = "answer_assets"
+        case hasAnswer = "has_answer"
+        case answerMarkdown = "answer_markdown"
+        case previousQuestionUuid = "previous_question_uuid"
+        case nextQuestionUuid = "next_question_uuid"
+        case sequentialNextQuestionUuid = "sequential_next_question_uuid"
+        case nextOverdueReviewUuid = "next_overdue_review_uuid"
+        case nextReviewUuid = "next_review_uuid"
+        case previousOverdueReviewUuid = "previous_overdue_review_uuid"
+        case previousReviewUuid = "previous_review_uuid"
+        case nextUnattemptedQuestionUuid = "next_unattempted_question_uuid"
+        case previousUnattemptedQuestionUuid = "previous_unattempted_question_uuid"
+        case sourceContext = "source_context"
+        case originalSource = "original_source"
+        case updatedAt = "updated_at"
+    }
+
+    public var titleText: String {
+        displayLabel ?? sourceLabel ?? String(uuid.prefix(8))
+    }
+}
+
+public struct QuestionStatePayload: Codable {
+    public let note: String
+    public let isFavorite: Bool
+    public let reviewLater: Bool
+    public let version: Int
+    public let updatedAt: String?
+    public let conflict: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case note, version, conflict
+        case isFavorite = "is_favorite"
+        case reviewLater = "review_later"
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct QuestionTimingResponse: Codable {
+    public let `protocol`: Int?
+    public let timeBasis: String?
+    public let timingKey: String?
+    public let serverNow: String?
+    public let startsAt: String?
+    public let elapsedMs: Int?
+    public let countdownMs: Int?
+    public let sequence: Int?
+    public let leaseUntil: String?
+    public let owner: String?
+    public let finalized: Bool?
+    public let reason: String?
+    public let leaseRetryAfter: Double?
+    public let canReclaim: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case `protocol`, sequence, owner, finalized, reason
+        case timeBasis = "time_basis"
+        case timingKey = "timing_key"
+        case serverNow = "server_now"
+        case startsAt = "starts_at"
+        case elapsedMs = "elapsed_ms"
+        case countdownMs = "countdown_ms"
+        case leaseUntil = "lease_until"
+        case leaseRetryAfter = "lease_retry_after"
+        case canReclaim = "can_reclaim"
+    }
+}
+
+public struct DrillContentShareResponse: Codable {
+    public let shareUrl: String
+    public let markdownUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case shareUrl = "share_url"
+        case markdownUrl = "markdown_url"
+    }
+}
+
+// MARK: - Special Practice & Collection Preview
+
+public struct SpecialPracticeListResponse: Codable {
+    public let results: [SpecialPracticeItem]
+}
+
+public struct SpecialPracticeItem: Codable, Identifiable, Hashable {
+    public var id: String { uuid }
+    public let uuid: String
+    public let title: String
+    public let description: String?
+    public let createdAt: String?
+    public let questionCount: Int
+    public let firstQuestion: String?
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, title, description
+        case createdAt = "created_at"
+        case questionCount = "question_count"
+        case firstQuestion = "first_question"
+    }
+}
+
+public struct CollectionPreviewResponse: Codable {
+    public let count: Int
+    public let offset: Int
+    public let limit: Int
+    public let hasMore: Bool
+    public let collectionVersion: String
+    public let located: CollectionPreviewEntry?
+    public let previousEntry: CollectionPreviewEntry?
+    public let nextEntry: CollectionPreviewEntry?
+    public let notice: String?
+    public let results: [CollectionPreviewEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case count, offset, limit, located, notice, results
+        case hasMore = "has_more"
+        case collectionVersion = "collection_version"
+        case previousEntry = "previous_entry"
+        case nextEntry = "next_entry"
+    }
+}
+
+public struct CollectionPreviewEntry: Codable, Identifiable, Hashable {
+    public var id: String { entryId }
+    public let entryId: String
+    public let index: Int
+    public let questionUuid: String
+    public let label: String
+    public let document: String?
+    public let topic: String?
+    public let state: String?
+    public let reviewOverdue: Bool?
+    public let isFavorite: Bool?
+    public let reviewLater: Bool?
+    public let preview: PreviewSnippet?
+    public let noteExcerpt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case index, label, document, topic, state, preview
+        case entryId = "entry_id"
+        case questionUuid = "question_uuid"
+        case reviewOverdue = "review_overdue"
+        case isFavorite = "is_favorite"
+        case reviewLater = "review_later"
+        case noteExcerpt = "note_excerpt"
+    }
+}
+
+public struct PreviewSnippet: Codable, Hashable {
+    public let questionMarkdown: String?
+    public let assets: [QuestionAssetRef]?
+    public let sourcePage: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case assets
+        case questionMarkdown = "question_markdown"
+        case sourcePage = "source_page"
+    }
+}
+
+// MARK: - Progress, Trends, Heatmaps, Activity, Feel, Insight, Diagnostics
+
+public struct DrillProgressSummary: Codable {
+    public let totalAttempts: Int
+    public let attemptedQuestions: Int
+    public let correctAttempts: Int
+    public let reviewAttempts: Int
+    public let pastExamQuestions: Int
+    public let questionCount: Int
+    public let pastExamCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case totalAttempts = "total_attempts"
+        case attemptedQuestions = "attempted_questions"
+        case correctAttempts = "correct_attempts"
+        case reviewAttempts = "review_attempts"
+        case pastExamQuestions = "past_exam_questions"
+        case questionCount = "question_count"
+        case pastExamCount = "past_exam_count"
+    }
+}
+
+public struct PracticeTrendsResponse: Codable {
+    public let workspace: String
+    public let projectLabel: String?
+    public let today: String
+    public let rangeDays: Int
+    public let dailyTarget: Int
+    public let goal: PracticeGoalSummary?
+    public let points: [PracticeTrendPoint]
+    public let prediction: PracticePrediction?
+
+    enum CodingKeys: String, CodingKey {
+        case workspace, today, goal, points, prediction
+        case projectLabel = "project_label"
+        case rangeDays = "range_days"
+        case dailyTarget = "daily_target"
+    }
+}
+
+public struct PracticeGoalSummary: Codable {
+    public let total: Int
+    public let covered: Int
+    public let mastered: Int
+    public let review: Int
+    public let remaining: Int
+    public let coveragePercent: Double
+    public let masteryPercent: Double
+
+    enum CodingKeys: String, CodingKey {
+        case total, covered, mastered, review, remaining
+        case coveragePercent = "coverage_percent"
+        case masteryPercent = "mastery_percent"
+    }
+}
+
+public struct PracticeTrendPoint: Codable, Identifiable, Hashable {
+    public var id: String { date }
+    public let date: String
+    public let count: Int?
+    public let attempts: Int?
+    public let uniqueQuestions: Int?
+    public let movingAverage7d: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case date, count, attempts
+        case uniqueQuestions = "unique_questions"
+        case movingAverage7d = "moving_average_7d"
+    }
+
+    public var value: Int { uniqueQuestions ?? count ?? attempts ?? 0 }
+}
+
+public struct PracticePrediction: Codable {
+    public let deadline: String?
+    public let daysRemainingIncludingToday: Int?
+    public let requiredDaily: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case deadline
+        case daysRemainingIncludingToday = "days_remaining_including_today"
+        case requiredDaily = "required_daily"
+    }
+}
+
+public struct DrillHeatmapResponse: Codable {
+    public let mode: String
+    public let questionCount: Int
+    public let topicCount: Int?
+    public let statistics: HeatmapStats?
+    public let groups: [HeatmapGroup]
+
+    enum CodingKeys: String, CodingKey {
+        case mode, statistics, groups
+        case questionCount = "question_count"
+        case topicCount = "topic_count"
+    }
+}
+
+public struct HeatmapStats: Codable {
+    public let total: Int?
+    public let attempted: Int?
+    public let mastered: Int?
+    public let review: Int?
+    public let unattempted: Int?
+    public let overdue: Int?
+}
+
+public struct HeatmapGroup: Codable, Identifiable {
+    public var id: String { "\(documentId ?? 0)-\(document)" }
+    public let documentId: Int?
+    public let document: String
+    public let sourceCategory: String?
+    public let questions: [HeatmapQuestionCell]?
+    public let topics: [HeatmapTopicCell]?
+    public let statistics: HeatmapStats?
+
+    enum CodingKeys: String, CodingKey {
+        case document, questions, topics, statistics
+        case documentId = "document_id"
+        case sourceCategory = "source_category"
+    }
+}
+
+public struct HeatmapQuestionCell: Codable, Identifiable, Hashable {
+    public var id: String { uuid }
+    public let uuid: String
+    public let label: String?
+    public let state: String?
+    public let level: Int?
+    public let reviewOverdue: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, label, state, level
+        case reviewOverdue = "review_overdue"
+    }
+}
+
+public struct HeatmapTopicCell: Codable, Identifiable, Hashable {
+    public var id: Int { topicId }
+    public let topicId: Int
+    public let title: String
+    public let questionCount: Int?
+    public let attemptedCount: Int?
+    public let masteredCount: Int?
+    public let reviewCount: Int?
+    public let level: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case title, level
+        case topicId = "topic_id"
+        case questionCount = "question_count"
+        case attemptedCount = "attempted_count"
+        case masteredCount = "mastered_count"
+        case reviewCount = "review_count"
+    }
+}
+
+public struct ActivityHeatmapResponse: Codable {
+    public let startDate: String
+    public let endDate: String
+    public let today: String
+    public let overall: ActivityCalendarBlock
+    public let books: [ActivityCalendarBlock]
+
+    enum CodingKeys: String, CodingKey {
+        case today, overall, books
+        case startDate = "start_date"
+        case endDate = "end_date"
+    }
+}
+
+public struct ActivityCalendarBlock: Codable, Identifiable {
+    public var id: String { "\(documentId ?? 0)-\(document ?? "overall")" }
+    public let documentId: Int?
+    public let document: String?
+    public let totalAttempts: Int
+    public let activeDays: Int
+    public let maxDailyCount: Int
+    public let days: [ActivityDayCell]
+
+    enum CodingKeys: String, CodingKey {
+        case document, days
+        case documentId = "document_id"
+        case totalAttempts = "total_attempts"
+        case activeDays = "active_days"
+        case maxDailyCount = "max_daily_count"
+    }
+}
+
+public struct ActivityDayCell: Codable, Identifiable, Hashable {
+    public var id: String { date }
+    public let date: String
+    public let count: Int
+    public let level: Int
+}
+
+public struct BookFeelResponse: Codable {
+    public let books: [BookFeelItem]
+}
+
+public struct BookFeelItem: Codable, Identifiable, Hashable {
+    public var id: Int { documentId }
+    public let documentId: Int
+    public let document: String
+    public let questionCount: Int
+    public let lastPracticedAt: String?
+    public let daysIdle: Int?
+    public let feelScore: Int?
+    public let recentAttempts: Int
+
+    enum CodingKeys: String, CodingKey {
+        case document
+        case documentId = "document_id"
+        case questionCount = "question_count"
+        case lastPracticedAt = "last_practiced_at"
+        case daysIdle = "days_idle"
+        case feelScore = "feel_score"
+        case recentAttempts = "recent_attempts"
+    }
+}
+
+public struct DrillErratumItem: Codable, Identifiable, Hashable {
+    public let id: Int
+    public let questionUuid: String
+    public let questionLabel: String
+    public let document: String
+    public let reporter: String
+    public let kind: String
+    public let kindLabel: String
+    public let description: String
+    public let status: String
+    public let resolution: String?
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, document, reporter, kind, description, status, resolution
+        case questionUuid = "question_uuid"
+        case questionLabel = "question_label"
+        case kindLabel = "kind_label"
+        case createdAt = "created_at"
+    }
+}
+
+// MARK: - EI Specific (Selected, Formulas, Cockpit)
+
+public struct EISelectedResponse: Codable {
+    public let title: String
+    public let basis: String?
+    public let groups: [EISelectedGroup]
+    public let readyCount: Int?
+    public let selectedCount: Int?
+    public let reviewCount: Int?
+    public let coverageNotes: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case title, basis, groups
+        case readyCount = "ready_count"
+        case selectedCount = "selected_count"
+        case reviewCount = "review_count"
+        case coverageNotes = "coverage_notes"
+    }
+}
+
+public struct EISelectedGroup: Codable, Identifiable {
+    public var id: String { key }
+    public let key: String
+    public let title: String
+    public let tier: String?
+    public let focus: String?
+    public let questions: [QuestionSummary]
+}
+
+public struct SignalFormulaResponse: Codable {
+    public let track: String
+    public let date: String
+    public let dayNumber: Int?
+    public let cycleDay: Int?
+    public let title: String
+    public let topic: String?
+    public let durationMinutes: Int?
+    public let recall: [SignalFormulaItem]
+    public let core: [SignalFormulaItem]
+    public let applications: [QuestionSummary]?
+    public let mistakes: [String]?
+    public let weakReview: [SignalFormulaItem]?
+
+    enum CodingKeys: String, CodingKey {
+        case track, date, title, topic, recall, core, applications, mistakes
+        case dayNumber = "day_number"
+        case cycleDay = "cycle_day"
+        case durationMinutes = "duration_minutes"
+        case weakReview = "weak_review"
+    }
+}
+
+public struct SignalFormulaItem: Codable, Identifiable, Hashable {
+    public var id: String { formulaKey ?? key ?? title }
+    public let formulaKey: String?
+    public let key: String?
+    public let title: String
+    public let prompt: String?
+    public let formulaMarkdown: String?
+    public let formula: String?
+    public let note: String?
+    public let grade: String?
+
+    enum CodingKeys: String, CodingKey {
+        case key, title, prompt, formula, note, grade
+        case formulaKey = "formula_key"
+        case formulaMarkdown = "formula_markdown"
+    }
+
+    public var resolvedKey: String { formulaKey ?? key ?? title }
+    public var resolvedFormula: String { formulaMarkdown ?? formula ?? "" }
+}
+
+public struct EICockpitResponse: Codable {
+    public let coveragePercent: Double
+    public let counts: [String: Int]
+    public let dueCount: Int
+    public let courses: [EICockpitCourse]
+    public let recommendations: [EICockpitTopic]?
+    public let requirementNotice: String?
+
+    enum CodingKeys: String, CodingKey {
+        case counts, courses, recommendations
+        case coveragePercent = "coverage_percent"
+        case dueCount = "due_count"
+        case requirementNotice = "requirement_notice"
+    }
+}
+
+public struct EICockpitCourse: Codable, Identifiable {
+    public var id: String { code }
+    public let code: String
+    public let label: String
+    public let coveragePercent: Double
+    public let counts: [String: Int]
+    public let topics: [EICockpitTopic]
+
+    enum CodingKeys: String, CodingKey {
+        case code, label, counts, topics
+        case coveragePercent = "coverage_percent"
+    }
+}
+
+public struct EICockpitTopic: Codable, Identifiable, Hashable {
+    public var id: Int { topicId ?? 0 }
+    public let topicId: Int?
+    public let title: String
+    public let grade: String?
+    public let questionCount: Int?
+    public let due: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case title, grade, due
+        case topicId = "topic_id"
+        case questionCount = "question_count"
+    }
+}
+
+// MARK: - Papers & Exam Grading
+
+public struct ExamBlueprint: Codable, Identifiable, Hashable {
+    public var id: String { code }
+    public let uuid: String?
+    public let code: String
+    public let title: String
+    public let mode: String?
+    public let durationMinutes: Int
+    public let totalScore: Double?
+    public let cooldownDays: Int?
+    public let questionCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, code, title, mode
+        case durationMinutes = "duration_minutes"
+        case totalScore = "total_score"
+        case cooldownDays = "cooldown_days"
+        case questionCount = "question_count"
+    }
+}
+
+public struct ExamPaperSummary: Codable, Identifiable {
+    public var id: String { uuid }
+    public let uuid: String
+    public let title: String?
+    public let blueprintCode: String?
+    public let blueprintTitle: String?
+    public let status: String
+    public let durationMinutes: Int?
+    public let totalScore: Double?
+    public let earnedScore: Double?
+    public let startedAt: String?
+    public let completedAt: String?
+    public let createdAt: String?
+    public let questionCount: Int?
+    public let items: [ExamPaperItemPayload]?
+    public let grading: [String: JSONValue]?
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, title, status, items, grading
+        case blueprintCode = "blueprint_code"
+        case blueprintTitle = "blueprint_title"
+        case durationMinutes = "duration_minutes"
+        case totalScore = "total_score"
+        case earnedScore = "earned_score"
+        case startedAt = "started_at"
+        case completedAt = "completed_at"
+        case createdAt = "created_at"
+        case questionCount = "question_count"
+    }
+
+    public var displayName: String { title ?? blueprintTitle ?? String(uuid.prefix(8)) }
+}
+
+public struct ExamPaperItemPayload: Codable, Identifiable {
+    public var id: Int { position }
+    public let position: Int
+    public let questionUuid: String
+    public let label: String?
+    public let document: String?
+    public let topic: String?
+    public let score: Double?
+    public let selfScore: Double?
+    public let userAnswer: String?
+    public let selfNote: String?
+    public let result: String?
+    public let isFavorite: Bool?
+    public let masteryState: String?
+    public let questionAssets: [QuestionAssetRef]?
+    public let answerAssets: [QuestionAssetRef]?
+    public let answerMarkdown: String?
+
+    enum CodingKeys: String, CodingKey {
+        case position, label, document, topic, score, result
+        case questionUuid = "question_uuid"
+        case selfScore = "self_score"
+        case userAnswer = "user_answer"
+        case selfNote = "self_note"
+        case isFavorite = "is_favorite"
+        case masteryState = "mastery_state"
+        case questionAssets = "question_assets"
+        case answerAssets = "answer_assets"
+        case answerMarkdown = "answer_markdown"
+    }
+}
+
+public struct LearningShareItem: Codable, Identifiable, Hashable {
+    public let id: Int
+    public let kind: String
+    public let includeNotes: Bool
+    public let createdAt: String
+    public let expiresAt: String
+    public let url: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, url
+        case includeNotes = "include_notes"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+}

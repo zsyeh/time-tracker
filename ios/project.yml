@@ -1,0 +1,65 @@
+name: LearningOS
+options:
+  bundleIdPrefix: site.ehzsy
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  LearningOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: LearningOS
+        excludes:
+          - "**/*.md"
+          - "Resources/KaTeX/**"
+      - path: LearningOS/Resources/KaTeX
+        type: folder
+        buildPhase: resources
+    info:
+      path: LearningOS/Resources/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: site.ehzsy.learningos
+        PRODUCT_NAME: LearningOS
+        INFOPLIST_FILE: LearningOS/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        OTHER_LDFLAGS:
+          - "-lsqlite3"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    scheme:
+      testTargets:
+        - LearningOSTests
+
+  LearningOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: LearningOSTests
+    dependencies:
+      - target: LearningOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: site.ehzsy.learningos.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LearningOS.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LearningOS"
+        BUNDLE_LOADER: "$(TEST_HOST)"

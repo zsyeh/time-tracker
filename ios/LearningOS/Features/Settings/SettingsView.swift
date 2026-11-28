@@ -1,0 +1,463 @@
+import SwiftUI
+import UIKit
+
+public struct SettingsView: View {
+    @Bindable public var sessionStore: AppSessionStore
+
+    @State private var deviceSessions: [MobileDeviceSession] = []
+    @State private var tags: [StudyTag] = []
+    @State private var presets: [TaskPreset] = []
+    @State private var invites: [InviteCodeItem] = []
+    @State private var launchTokens: [LaunchTokenItem] = []
+    @State private var encryption: DataEncryptionResponse?
+    @State private var runtimeSettings: RuntimeSettingsResponse?
+
+    @State private var mediaCacheMB: Double = 0
+    @State private var draftCacheMB: Double = 0
+    @State private var cachedQuestionCount: Int = 0
+    @State private var maxMediaBudgetMB: Int = 500
+    @State private var statusMessage: String?
+    @State private var exportedFileURL: URL?
+
+    @State private var newTagName: String = ""
+    @State private var newPresetName: String = ""
+    @State private var newPresetSubject: StudySubject = .math
+    @State private var newInviteName: String = ""
+    @State private var newTokenName: String = ""
+    @State private var newTokenSubject: StudySubject = .math
+
+    public init(sessionStore: AppSessionStore) {
+        self.sessionStore = sessionStore
+    }
+
+    public var body: some View {
+        Form {
+            if let statusMessage {
+                Section {
+                    Label(statusMessage, systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.footnote)
+                }
+            }
+
+            accountSection
+            appearanceSection
+            practicePreferencesSection
+            offlineAndDraftCacheSection
+            organizationSection
+            securityAndInvitesSection
+            shortcutsSection
+            exportsSection
+            if runtimeSettings?.writable == true {
+                runtimeInstanceSection
+            }
+        }
+        .navigationTitle("设置")
+        .task { await loadAll() }
+        .sheet(isPresented: Binding(get: { exportedFileURL != nil }, set: { if !$0 { exportedFileURL = nil } })) {
+            if let url = exportedFileURL {
+                ShareLinkSheet(activityItems: [url])
+            }
+        }
+    }
+
+    private var accountSection: some View {
+        Section("账号与连接") {
+            LabeledContent("当前账号", value: sessionStore.user?.username ?? "--")
+            LabeledContent("主库地址", value: APIClient.shared.baseURLString)
+            LabeledContent("分享域名", value: APIClient.shared.shareOrigins.drill)
+
+            if !deviceSessions.isEmpty {
+                DisclosureGroup("已授权原生设备 (\(deviceSessions.count))") {
+                    ForEach(deviceSessions) { dev in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(dev.deviceName + (dev.isCurrent ? "（本机）" : ""))
+                                    .font(.subheadline)
+                                Text("\(dev.platform) · \(dev.tokenPrefix)…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if !dev.isCurrent {
+                                Button("吊销", role: .destructive) {
+                                    Task { await revokeDevice(dev.id) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button("退出登录", role: .destructive) {
+                Task { await sessionStore.logout() }
+            }
+        }
+    }
+
+    private var appearanceSection: some View {
+        Section("外观与账号偏好同步") {
+            Picker("深浅模式", selection: $sessionStore.appearance) {
+                ForEach(LearningAppearance.allCases) { a in Text(a.label).tag(a) }
+            }
+            .onChange(of: sessionStore.appearance) { _, val in
+                Task { await sessionStore.updatePreference(key: "appearance", value: val.rawValue) }
+            }
+
+            Picker("主题强调色", selection: $sessionStore.accent) {
+                ForEach(LearningAccent.allCases) { ac in Text(ac.label).tag(ac) }
+            }
+            .onChange(of: sessionStore.accent) { _, val in
+                Task { await sessionStore.updatePreference(key: "accent", value: val.rawValue) }
+            }
+        }
+    }
+
+    private var practicePreferencesSection: some View {
+        Section("刷题、复制倍率与计时提醒") {
+            Stepper(
+                "复制题图倍率：\(String(format: "%.0f×", sessionStore.copyImageScale))",
+                value: $sessionStore.copyImageScale,
+                in: 1...8,
+                step: 1
+            )
+            .onChange(of: sessionStore.copyImageScale) { _, val in
+                Task { await sessionStore.updatePreference(key: "practice.image_copy_scale", value: val) }
+            }
+
+            Picker("进入/切题自动复制", selection: $sessionStore.autoCopyMode) {
+                Text("关闭").tag("off")
+                Text("复制链接").tag("link")
+                Text("复制高清题图").tag("image")
+            }
+            .onChange(of: sessionStore.autoCopyMode) { _, val in
+                Task { await sessionStore.updatePreference(key: "practice.auto_copy", value: val) }
+            }
+
+            Picker("作答前全局学习计时", selection: $sessionStore.studyTimerMode) {
+                Text("弹窗提醒").tag("remind")
+                Text("自动开启计时").tag("auto_start")
+                Text("关闭").tag("off")
+            }
+            .onChange(of: sessionStore.studyTimerMode) { _, val in
+                Task { await sessionStore.updatePreference(key: "practice.study_timer_mode", value: val) }
+            }
+
+            Picker("下一题跳转策略", selection: $sessionStore.nextQuestionMode) {
+                Text("顺序下一题").tag("sequential")
+                Text("优先逾期复习").tag("overdue")
+                Text("优先待复习").tag("review")
+                Text("优先未做题").tag("unattempted")
+            }
+            .onChange(of: sessionStore.nextQuestionMode) { _, val in
+                Task { await sessionStore.updatePreference(key: "practice.next_mode", value: val) }
+            }
+
+            Toggle("标记已掌握后自动跳下一题", isOn: $sessionStore.autoNextOnMastered)
+                .onChange(of: sessionStore.autoNextOnMastered) { _, val in
+                    Task { await sessionStore.updatePreference(key: "practice.auto_next_mastered", value: val) }
+                }
+
+            Toggle("标记待复习后自动跳下一题", isOn: $sessionStore.autoNextOnReview)
+                .onChange(of: sessionStore.autoNextOnReview) { _, val in
+                    Task { await sessionStore.updatePreference(key: "practice.auto_next_review", value: val) }
+                }
+        }
+    }
+
+    private var offlineAndDraftCacheSection: some View {
+        Section("离线缓存、Apple Pencil 草稿与同步队列") {
+            LabeledContent("已缓存打开过的题目", value: "\(cachedQuestionCount) 题")
+            LabeledContent("题图按需磁盘缓存", value: String(format: "%.1f MB", mediaCacheMB))
+            LabeledContent("本地 Apple Pencil 手写草稿", value: String(format: "%.1f MB", draftCacheMB))
+            LabeledContent("待同步离线操作", value: "\(OfflineSyncEngine.shared.pendingCount) 条")
+
+            Picker("题图磁盘缓存上限", selection: $maxMediaBudgetMB) {
+                Text("200 MB").tag(200)
+                Text("500 MB").tag(500)
+                Text("1 GB").tag(1024)
+                Text("2 GB").tag(2048)
+            }
+            .onChange(of: maxMediaBudgetMB) { _, newVal in
+                Task { await MediaDiskCache.shared.setMaxMegabytes(newVal) }
+            }
+
+            if OfflineSyncEngine.shared.pendingCount > 0 || OfflineSyncEngine.shared.conflictCount > 0 {
+                Button("立即同步离线队列") {
+                    Task { await OfflineSyncEngine.shared.flushOutbox() }
+                }
+                ForEach(OfflineSyncEngine.shared.pendingMutations) { m in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(m.summary).font(.subheadline)
+                            Text("\(m.status) · \(m.lastError ?? m.path)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("重传") { Task { await OfflineSyncEngine.shared.retryMutation(id: m.id) } }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                        Button("丢弃", role: .destructive) { Task { await OfflineSyncEngine.shared.discardMutation(id: m.id) } }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                    }
+                }
+            }
+
+            Button("清理题图与接口缓存（保留 Apple Pencil 草稿）", role: .destructive) {
+                Task {
+                    await MediaDiskCache.shared.clearAll()
+                    await SQLiteStore.shared.clearAPICache(scopePrefix: APIClient.shared.cacheScopePrefix)
+                    await refreshCacheStats()
+                    statusMessage = "已清理题图与接口缓存，本地手写草稿完好保留。"
+                }
+            }
+        }
+    }
+
+    private var organizationSection: some View {
+        Section("标签与任务预设") {
+            HStack {
+                TextField("新标签名称", text: $newTagName)
+                Button("添加") {
+                    Task { await createTag() }
+                }
+                .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !tags.isEmpty {
+                DisclosureGroup("已有标签 (\(tags.count))") {
+                    ForEach(tags) { t in
+                        HStack {
+                            Text(t.name)
+                            Spacer()
+                            Button("删除", role: .destructive) { Task { await deleteTag(t.id) } }
+                                .font(.caption)
+                        }
+                    }
+                }
+            }
+            HStack {
+                Picker("", selection: $newPresetSubject) {
+                    ForEach(StudySubject.allCases) { s in Text(s.displayName).tag(s) }
+                }.labelsHidden()
+                TextField("新任务预设名称", text: $newPresetName)
+                Button("添加") { Task { await createPreset() } }
+                    .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !presets.isEmpty {
+                DisclosureGroup("已有任务预设 (\(presets.count))") {
+                    ForEach(presets) { p in
+                        HStack {
+                            Text(p.path ?? p.name).font(.caption)
+                            Spacer()
+                            Button("归档/删", role: .destructive) { Task { await deletePreset(p.id) } }
+                                .font(.caption2)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var securityAndInvitesSection: some View {
+        Section("安全加密与邀请码") {
+            if let enc = encryption {
+                Toggle("服务端 AES-256-GCM 静态加密", isOn: Binding(
+                    get: { enc.enabled },
+                    set: { newVal in Task { await toggleEncryption(newVal) } }
+                ))
+                .disabled(!enc.available)
+            }
+            HStack {
+                TextField("邀请码备注", text: $newInviteName)
+                Button("生成邀请码") { Task { await createInvite() } }
+            }
+            ForEach(invites.prefix(8)) { inv in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(inv.name ?? "邀请码 #\(inv.id)").font(.subheadline)
+                        Text("已用 \(inv.usedCount ?? 0)/\(inv.maxUses) · \(inv.isActive ? "有效" : "已停用")")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if inv.isActive {
+                        Button("吊销", role: .destructive) { Task { await revokeInvite(inv.id) } }
+                            .font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    private var shortcutsSection: some View {
+        Section("iOS 快捷指令 / 自动化令牌") {
+            HStack {
+                Picker("", selection: $newTokenSubject) {
+                    ForEach(StudySubject.allCases) { s in Text(s.displayName).tag(s) }
+                }.labelsHidden()
+                TextField("快捷指令名称", text: $newTokenName)
+                Button("创建") { Task { await createLaunchToken() } }
+                    .disabled(newTokenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            ForEach(launchTokens) { tok in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(tok.name).font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(tok.isPaused ? "已暂停" : (tok.isActive ? "启用" : "已吊销"))
+                            .font(.caption2)
+                            .foregroundStyle(tok.isActive && !tok.isPaused ? .green : .secondary)
+                    }
+                    HStack {
+                        Button(tok.isPaused ? "恢复" : "暂停") {
+                            Task { await launchTokenAction(tok.id, action: tok.isPaused ? "resume" : "pause") }
+                        }.font(.caption)
+                        Button("轮换启动密钥") {
+                            Task { await launchTokenAction(tok.id, action: "regenerate") }
+                        }.font(.caption)
+                        Button("删除", role: .destructive) {
+                            Task { await launchTokenAction(tok.id, action: "delete") }
+                        }.font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    private var exportsSection: some View {
+        Section("学习数据导出") {
+            Button("导出 CSV") { Task { await downloadExport(path: "/api/export/csv/", filename: "learning-sessions.csv") } }
+            Button("导出 JSON") { Task { await downloadExport(path: "/api/export/json/", filename: "learning-sessions.json") } }
+            Button("导出 Markdown") { Task { await downloadExport(path: "/api/export/markdown/", filename: "learning-sessions.md") } }
+        }
+    }
+
+    private var runtimeInstanceSection: some View {
+        Section("实例运行时配置（超管）") {
+            if let vals = runtimeSettings?.values {
+                LabeledContent("考试日期", value: vals["exam_date"] ?? "--")
+                LabeledContent("倒计时标题", value: vals["countdown_label"] ?? "--")
+                LabeledContent("自习室口令", value: vals["study_room_code"] ?? "--")
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func loadAll() async {
+        await refreshCacheStats()
+        maxMediaBudgetMB = await MediaDiskCache.shared.currentMaxMegabytes()
+        if let devResp = try? await APIClient.shared.request([String: [MobileDeviceSession]].self, path: "/api/mobile/auth/sessions/") {
+            deviceSessions = devResp["results"] ?? []
+        }
+        tags = (try? await APIClient.shared.request([StudyTag].self, path: "/api/study-tags/")) ?? []
+        presets = (try? await APIClient.shared.request([TaskPreset].self, path: "/api/task-presets/")) ?? []
+        invites = (try? await APIClient.shared.request([InviteCodeItem].self, path: "/api/invite-codes/")) ?? []
+        launchTokens = (try? await APIClient.shared.request([LaunchTokenItem].self, path: "/api/launch-tokens/")) ?? []
+        encryption = try? await APIClient.shared.request(DataEncryptionResponse.self, path: "/api/settings/data-encryption/")
+        runtimeSettings = try? await APIClient.shared.request(RuntimeSettingsResponse.self, path: "/api/settings/runtime/")
+    }
+
+    private func refreshCacheStats() async {
+        let mediaBytes = await MediaDiskCache.shared.diskUsageBytes()
+        let draftBytes = await PencilDraftStore.shared.totalDraftBytes()
+        mediaCacheMB = Double(mediaBytes) / (1024 * 1024)
+        draftCacheMB = Double(draftBytes) / (1024 * 1024)
+        cachedQuestionCount = await SQLiteStore.shared.cachedQuestionCount(scopePrefix: APIClient.shared.cacheScopePrefix)
+    }
+
+    private func revokeDevice(_ id: Int) async {
+        _ = try? await APIClient.shared.requestEmpty(method: "POST", path: "/api/mobile/auth/sessions/\(id)/revoke/")
+        deviceSessions.removeAll { $0.id == id }
+    }
+
+    private func createTag() async {
+        let name = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let created = try? await APIClient.shared.request(StudyTag.self, method: "POST", path: "/api/study-tags/", jsonBody: ["name": name, "color": "blue"]) {
+            tags.append(created)
+            newTagName = ""
+        }
+    }
+
+    private func deleteTag(_ id: Int) async {
+        _ = try? await APIClient.shared.requestEmpty(method: "DELETE", path: "/api/study-tags/\(id)/")
+        tags.removeAll { $0.id == id }
+    }
+
+    private func createPreset() async {
+        let name = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let created = try? await APIClient.shared.request(TaskPreset.self, method: "POST", path: "/api/task-presets/", jsonBody: ["name": name, "subject": newPresetSubject.rawValue, "is_home_shortcut": true]) {
+            presets.append(created)
+            newPresetName = ""
+        }
+    }
+
+    private func deletePreset(_ id: Int) async {
+        _ = try? await APIClient.shared.requestEmpty(method: "DELETE", path: "/api/task-presets/\(id)/")
+        presets = (try? await APIClient.shared.request([TaskPreset].self, path: "/api/task-presets/")) ?? presets
+    }
+
+    private func toggleEncryption(_ enabled: Bool) async {
+        if let updated = try? await APIClient.shared.request(DataEncryptionResponse.self, method: "PUT", path: "/api/settings/data-encryption/", jsonBody: ["enabled": enabled]) {
+            encryption = updated
+            statusMessage = enabled ? "已开启服务端静态加密" : "已关闭服务端静态加密"
+        }
+    }
+
+    private func createInvite() async {
+        if let inv = try? await APIClient.shared.request(InviteCodeItem.self, method: "POST", path: "/api/invite-codes/", jsonBody: ["name": newInviteName.isEmpty ? "iOS Invite" : newInviteName]) {
+            invites.insert(inv, at: 0)
+            newInviteName = ""
+            if let code = inv.rawCode {
+                UIPasteboard.general.string = code
+                statusMessage = "已生成并复制邀请码：\(code)"
+            }
+        }
+    }
+
+    private func revokeInvite(_ id: Int) async {
+        _ = try? await APIClient.shared.requestEmpty(method: "POST", path: "/api/invite-codes/\(id)/revoke/")
+        invites = (try? await APIClient.shared.request([InviteCodeItem].self, path: "/api/invite-codes/")) ?? invites
+    }
+
+    private func createLaunchToken() async {
+        let name = newTokenName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let tok = try? await APIClient.shared.request(LaunchTokenItem.self, method: "POST", path: "/api/launch-tokens/", jsonBody: ["name": name, "subject": newTokenSubject.rawValue]) {
+            launchTokens.insert(tok, at: 0)
+            newTokenName = ""
+            if let url = tok.shortcutStartUrl {
+                UIPasteboard.general.string = url
+                statusMessage = "已创建快捷指令令牌并复制 POST 启动 URL"
+            }
+        }
+    }
+
+    private func launchTokenAction(_ id: Int, action: String) async {
+        if let tok = try? await APIClient.shared.request(LaunchTokenItem.self, method: "POST", path: "/api/launch-tokens/\(id)/\(action)/") {
+            if let url = tok.shortcutStartUrl {
+                UIPasteboard.general.string = url
+                statusMessage = "已轮换并复制新启动 URL"
+            }
+        }
+        launchTokens = (try? await APIClient.shared.request([LaunchTokenItem].self, path: "/api/launch-tokens/")) ?? launchTokens
+    }
+
+    private func downloadExport(path: String, filename: String) async {
+        if let (data, _) = try? await APIClient.shared.requestRaw(method: "GET", path: path) {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+            try? data.write(to: tmp, options: .atomic)
+            exportedFileURL = tmp
+        }
+    }
+}
+
+public struct ShareLinkSheet: UIViewControllerRepresentable {
+    public let activityItems: [Any]
+    public init(activityItems: [Any]) { self.activityItems = activityItems }
+    public func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+    public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
