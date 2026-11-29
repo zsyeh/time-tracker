@@ -188,6 +188,9 @@ final class LearningOSTests: XCTestCase {
         XCTAssertTrue(reloadedTopBar.contains(.copyCleanImage))
         XCTAssertFalse(reloadedTopBar.contains(.zoom))
 
+        FullscreenTopBarConfigStore.saveZoomScale(0.58, defaults: defaults)
+        XCTAssertEqual(FullscreenTopBarConfigStore.loadZoomScale(defaults: defaults), 0.58, accuracy: 0.001)
+
         ctrl.handlePencilProSqueeze()
         XCTAssertTrue(ctrl.showSystemToolPicker)
         ctrl.handlePencilProSqueeze()

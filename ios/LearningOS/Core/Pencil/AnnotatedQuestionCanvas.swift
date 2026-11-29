@@ -70,11 +70,13 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     public var drawingRevision: Int
     public let controller: PencilToolController
     public var externalZoomMultiplier: CGFloat? = nil
+    public var minimumZoomMultiplier: CGFloat = 0.4
     public var bottomContentInset: CGFloat = 128
     public var allowDrawing: Bool = true
     public var infiniteVerticalWriting: Bool = false
     public var writingPaperStyle: ScratchpadPaperStyle = .blank
     public var isDarkBackground: Bool = false
+    public var onZoomMultiplierChanged: ((CGFloat) -> Void)? = nil
     public var onOverlayChanged: (PKDrawing) -> Void
     public var onCanvasReady: ((PKCanvasView) -> Void)?
 
@@ -88,11 +90,13 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         drawingRevision: Int = 0,
         controller: PencilToolController,
         externalZoomMultiplier: CGFloat? = nil,
+        minimumZoomMultiplier: CGFloat = 0.4,
         bottomContentInset: CGFloat = 128,
         allowDrawing: Bool = true,
         infiniteVerticalWriting: Bool = false,
         writingPaperStyle: ScratchpadPaperStyle = .blank,
         isDarkBackground: Bool = false,
+        onZoomMultiplierChanged: ((CGFloat) -> Void)? = nil,
         onOverlayChanged: @escaping (PKDrawing) -> Void,
         onCanvasReady: ((PKCanvasView) -> Void)? = nil
     ) {
@@ -105,11 +109,13 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         self.drawingRevision = drawingRevision
         self.controller = controller
         self.externalZoomMultiplier = externalZoomMultiplier
+        self.minimumZoomMultiplier = minimumZoomMultiplier
         self.bottomContentInset = bottomContentInset
         self.allowDrawing = allowDrawing
         self.infiniteVerticalWriting = infiniteVerticalWriting
         self.writingPaperStyle = writingPaperStyle
         self.isDarkBackground = isDarkBackground
+        self.onZoomMultiplierChanged = onZoomMultiplierChanged
         self.onOverlayChanged = onOverlayChanged
         self.onCanvasReady = onCanvasReady
     }
@@ -466,8 +472,9 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
                 return max(0, (sv.contentOffset.y + sv.contentInset.top) / scrollable)
             }()
 
+            let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
             currentFitScale = newFitScale
-            sv.minimumZoomScale = newFitScale
+            sv.minimumZoomScale = max(0.15, newFitScale * minZoomMult)
             sv.maximumZoomScale = max(newFitScale * 4.0, 2.5)
 
             let targetZoom = min(sv.maximumZoomScale, max(sv.minimumZoomScale, newFitScale * relativeZoom))
@@ -489,10 +496,11 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         private func applyFitToWidth(viewportSize: CGSize, resetToTop: Bool) {
             guard let sv = scrollView, viewportSize.width > 20 else { return }
             let fitScale = max(0.22, (viewportSize.width - Self.horizontalPadding) / Self.canonicalWidth)
+            let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
             currentFitScale = fitScale
             hasAppliedInitialFit = true
 
-            sv.minimumZoomScale = fitScale
+            sv.minimumZoomScale = max(0.15, fitScale * minZoomMult)
             sv.maximumZoomScale = max(fitScale * 4.0, 2.5)
             let targetMult = parent.externalZoomMultiplier ?? 1.0
             let initialZoom = min(sv.maximumZoomScale, max(sv.minimumZoomScale, fitScale * targetMult))
@@ -510,11 +518,12 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
                 applyFitToWidth(viewportSize: sv.bounds.size, resetToTop: false)
                 return
             }
-            let minScale = max(0.15, currentFitScale * 0.5)
-            sv.minimumZoomScale = min(minScale, currentFitScale)
+            let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
+            sv.minimumZoomScale = max(0.15, currentFitScale * minZoomMult)
             sv.maximumZoomScale = max(currentFitScale * 4.0, 2.5)
             let target = min(sv.maximumZoomScale, max(sv.minimumZoomScale, currentFitScale * multiplier))
             sv.setZoomScale(target, animated: true)
+            updateInsetsAndCentering(viewportSize: sv.bounds.size)
             refreshCanvasVectorResolution(for: target)
         }
 
@@ -568,6 +577,13 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         public func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
             refreshCanvasVectorResolution(for: scale)
+            if currentFitScale > 0 {
+                let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
+                let mult = max(minZoomMult, min(4.0, scale / currentFitScale))
+                let rounded = (mult * 100).rounded() / 100
+                lastExternalZoom = rounded
+                parent.onZoomMultiplierChanged?(rounded)
+            }
         }
 
         public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
