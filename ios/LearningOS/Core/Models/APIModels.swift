@@ -700,12 +700,12 @@ public struct SprintDayPayload: Codable, Identifiable {
     public let date: String?
     public let dayNumber: Int?
     public let subjects: [SprintSubjectProgress]?
-    public let creditedMinutes: Int
-    public let actualMinutes: Int
-    public let extraMinutes: Int
+    public let creditedMinutes: Double
+    public let actualMinutes: Double
+    public let extraMinutes: Double
     public let complete: Bool
-    public let completionPercent: Double
-    public let remainingMinutes: Int
+    public let completionPercent: Double?
+    public let remainingMinutes: Double?
 
     enum CodingKeys: String, CodingKey {
         case date, subjects, complete
@@ -722,11 +722,11 @@ public struct SprintSubjectProgress: Codable, Identifiable {
     public var id: String { subject }
     public let subject: String
     public let label: String
-    public let targetMinutes: Int
-    public let actualMinutes: Int
-    public let baseMinutes: Int
-    public let extraMinutes: Int
-    public let remainingMinutes: Int
+    public let targetMinutes: Double
+    public let actualMinutes: Double
+    public let baseMinutes: Double
+    public let extraMinutes: Double
+    public let remainingMinutes: Double
     public let completionPercent: Double
     public let task: String?
 
@@ -742,10 +742,10 @@ public struct SprintSubjectProgress: Codable, Identifiable {
 }
 
 public struct SprintCumulative: Codable {
-    public let targetMinutes: Int
-    public let creditedMinutes: Int
-    public let actualMinutes: Int
-    public let extraMinutes: Int
+    public let targetMinutes: Double
+    public let creditedMinutes: Double
+    public let actualMinutes: Double
+    public let extraMinutes: Double
     public let completionPercent: Double
     public let completedDays: Int
 

@@ -178,7 +178,8 @@ public struct PracticeListView: View {
                     workspace: workspace,
                     source: "practice",
                     extraParams: filters.toQueryItems(page: 1).filter { $0.name != "page" },
-                    sessionStore: sessionStore
+                    sessionStore: sessionStore,
+                    showCloseButton: true
                 )
             }
         }

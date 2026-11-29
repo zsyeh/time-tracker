@@ -175,7 +175,7 @@ public struct SearchSuggestionsResponse: Codable {
 
 public struct AttemptDiagnosis: Codable, Identifiable, Hashable {
     public let id: Int
-    public let result: String
+    public let result: String?
     public let timeSpentSeconds: Int?
     public let createdAt: String?
     public let outcome: String?
@@ -186,11 +186,12 @@ public struct AttemptDiagnosis: Codable, Identifiable, Hashable {
     public let viewedAnswer: Bool?
     public let isIndependent: Bool?
     public let errorCodes: [String]?
+    public let errors: [JSONValue]?
     public let primaryError: String?
     public let note: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, result, outcome, note
+        case id, result, outcome, note, errors
         case timeSpentSeconds = "time_spent_seconds"
         case createdAt = "created_at"
         case knowledgeLevel = "knowledge_level"
@@ -201,6 +202,14 @@ public struct AttemptDiagnosis: Codable, Identifiable, Hashable {
         case isIndependent = "is_independent"
         case errorCodes = "error_codes"
         case primaryError = "primary_error"
+    }
+
+    public var resolvedErrorCodes: [String] {
+        if let codes = errorCodes, !codes.isEmpty { return codes }
+        return (errors ?? []).compactMap { val in
+            if let s = val.stringValue { return s }
+            return val.objectValue?["code"]?.stringValue
+        }
     }
 }
 
@@ -504,16 +513,20 @@ public struct PracticeTrendPoint: Codable, Identifiable, Hashable {
     public let date: String
     public let count: Int?
     public let attempts: Int?
+    public let submissions: Int?
     public let uniqueQuestions: Int?
     public let movingAverage7d: Double?
+    public let movingAverage7: Double?
 
     enum CodingKeys: String, CodingKey {
-        case date, count, attempts
+        case date, count, attempts, submissions
         case uniqueQuestions = "unique_questions"
         case movingAverage7d = "moving_average_7d"
+        case movingAverage7 = "moving_average_7"
     }
 
     public var value: Int { uniqueQuestions ?? count ?? attempts ?? 0 }
+    public var ma7: Double? { movingAverage7 ?? movingAverage7d }
 }
 
 public struct PracticePrediction: Codable {
@@ -549,6 +562,26 @@ public struct HeatmapStats: Codable {
     public let review: Int?
     public let unattempted: Int?
     public let overdue: Int?
+    public let attemptedQuestionCount: Int?
+    public let masteredQuestionCount: Int?
+    public let reviewQuestionCount: Int?
+    public let coveragePercent: Double?
+    public let masterRatePercent: Double?
+    public let averageTimeSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case total, attempted, mastered, review, unattempted, overdue
+        case attemptedQuestionCount = "attempted_question_count"
+        case masteredQuestionCount = "mastered_question_count"
+        case reviewQuestionCount = "review_question_count"
+        case coveragePercent = "coverage_percent"
+        case masterRatePercent = "master_rate_percent"
+        case averageTimeSeconds = "average_time_seconds"
+    }
+
+    public var resolvedAttempted: Int { attempted ?? attemptedQuestionCount ?? 0 }
+    public var resolvedMastered: Int { mastered ?? masteredQuestionCount ?? 0 }
+    public var resolvedReview: Int { review ?? reviewQuestionCount ?? 0 }
 }
 
 public struct HeatmapGroup: Codable, Identifiable {
@@ -739,25 +772,57 @@ public struct SignalFormulaResponse: Codable {
     }
 }
 
+public struct SignalFormulaMastery: Codable, Hashable {
+    public let grade: String?
+    public let lastReviewedOn: String?
+    public let nextReviewOn: String?
+    public let reviewCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case grade
+        case lastReviewedOn = "last_reviewed_on"
+        case nextReviewOn = "next_review_on"
+        case reviewCount = "review_count"
+    }
+}
+
 public struct SignalFormulaItem: Codable, Identifiable, Hashable {
     public var id: String { formulaKey ?? key ?? title }
     public let formulaKey: String?
     public let key: String?
+    public let section: String?
     public let title: String
     public let prompt: String?
     public let formulaMarkdown: String?
     public let formula: String?
+    public let formulas: [String]?
+    public let condition: String?
+    public let principle: String?
+    public let pitfall: String?
     public let note: String?
     public let grade: String?
+    public let mastery: SignalFormulaMastery?
 
     enum CodingKeys: String, CodingKey {
-        case key, title, prompt, formula, note, grade
+        case key, section, title, prompt, formula, formulas, condition, principle, pitfall, note, grade, mastery
         case formulaKey = "formula_key"
         case formulaMarkdown = "formula_markdown"
     }
 
     public var resolvedKey: String { formulaKey ?? key ?? title }
-    public var resolvedFormula: String { formulaMarkdown ?? formula ?? "" }
+    public var resolvedGrade: String? { mastery?.grade ?? grade }
+    public var resolvedFormula: String {
+        if let md = formulaMarkdown, !md.isEmpty { return md }
+        if let f = formula, !f.isEmpty { return f }
+        var parts: [String] = []
+        if let arr = formulas, !arr.isEmpty {
+            parts.append(arr.joined(separator: "\n\n"))
+        }
+        if let c = condition, !c.isEmpty { parts.append("**适用条件**：\(c)") }
+        if let p = principle, !p.isEmpty { parts.append("**物理/数学含义**：\(p)") }
+        if let pf = pitfall, !pf.isEmpty { parts.append("> 易错点：\(pf)") }
+        return parts.joined(separator: "\n\n")
+    }
 }
 
 public struct EICockpitResponse: Codable {
@@ -791,18 +856,27 @@ public struct EICockpitCourse: Codable, Identifiable {
 }
 
 public struct EICockpitTopic: Codable, Identifiable, Hashable {
-    public var id: Int { topicId ?? 0 }
+    public var id: Int { rawId ?? topicId ?? title.hashValue }
+    public let rawId: Int?
     public let topicId: Int?
+    public let chapter: String?
     public let title: String
     public let grade: String?
     public let questionCount: Int?
+    public let attempts: Int?
+    public let accuracy: Double?
     public let due: Bool?
+    public let representativeQuestionUuid: String?
 
     enum CodingKeys: String, CodingKey {
-        case title, grade, due
+        case chapter, title, grade, due, attempts, accuracy
+        case rawId = "id"
         case topicId = "topic_id"
         case questionCount = "question_count"
+        case representativeQuestionUuid = "representative_question_uuid"
     }
+
+    public var resolvedTopicId: Int? { rawId ?? topicId }
 }
 
 // MARK: - Papers & Exam Grading

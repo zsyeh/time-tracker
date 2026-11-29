@@ -86,7 +86,7 @@ jobs:
           if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
             TAG_NAME="$REF_NAME"
           else
-            TAG_NAME="${INPUT_TAG:-v1.0.0}"
+            TAG_NAME="${INPUT_TAG:-v1.0.1}"
           fi
 
           APP_SRC="$RUNNER_TEMP/LearningOS.xcarchive/Products/Applications/LearningOS.app"
@@ -116,6 +116,7 @@ jobs:
             -c "Print :CFBundleShortVersionString" \
             -c "Print :CFBundleVersion" \
             -c "Print :MinimumOSVersion" \
+            -c "Print :UILaunchScreen" \
             "$STAGE_DIR/Payload/LearningOS.app/Info.plist"
           file "$STAGE_DIR/Payload/LearningOS.app/LearningOS"
 

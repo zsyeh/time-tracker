@@ -200,12 +200,15 @@ private struct CreateIssueSheet: View {
 }
 
 public struct TimerGlobalSearchView: View {
+    public var showCloseButton: Bool
     @State private var query: String = ""
     @State private var results: [GlobalSearchItem] = []
     @State private var isSearching: Bool = false
     @Environment(\.dismiss) private var dismiss
 
-    public init() {}
+    public init(showCloseButton: Bool = false) {
+        self.showCloseButton = showCloseButton
+    }
 
     public var body: some View {
         List {
@@ -233,7 +236,9 @@ public struct TimerGlobalSearchView: View {
         }
         .navigationTitle("全局搜索")
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            if showCloseButton {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
         }
     }
 

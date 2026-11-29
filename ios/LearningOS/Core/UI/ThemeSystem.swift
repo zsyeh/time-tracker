@@ -14,6 +14,10 @@ public enum LearningTime {
         return "\(m)m"
     }
 
+    public static func formatMinutes(_ minutes: Double) -> String {
+        formatMinutes(Int(minutes.rounded()))
+    }
+
     public static func todayShanghaiISO() -> String {
         let f = DateFormatter()
         f.timeZone = shanghai
@@ -97,13 +101,14 @@ public enum LearningAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - iOS 26 Liquid Glass / Translucent Surface Helper
+// MARK: - Native Apple HIG Surface & Progress Ring
 
 public struct AdaptiveGlassCard<Content: View>: View {
     let cornerRadius: CGFloat
     let content: Content
+    @Environment(\.colorScheme) private var colorScheme
 
-    public init(cornerRadius: CGFloat = 18, @ViewBuilder content: () -> Content) {
+    public init(cornerRadius: CGFloat = 16, @ViewBuilder content: () -> Content) {
         self.cornerRadius = cornerRadius
         self.content = content()
     }
@@ -111,11 +116,59 @@ public struct AdaptiveGlassCard<Content: View>: View {
     public var body: some View {
         content
             .padding(16)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05), lineWidth: 0.6)
             )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0 : 0.03), radius: 8, y: 2)
+    }
+}
+
+public struct ProgressRingView: View {
+    public let progress: Double
+    public let tint: Color
+    public var lineWidth: CGFloat = 8
+
+    public init(progress: Double, tint: Color = .accentColor, lineWidth: CGFloat = 8) {
+        self.progress = max(0, min(1, progress))
+        self.tint = tint
+        self.lineWidth = lineWidth
+    }
+
+    public var body: some View {
+        ZStack {
+            Circle()
+                .stroke(tint.opacity(0.16), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: progress)
+                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(.snappy, value: progress)
+        }
+    }
+}
+
+public struct IconBadgeView: View {
+    public let systemImage: String
+    public let color: Color
+    public var size: CGFloat = 30
+
+    public init(systemImage: String, color: Color, size: CGFloat = 30) {
+        self.systemImage = systemImage
+        self.color = color
+        self.size = size
+    }
+
+    public var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: size * 0.48, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
     }
 }
 

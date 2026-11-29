@@ -175,6 +175,7 @@ public struct CollectionPreviewView: View {
     public let source: String
     public let extraParams: [URLQueryItem]
     @Bindable public var sessionStore: AppSessionStore
+    public var showCloseButton: Bool
 
     @State private var entries: [CollectionPreviewEntry] = []
     @State private var totalCount: Int = 0
@@ -183,12 +184,14 @@ public struct CollectionPreviewView: View {
     @State private var collectionVersion: String?
     @State private var jumpText: String = ""
     @State private var isLoading: Bool = false
+    @Environment(\.dismiss) private var dismiss
 
-    public init(workspace: LearningWorkspace, source: String, extraParams: [URLQueryItem] = [], sessionStore: AppSessionStore) {
+    public init(workspace: LearningWorkspace, source: String, extraParams: [URLQueryItem] = [], sessionStore: AppSessionStore, showCloseButton: Bool = false) {
         self.workspace = workspace
         self.source = source
         self.extraParams = extraParams
         self.sessionStore = sessionStore
+        self.showCloseButton = showCloseButton
     }
 
     public var body: some View {
@@ -240,6 +243,13 @@ public struct CollectionPreviewView: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("题单全局预览")
+        .toolbar {
+            if showCloseButton {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
         .task { await loadChunk(newOffset: 0, reset: true) }
     }
 

@@ -208,7 +208,7 @@ public struct SignalFormulaReviewView: View {
                 HStack {
                     Text(item.title).font(.headline)
                     Spacer()
-                    if let g = item.grade {
+                    if let g = item.resolvedGrade {
                         Text("评级 \(g)").font(.caption.bold()).foregroundStyle(.tint)
                     }
                 }
@@ -301,7 +301,7 @@ public struct EICockpitView: View {
                                     }
                                 }
                                 Spacer()
-                                if let tid = topic.topicId {
+                                if let tid = topic.resolvedTopicId {
                                     Menu(topic.grade ?? "未评") {
                                         ForEach(["A", "B", "C", "D"], id: \.self) { g in
                                             Button("评为 \(g)") {

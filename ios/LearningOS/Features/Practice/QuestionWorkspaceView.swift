@@ -20,6 +20,8 @@ public struct QuestionWorkspaceView: View {
     @State private var isLoading: Bool = false
     @State private var showAnswer: Bool = false
     @State private var showInspector: Bool = UIDevice.current.userInterfaceIdiom == .pad
+    @State private var showCompactInspectorSheet: Bool = false
+    @State private var showCompactPencilBar: Bool = UIDevice.current.userInterfaceIdiom == .pad
     @State private var showScratchpadSplit: Bool = false
     @State private var showFullscreen: Bool = false
     @State private var toastMessage: String?
@@ -108,38 +110,79 @@ public struct QuestionWorkspaceView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(detail?.titleText ?? "做题工作台")
         .navigationBarTitleDisplayMode(.inline)
-        .inspector(isPresented: $showInspector) {
+        .inspector(isPresented: Binding(
+            get: { hSizeClass == .regular && showInspector },
+            set: { showInspector = $0 }
+        )) {
             inspectorContent
                 .inspectorColumnWidth(min: 300, ideal: 340, max: 420)
         }
+        .sheet(isPresented: $showCompactInspectorSheet) {
+            NavigationStack {
+                inspectorContent
+                    .navigationTitle("诊断、笔记与工具")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showCompactInspectorSheet = false }
+                        }
+                    }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    showScratchpadSplit.toggle()
-                } label: {
-                    Label("演算草稿", systemImage: showScratchpadSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                }
-                .help("展开/收起独立多页 Apple Pencil 草稿纸")
+                if hSizeClass == .regular {
+                    Button {
+                        showScratchpadSplit.toggle()
+                    } label: {
+                        Label("演算草稿", systemImage: showScratchpadSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                    }
+                    .help("展开/收起独立多页 Apple Pencil 草稿纸")
 
-                Button {
-                    showFullscreen = true
-                } label: {
-                    Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-                }
-                .keyboardShortcut("p", modifiers: [])
+                    Button {
+                        showFullscreen = true
+                    } label: {
+                        Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .keyboardShortcut("p", modifiers: [])
 
-                Button {
-                    copyQuestionImage(includeOverlay: false)
-                } label: {
-                    Label("复制题图", systemImage: "doc.on.doc")
-                }
+                    Button {
+                        copyQuestionImage(includeOverlay: false)
+                    } label: {
+                        Label("复制题图", systemImage: "doc.on.doc")
+                    }
 
-                Button {
-                    showInspector.toggle()
-                } label: {
-                    Label("检查器", systemImage: "sidebar.right")
+                    Button {
+                        showInspector.toggle()
+                    } label: {
+                        Label("检查器", systemImage: "sidebar.right")
+                    }
+                    .keyboardShortcut("i", modifiers: .command)
+                } else {
+                    Button {
+                        showCompactPencilBar.toggle()
+                    } label: {
+                        Image(systemName: showCompactPencilBar ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
+                    }
+
+                    Button {
+                        showCompactInspectorSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+
+                    Menu {
+                        Button { showFullscreen = true } label: { Label("全屏阅读", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        Button { showScratchpadSplit.toggle() } label: { Label(showScratchpadSplit ? "收起草稿纸" : "展开草稿纸", systemImage: "rectangle.split.2x1") }
+                        Button { copyQuestionImage(includeOverlay: false) } label: { Label("复制高清题图", systemImage: "doc.on.doc") }
+                        Button { Task { await toggleFavorite() } } label: { Label(isFavorite ? "取消收藏" : "收藏本题", systemImage: isFavorite ? "star.fill" : "star") }
+                        Button { Task { await shareCanonicalQuestionLink() } } label: { Label("复制域名分享链接", systemImage: "link") }
+                        Button { showErratumSheet = true } label: { Label("提交勘误", systemImage: "exclamationmark.bubble") }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
                 }
-                .keyboardShortcut("i", modifiers: .command)
             }
         }
         .fullScreenCover(isPresented: $showFullscreen) {
@@ -187,6 +230,11 @@ public struct QuestionWorkspaceView: View {
                     }
                 }
                 .navigationTitle("相似题推荐")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showSimilarSheet = false }
+                    }
+                }
             }
         }
         .alert("全局学习计时未开启", isPresented: $showStudyTimerAlert) {
@@ -388,20 +436,65 @@ public struct QuestionWorkspaceView: View {
                 }
             }
 
-            // Floating Apple Pencil Quick Pen Bar on Question Canvas
-            StudyPencilToolbar(
-                controller: pencilController,
-                canUndo: overlayCanvasRef?.undoManager?.canUndo ?? true,
-                canRedo: overlayCanvasRef?.undoManager?.canRedo ?? true,
-                onUndo: { overlayCanvasRef?.undoManager?.undo() },
-                onRedo: { overlayCanvasRef?.undoManager?.redo() },
-                onClear: {
-                    overlayDrawing = PKDrawing()
-                    scheduleOverlaySave(overlayDrawing)
+            // Bottom Floating Bar: Pencil Toolbar on iPad / toggled iPhone; One-Handed Action Bar on iPhone
+            VStack(spacing: 8) {
+                if hSizeClass == .regular || showCompactPencilBar {
+                    StudyPencilToolbar(
+                        controller: pencilController,
+                        canUndo: overlayCanvasRef?.undoManager?.canUndo ?? true,
+                        canRedo: overlayCanvasRef?.undoManager?.canRedo ?? true,
+                        onUndo: { overlayCanvasRef?.undoManager?.undo() },
+                        onRedo: { overlayCanvasRef?.undoManager?.redo() },
+                        onClear: {
+                            overlayDrawing = PKDrawing()
+                            scheduleOverlaySave(overlayDrawing)
+                        }
+                    )
+                    .padding(.horizontal, 12)
                 }
-            )
-            .padding(.bottom, 12)
-            .padding(.horizontal, 12)
+
+                if hSizeClass == .compact {
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation { showAnswer.toggle() }
+                            if showAnswer { viewedAnswerBeforeSubmit = true }
+                        } label: {
+                            Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+
+                        Button {
+                            triggerAttemptSubmission("review")
+                        } label: {
+                            Label("复习", systemImage: "arrow.counterclockwise")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.regular)
+
+                        Button {
+                            triggerAttemptSubmission("correct")
+                        } label: {
+                            Label("掌握", systemImage: "checkmark")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .controlSize(.regular)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(.horizontal, 12)
+                }
+            }
+            .padding(.bottom, 10)
         }
     }
 
@@ -602,7 +695,7 @@ public struct QuestionWorkspaceView: View {
             knowledgeLevel = diag.knowledgeLevel ?? "K1"
             methodLevel = diag.methodLevel ?? "M1"
             executionLevel = diag.executionLevel ?? "E1"
-            selectedErrorCodes = Set(diag.errorCodes ?? [])
+            selectedErrorCodes = Set(diag.resolvedErrorCodes)
         }
     }
 

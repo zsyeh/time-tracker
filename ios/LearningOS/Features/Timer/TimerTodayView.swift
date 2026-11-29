@@ -90,7 +90,7 @@ public struct TimerTodayView: View {
         }
         .sheet(isPresented: $showGlobalSearch) {
             NavigationStack {
-                TimerGlobalSearchView()
+                TimerGlobalSearchView(showCloseButton: true)
             }
         }
         .alert("确定放弃当前计时？", isPresented: $showAbandonAlert) {
@@ -241,20 +241,25 @@ public struct TimerTodayView: View {
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                         ForEach(StudySubject.allCases) { subj in
+                            let tint = subjectColor(subj)
                             Button {
                                 Task { await startSession(subject: subj.rawValue, presetId: nil) }
                             } label: {
-                                HStack {
-                                    Image(systemName: subj.systemImage)
-                                    Text(subj.displayName)
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Text(subj.shortCode)
-                                        .font(.caption2.monospaced().bold())
-                                        .foregroundStyle(.secondary)
+                                HStack(spacing: 10) {
+                                    IconBadgeView(systemImage: subj.systemImage, color: tint, size: 32)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(subj.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("点击开始")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
                                 }
-                                .padding(12)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .padding(10)
+                                .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -299,22 +304,28 @@ public struct TimerTodayView: View {
                 }
 
                 if let sp = ov.sprintProgress {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("今日净学习 \(LearningTime.formatMinutes(sp.today.creditedMinutes)) / \(LearningTime.formatMinutes(sp.dailyTargetMinutes))")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text("\(Int(sp.today.completionPercent.rounded()))%")
-                                .font(.subheadline.monospacedDigit().bold())
-                                .foregroundStyle(.tint)
+                    let todayPct = sp.today.completionPercent ?? 0
+                    HStack(spacing: 16) {
+                        ZStack {
+                            ProgressRingView(progress: todayPct / 100.0, tint: sp.today.complete ? .green : .accentColor, lineWidth: 9)
+                            Text("\(Int(todayPct.rounded()))%")
+                                .font(.caption.bold().monospacedDigit())
                         }
-                        ProgressView(value: min(1.0, sp.today.completionPercent / 100.0))
-                            .tint(sp.today.complete ? .green : .accentColor)
-                        if sp.today.extraMinutes > 0 {
-                            Text("含额外计时（作文/错题订正）：+\(LearningTime.formatMinutes(sp.today.extraMinutes))")
+                        .frame(width: 64, height: 64)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("今日净学习 \(LearningTime.formatMinutes(sp.today.creditedMinutes))")
+                                .font(.subheadline.weight(.semibold))
+                            Text("目标 \(LearningTime.formatMinutes(sp.dailyTargetMinutes)) · 剩余 \(LearningTime.formatMinutes(sp.today.remainingMinutes ?? 0))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if sp.today.extraMinutes > 0 {
+                                Text("额外计时（作文/错题订正）：+\(LearningTime.formatMinutes(sp.today.extraMinutes))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
                         }
+                        Spacer(minLength: 0)
                     }
 
                     if let subjects = sp.today.subjects {
@@ -324,18 +335,18 @@ public struct TimerTodayView: View {
                                     HStack {
                                         Text(s.label).font(.caption.weight(.semibold))
                                         Spacer()
-                                        Text("\(s.baseMinutes)/\(s.targetMinutes)m")
+                                        Text("\(Int(s.baseMinutes.rounded()))/\(Int(s.targetMinutes.rounded()))m")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                     ProgressView(value: min(1.0, s.completionPercent / 100.0))
-                                        .tint(s.remainingMinutes == 0 ? .green : .accentColor)
+                                        .tint(s.remainingMinutes <= 0.1 ? .green : .accentColor)
                                     if let task = s.task, !task.isEmpty {
                                         Text(task).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                 }
                                 .padding(10)
-                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
                             }
                         }
                     }
@@ -436,6 +447,15 @@ public struct TimerTodayView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func subjectColor(_ subj: StudySubject) -> Color {
+        switch subj {
+        case .math: return .blue
+        case .major: return .indigo
+        case .english: return .teal
+        case .training: return .orange
         }
     }
 

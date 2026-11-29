@@ -66,7 +66,7 @@ public struct PracticeProgressTrendsView: View {
                                     )
                                     .foregroundStyle(pt.value >= t.dailyTarget ? Color.green : Color.accentColor.opacity(0.65))
                                     .cornerRadius(3)
-                                    if let ma = pt.movingAverage7d {
+                                    if let ma = pt.ma7 {
                                         LineMark(
                                             x: .value("日期", String(pt.date.suffix(5))),
                                             y: .value("7日均线", ma)
@@ -163,7 +163,7 @@ public struct DrillHeatmapView: View {
 
                 if let hm = heatmap {
                     if let st = hm.statistics {
-                        heatmapStatsBanner(st)
+                        heatmapStatsBanner(st, totalOverride: hm.questionCount)
                     }
 
                     ForEach(hm.groups) { group in
@@ -172,8 +172,9 @@ public struct DrillHeatmapView: View {
                                 HStack {
                                     Text(group.document).font(.headline)
                                     Spacer()
-                                    if let gs = group.statistics, let tot = gs.total, tot > 0 {
-                                        let done = gs.attempted ?? 0
+                                    if let gs = group.statistics {
+                                        let tot = max(1, gs.total ?? group.questions?.count ?? 1)
+                                        let done = gs.resolvedAttempted
                                         Text("已做 \(done)/\(tot) (\(Int(Double(done) * 100 / Double(tot)))%)")
                                             .font(.caption.monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -244,11 +245,11 @@ public struct DrillHeatmapView: View {
         }
     }
 
-    private func heatmapStatsBanner(_ st: HeatmapStats) -> some View {
-        let total = max(1, st.total ?? 1)
-        let attempted = st.attempted ?? 0
-        let mastered = st.mastered ?? 0
-        let review = st.review ?? 0
+    private func heatmapStatsBanner(_ st: HeatmapStats, totalOverride: Int = 0) -> some View {
+        let total = max(1, st.total ?? (totalOverride > 0 ? totalOverride : 1))
+        let attempted = st.resolvedAttempted
+        let mastered = st.resolvedMastered
+        let review = st.resolvedReview
         let unattempted = st.unattempted ?? max(0, total - attempted)
         return AdaptiveGlassCard {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))], spacing: 10) {

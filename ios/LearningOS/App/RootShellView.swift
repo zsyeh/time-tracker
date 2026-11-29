@@ -172,35 +172,47 @@ public struct RootShellView: View {
             NavigationStack {
                 TimerTodayView(sessionStore: sessionStore)
             }
-            .tabItem { Label("今日计时", systemImage: "timer") }
+            .tabItem { Label("今日", systemImage: "timer") }
             .tag(0)
 
             NavigationStack {
                 WorkspaceHubView(workspace: .drill, sessionStore: sessionStore)
             }
-            .tabItem { Label("数学 Drill", systemImage: "function") }
+            .tabItem { Label("数学", systemImage: "function") }
             .tag(1)
 
             NavigationStack {
                 WorkspaceHubView(workspace: .ei, sessionStore: sessionStore)
             }
-            .tabItem { Label("892 EI", systemImage: "cpu") }
+            .tabItem { Label("892", systemImage: "cpu") }
             .tag(2)
 
             NavigationStack {
                 List {
                     Section("Timer 复盘") {
-                        NavigationLink("学习趋势") { TimerTrendsView() }
-                        NavigationLink("学习记录") { TimerSessionsView() }
-                        NavigationLink("问题本") { TimerIssuesView() }
-                        NavigationLink("全局搜索") { TimerGlobalSearchView() }
+                        NavigationLink { TimerTrendsView() } label: {
+                            HStack(spacing: 12) { IconBadgeView(systemImage: "chart.bar.xaxis", color: .blue); Text("学习趋势") }
+                        }
+                        NavigationLink { TimerSessionsView() } label: {
+                            HStack(spacing: 12) { IconBadgeView(systemImage: "doc.text", color: .teal); Text("学习记录") }
+                        }
+                        NavigationLink { TimerIssuesView() } label: {
+                            HStack(spacing: 12) { IconBadgeView(systemImage: "exclamationmark.bubble", color: .orange); Text("问题本") }
+                        }
+                        NavigationLink { TimerGlobalSearchView() } label: {
+                            HStack(spacing: 12) { IconBadgeView(systemImage: "magnifyingglass", color: .indigo); Text("全局搜索") }
+                        }
                     }
-                    Section("数据诊断") {
-                        NavigationLink("数学错因诊断") { DiagnosticsDashboardView(workspace: .drill, sessionStore: sessionStore) }
-                        NavigationLink("892 错因诊断") { DiagnosticsDashboardView(workspace: .ei, sessionStore: sessionStore) }
+                    Section("错因诊断") {
+                        NavigationLink { DiagnosticsDashboardView(workspace: .drill, sessionStore: sessionStore) } label: {
+                            HStack(spacing: 12) { IconBadgeView(systemImage: "stethoscope", color: .red); Text("数学错因诊断") }
+                        }
+                        NavigationLink { DiagnosticsDashboardView(workspace: .ei, sessionStore: sessionStore) } label: {
+                            HStack(spacing: 12) { IconBadgeView(systemImage: "waveform.path.ecg", color: .purple); Text("892 错因诊断") }
+                        }
                     }
                 }
-                .navigationTitle("趋势与洞察")
+                .navigationTitle("洞察与复盘")
             }
             .tabItem { Label("洞察", systemImage: "chart.bar.xaxis") }
             .tag(3)
@@ -249,46 +261,53 @@ private struct WorkspaceHubView: View {
     var body: some View {
         List {
             Section("高频入口") {
-                NavigationLink { PracticeListView(workspace: workspace, sessionStore: sessionStore) } label: {
-                    Label("题库练习", systemImage: "pencil.and.list.clipboard")
+                hubRow("题库练习", icon: "pencil.and.list.clipboard", color: .blue) {
+                    PracticeListView(workspace: workspace, sessionStore: sessionStore)
                 }
-                NavigationLink { SpecialPracticeView(workspace: workspace, sessionStore: sessionStore) } label: {
-                    Label("专练模式", systemImage: "target")
+                hubRow("专练模式", icon: "target", color: .red) {
+                    SpecialPracticeView(workspace: workspace, sessionStore: sessionStore)
                 }
-                NavigationLink {
+                hubRow(workspace == .ei ? "892 核心严选热图" : "数学严选热图", icon: "square.grid.3x3.fill", color: .green) {
                     DrillHeatmapView(workspace: workspace, collection: workspace == .ei ? "core_selected" : "selected", sessionStore: sessionStore)
-                } label: {
-                    Label(workspace == .ei ? "892 核心严选热图" : "数学严选热图", systemImage: "square.grid.3x3.fill")
                 }
-                NavigationLink { PapersListView(workspace: workspace, sessionStore: sessionStore) } label: {
-                    Label("专注训练 / 模拟卷", systemImage: "doc.plaintext")
+                hubRow("专注训练 / 模拟卷", icon: "doc.plaintext", color: .indigo) {
+                    PapersListView(workspace: workspace, sessionStore: sessionStore)
                 }
             }
 
             if workspace == .ei {
                 Section("892 专属模块") {
-                    NavigationLink { EICockpitView() } label: { Label("892 考纲驾驶舱", systemImage: "gauge.medium") }
-                    NavigationLink { SignalFormulaReviewView(sessionStore: sessionStore) } label: { Label("公式闭卷背诵", systemImage: "function") }
+                    hubRow("892 考纲驾驶舱", icon: "gauge.medium", color: .purple) { EICockpitView() }
+                    hubRow("公式闭卷背诵", icon: "function", color: .teal) { SignalFormulaReviewView(sessionStore: sessionStore) }
                     ForEach(EISelectedSubject.allCases) { subj in
-                        NavigationLink { EISelectedCollectionView(subject: subj, sessionStore: sessionStore) } label: {
-                            Label(subj.title, systemImage: "books.vertical")
+                        hubRow(subj.title, icon: "books.vertical", color: .blue) {
+                            EISelectedCollectionView(subject: subj, sessionStore: sessionStore)
                         }
                     }
-                    NavigationLink { PdfPageStatusView() } label: { Label("PDF 页码批量录入", systemImage: "doc.badge.plus") }
+                    hubRow("PDF 页码批量录入", icon: "doc.badge.plus", color: .orange) { PdfPageStatusView() }
                 }
             }
 
             Section("复习与分析") {
-                NavigationLink { PracticeProgressTrendsView(workspace: workspace) } label: { Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis") }
-                NavigationLink { DrillHeatmapView(workspace: workspace, collection: "", sessionStore: sessionStore) } label: { Label("全库热图", systemImage: "square.grid.3x3") }
-                NavigationLink { DrillActivityView(workspace: workspace) } label: { Label("刷题活跃度", systemImage: "calendar") }
-                NavigationLink { InsightHistoryNotesView(workspace: workspace, sessionStore: sessionStore) } label: { Label("历史与笔记", systemImage: "note.text") }
-                NavigationLink { SavedCollectionView(workspace: workspace, kind: "favorite", sessionStore: sessionStore) } label: { Label("收藏夹", systemImage: "star") }
-                NavigationLink { SavedCollectionView(workspace: workspace, kind: "review_later", sessionStore: sessionStore) } label: { Label("稍后复习", systemImage: "bookmark") }
-                NavigationLink { BookFeelView(workspace: workspace, sessionStore: sessionStore) } label: { Label("书目手感", systemImage: "flame") }
-                NavigationLink { ErrataListView(workspace: workspace, sessionStore: sessionStore) } label: { Label("勘误中心", systemImage: "wrench.and.screwdriver") }
+                hubRow("进度与趋势", icon: "chart.line.uptrend.xyaxis", color: .cyan) { PracticeProgressTrendsView(workspace: workspace) }
+                hubRow("全库热图", icon: "square.grid.3x3", color: .mint) { DrillHeatmapView(workspace: workspace, collection: "", sessionStore: sessionStore) }
+                hubRow("刷题活跃度", icon: "calendar", color: .green) { DrillActivityView(workspace: workspace) }
+                hubRow("历史与笔记", icon: "note.text", color: .indigo) { InsightHistoryNotesView(workspace: workspace, sessionStore: sessionStore) }
+                hubRow("收藏夹", icon: "star.fill", color: .yellow) { SavedCollectionView(workspace: workspace, kind: "favorite", sessionStore: sessionStore) }
+                hubRow("稍后复习", icon: "bookmark.fill", color: .purple) { SavedCollectionView(workspace: workspace, kind: "review_later", sessionStore: sessionStore) }
+                hubRow("书目手感", icon: "flame.fill", color: .orange) { BookFeelView(workspace: workspace, sessionStore: sessionStore) }
+                hubRow("勘误中心", icon: "wrench.and.screwdriver", color: .gray) { ErrataListView(workspace: workspace, sessionStore: sessionStore) }
             }
         }
-        .navigationTitle(workspace == .ei ? "EI 892 专业课" : "Drill 数学")
+        .navigationTitle(workspace == .ei ? "892 专业课" : "数学 Drill")
+    }
+
+    private func hubRow<Dest: View>(_ title: String, icon: String, color: Color, @ViewBuilder destination: () -> Dest) -> some View {
+        NavigationLink(destination: destination) {
+            HStack(spacing: 12) {
+                IconBadgeView(systemImage: icon, color: color)
+                Text(title).font(.body)
+            }
+        }
     }
 }

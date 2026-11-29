@@ -10,8 +10,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: "2"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     DEVELOPMENT_TEAM: ""
@@ -31,13 +31,12 @@ targets:
       - path: LearningOS/Resources/KaTeX
         type: folder
         buildPhase: resources
-    info:
-      path: LearningOS/Resources/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: site.ehzsy.learningos
         PRODUCT_NAME: LearningOS
         INFOPLIST_FILE: LearningOS/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_ENTITLEMENTS: LearningOS/Resources/LearningOS.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
