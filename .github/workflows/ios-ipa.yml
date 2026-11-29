@@ -8,8 +8,9 @@ on:
         required: false
         default: "v1.0.0"
   push:
-    tags:
-      - "ios-v*"
+    branches:
+      - "feat/ios-native-app"
+      - "master"
     paths:
       - "ios/**"
       - ".github/workflows/ios-ipa.yml"
