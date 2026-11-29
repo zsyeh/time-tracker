@@ -8,6 +8,7 @@ public enum FullscreenQuickAction {
     case undo
     case toggleFavorite
     case copyImage
+    case exportDraft
     case previous
     case next
 }
@@ -242,6 +243,7 @@ public struct FullscreenQuestionReaderView: View {
                             localDrawingRevision += 1
                             onOverlayChanged(overlayDrawing)
                         },
+                        onExportDraft: { onAction(.exportDraft) },
                         showPaperPicker: true
                     )
                 }

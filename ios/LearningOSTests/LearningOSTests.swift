@@ -92,6 +92,16 @@ final class LearningOSTests: XCTestCase {
         XCTAssertNotNil(stitched)
         XCTAssertEqual(Int(stitched?.size.width ?? 0), 400)
         XCTAssertEqual(Int(stitched?.size.height ?? 0), 420)
+
+        let draftExport = ImageStitcher.renderHandwrittenDraftImage(
+            questionImages: [img1],
+            drawing: PKDrawing(),
+            includeQuestionImages: true,
+            canonicalWidth: 400,
+            renderScale: 2.0
+        )
+        XCTAssertNotNil(draftExport)
+        XCTAssertEqual(Int(draftExport?.size.width ?? 0), 800)
     }
 
     @MainActor
@@ -147,9 +157,11 @@ final class LearningOSTests: XCTestCase {
         ctrl.handlePencilDoubleTap(actionOverride: .switchPrevious, bypassDebounce: true)
         XCTAssertEqual(ctrl.activeTool, .preset(blueId))
 
-        // Paper background preset & bitmap eraser size persist across controller re-init
+        // Paper background preset, bitmap eraser size & draft export switch persist across controller re-init
         ctrl.setPaperStyle(.dot)
         ctrl.setBitmapEraserWidth(28.0)
+        ctrl.setDraftExportDestination(.photoLibrary)
+        ctrl.setDraftExportIncludeQuestion(false)
 
         let reloaded = PencilToolController(defaults: defaults)
         XCTAssertEqual(reloaded.presets.count, 5)
@@ -157,6 +169,8 @@ final class LearningOSTests: XCTestCase {
         XCTAssertEqual(reloaded.presets.last?.width ?? 0, 1.6, accuracy: 0.01)
         XCTAssertEqual(reloaded.paperStyle, .dot)
         XCTAssertEqual(reloaded.bitmapEraserWidth, 28.0, accuracy: 0.01)
+        XCTAssertEqual(reloaded.draftExportDestination, .photoLibrary)
+        XCTAssertEqual(reloaded.draftExportIncludeQuestion, false)
 
         // Delete custom preset cleanly
         reloaded.deletePreset(id: custom.id)

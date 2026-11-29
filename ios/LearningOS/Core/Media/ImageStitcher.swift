@@ -1,5 +1,6 @@
 import Foundation
 import PencilKit
+import Photos
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -74,12 +75,127 @@ public enum ImageStitcher {
         }
     }
 
+    /// Renders a clean, AI-ready high-res image of the question + handwritten draft (or handwriting-only),
+    /// tightly cropped to actual stroke bounds on a crisp light background.
+    public static func renderHandwrittenDraftImage(
+        questionImages: [UIImage],
+        drawing: PKDrawing,
+        includeQuestionImages: Bool = true,
+        canonicalWidth: CGFloat = 820.0,
+        renderScale: CGFloat = 2.0
+    ) -> UIImage? {
+        let hasStrokes = !drawing.strokes.isEmpty
+        if !includeQuestionImages {
+            guard hasStrokes else { return nil }
+            let rawBounds = drawing.bounds
+            guard !rawBounds.isNull, rawBounds.width > 0.5, rawBounds.height > 0.5 else { return nil }
+            let cropRect = rawBounds.insetBy(dx: -24, dy: -24)
+            var targetWidth = cropRect.width * renderScale
+            var targetHeight = cropRect.height * renderScale
+            let area = targetWidth * targetHeight
+            if area > maxPixelArea {
+                let ratio = sqrt(maxPixelArea / area)
+                targetWidth = floor(targetWidth * ratio)
+                targetHeight = floor(targetHeight * ratio)
+            }
+            guard targetWidth >= 1, targetHeight >= 1 else { return nil }
+            let effectiveScale = targetWidth / cropRect.width
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetWidth, height: targetHeight), format: format)
+            return renderer.image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+                var inkImage: UIImage?
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    inkImage = drawing.image(from: cropRect, scale: effectiveScale)
+                }
+                inkImage?.draw(in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            }
+        }
+
+        // Composite mode: question images + handwritten strokes tightly cropped at bottom
+        guard !questionImages.isEmpty || hasStrokes else { return nil }
+        let width = canonicalWidth
+        var questionRects: [(UIImage, CGRect)] = []
+        var y: CGFloat = 0
+        for img in questionImages {
+            let aspect = img.size.height / max(1, img.size.width)
+            let h = max(60, width * aspect)
+            questionRects.append((img, CGRect(x: 0, y: y, width: width, height: h)))
+            y += h + 16
+        }
+        let inkMaxY: CGFloat = (!drawing.bounds.isNull && hasStrokes) ? drawing.bounds.maxY : 0
+        let contentHeight = max(200, max(y, inkMaxY) + 28)
+
+        var targetWidth = width * renderScale
+        var targetHeight = contentHeight * renderScale
+        let area = targetWidth * targetHeight
+        if area > maxPixelArea {
+            let ratio = sqrt(maxPixelArea / area)
+            targetWidth = floor(targetWidth * ratio)
+            targetHeight = floor(targetHeight * ratio)
+        }
+        guard targetWidth >= 1, targetHeight >= 1 else { return nil }
+        let effectiveScale = targetWidth / width
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetWidth, height: targetHeight), format: format)
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+
+            for (img, rect) in questionRects {
+                let scaled = CGRect(
+                    x: rect.minX * effectiveScale,
+                    y: rect.minY * effectiveScale,
+                    width: rect.width * effectiveScale,
+                    height: rect.height * effectiveScale
+                )
+                img.draw(in: scaled)
+            }
+
+            if hasStrokes {
+                var inkImage: UIImage?
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    inkImage = drawing.image(from: CGRect(x: 0, y: 0, width: width, height: contentHeight), scale: effectiveScale)
+                }
+                inkImage?.draw(in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            }
+        }
+    }
+
     @MainActor
     public static func copyToPasteboard(image: UIImage) {
         if let png = image.pngData() {
             UIPasteboard.general.setData(png, forPasteboardType: UTType.png.identifier)
         } else {
             UIPasteboard.general.image = image
+        }
+    }
+
+    public enum PhotoExportError: LocalizedError {
+        case permissionDenied
+
+        public var errorDescription: String? {
+            switch self {
+            case .permissionDenied:
+                return "未授予相册写入权限，请在系统设置中允许 Learning OS 添加照片"
+            }
+        }
+    }
+
+    public static func saveToPhotoLibrary(image: UIImage) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw PhotoExportError.permissionDenied
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAsset(from: image)
         }
     }
 }

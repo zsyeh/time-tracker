@@ -88,6 +88,20 @@ public struct SettingsView: View {
 
     private var iCloudDraftSyncSection: some View {
         Section {
+            Picker("手写草稿一键导出", selection: Binding(
+                get: { PencilPresetStore.loadDraftExportDestination() },
+                set: { PencilPresetStore.saveDraftExportDestination($0) }
+            )) {
+                Text("复制到剪贴板").tag(DraftExportDestination.clipboard)
+                Text("保存到图库").tag(DraftExportDestination.photoLibrary)
+            }
+            .pickerStyle(.segmented)
+
+            Toggle("导出草稿图时包含原题图", isOn: Binding(
+                get: { PencilPresetStore.loadDraftExportIncludeQuestion() },
+                set: { PencilPresetStore.saveDraftExportIncludeQuestion($0) }
+            ))
+
             LabeledContent("存储模式", value: iCloudSync.mode.displayTitle)
             Toggle("自动同步 Apple Pencil 草稿至 iCloud", isOn: $iCloudSync.isSyncEnabled)
 

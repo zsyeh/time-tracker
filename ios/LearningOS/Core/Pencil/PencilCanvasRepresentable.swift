@@ -207,6 +207,34 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
+public enum DraftExportDestination: String, CaseIterable, Codable, Identifiable {
+    case clipboard
+    case photoLibrary
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .clipboard: return "复制到剪贴板"
+        case .photoLibrary: return "保存到图库"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .clipboard: return "复制草稿"
+        case .photoLibrary: return "存至图库"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .clipboard: return "doc.on.clipboard"
+        case .photoLibrary: return "photo.badge.arrow.down"
+        }
+    }
+}
+
 public enum ActivePencilTool: Equatable, Hashable, Codable {
     case preset(String)
     case vectorEraser
@@ -230,6 +258,8 @@ public enum PencilPresetStore {
     private static let activePresetKey = "learningos.pencil.active_preset_id.v1"
     private static let bitmapEraserWidthKey = "learningos.pencil.bitmap_eraser_width.v1"
     private static let paperStyleKey = "learningos.pencil.paper_style.v1"
+    private static let exportDestinationKey = "learningos.pencil.draft_export_destination.v1"
+    private static let exportIncludeQuestionKey = "learningos.pencil.draft_export_include_question.v1"
 
     public static func loadPresets(defaults: UserDefaults = .standard) -> [CustomPenPreset] {
         guard let data = defaults.data(forKey: presetsKey),
@@ -273,6 +303,29 @@ public enum PencilPresetStore {
     public static func savePaperStyle(_ style: ScratchpadPaperStyle, defaults: UserDefaults = .standard) {
         defaults.set(style.rawValue, forKey: paperStyleKey)
     }
+
+    public static func loadDraftExportDestination(defaults: UserDefaults = .standard) -> DraftExportDestination {
+        if let raw = defaults.string(forKey: exportDestinationKey),
+           let dest = DraftExportDestination(rawValue: raw) {
+            return dest
+        }
+        return .clipboard
+    }
+
+    public static func saveDraftExportDestination(_ destination: DraftExportDestination, defaults: UserDefaults = .standard) {
+        defaults.set(destination.rawValue, forKey: exportDestinationKey)
+    }
+
+    public static func loadDraftExportIncludeQuestion(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: exportIncludeQuestionKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: exportIncludeQuestionKey)
+    }
+
+    public static func saveDraftExportIncludeQuestion(_ include: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(include, forKey: exportIncludeQuestionKey)
+    }
 }
 
 // MARK: - Unified Pencil Tool Controller
@@ -290,6 +343,8 @@ public final class PencilToolController {
     public var showSystemToolPicker: Bool = false
     public var showOverlayInk: Bool = true
     public var paperStyle: ScratchpadPaperStyle
+    public var draftExportDestination: DraftExportDestination
+    public var draftExportIncludeQuestion: Bool
     public var activeCanvasID: String = "overlay"
     public var toolRevision: Int = 0
     public var toolSwitchFeedback: String? = nil
@@ -310,6 +365,8 @@ public final class PencilToolController {
         self.lastInkPresetId = resolvedId
         self.bitmapEraserWidth = PencilPresetStore.loadBitmapEraserWidth(defaults: defaults)
         self.paperStyle = PencilPresetStore.loadPaperStyle(defaults: defaults)
+        self.draftExportDestination = PencilPresetStore.loadDraftExportDestination(defaults: defaults)
+        self.draftExportIncludeQuestion = PencilPresetStore.loadDraftExportIncludeQuestion(defaults: defaults)
     }
 
     public var activePreset: CustomPenPreset? {
@@ -425,6 +482,17 @@ public final class PencilToolController {
         paperStyle = style
         PencilPresetStore.savePaperStyle(style, defaults: defaults)
         emitToolSwitchFeedback("背景纸：\(style.title)")
+    }
+
+    public func setDraftExportDestination(_ destination: DraftExportDestination) {
+        draftExportDestination = destination
+        PencilPresetStore.saveDraftExportDestination(destination, defaults: defaults)
+        emitToolSwitchFeedback("草稿导出：\(destination.title)")
+    }
+
+    public func setDraftExportIncludeQuestion(_ include: Bool) {
+        draftExportIncludeQuestion = include
+        PencilPresetStore.saveDraftExportIncludeQuestion(include, defaults: defaults)
     }
 
     /// Invoked by the single workspace-level UIPencilInteraction (Apple Pencil 2 / Pro Double-Tap).
@@ -780,6 +848,7 @@ public struct StudyPencilToolbar: View {
     public var onRedo: () -> Void
     public var onClear: () -> Void
     public var onClearSecondary: (() -> Void)? = nil
+    public var onExportDraft: (() -> Void)? = nil
     public var primaryClearTitle: String = "清空题面批注"
     public var secondaryClearTitle: String = "清空当前草稿页"
     public var showPaperPicker: Bool = false
@@ -788,6 +857,7 @@ public struct StudyPencilToolbar: View {
     @State private var editingPresetId: String? = nil
     @State private var showAddPresetPopover: Bool = false
     @State private var showEraserSizePopover: Bool = false
+    @State private var showExportOptionsPopover: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
@@ -798,6 +868,7 @@ public struct StudyPencilToolbar: View {
         onRedo: @escaping () -> Void,
         onClear: @escaping () -> Void,
         onClearSecondary: (() -> Void)? = nil,
+        onExportDraft: (() -> Void)? = nil,
         primaryClearTitle: String = "清空题面批注",
         secondaryClearTitle: String = "清空当前草稿页",
         showPaperPicker: Bool = false,
@@ -810,6 +881,7 @@ public struct StudyPencilToolbar: View {
         self.onRedo = onRedo
         self.onClear = onClear
         self.onClearSecondary = onClearSecondary
+        self.onExportDraft = onExportDraft
         self.primaryClearTitle = primaryClearTitle
         self.secondaryClearTitle = secondaryClearTitle
         self.showPaperPicker = showPaperPicker
@@ -1055,6 +1127,66 @@ public struct StudyPencilToolbar: View {
                             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .help("切换画布背景纸（方格 / 点阵 / 横线 / 空白）")
+                }
+
+                if let onExportDraft {
+                    HStack(spacing: 0) {
+                        Button(action: onExportDraft) {
+                            HStack(spacing: 4) {
+                                Image(systemName: controller.draftExportDestination.systemImage)
+                                    .font(.caption.weight(.semibold))
+                                Text(controller.draftExportDestination.shortLabel)
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.leading, 9)
+                            .padding(.trailing, 5)
+                            .frame(height: 34)
+                        }
+                        .buttonStyle(.plain)
+                        .help("一键\(controller.draftExportDestination.title)（方便粘贴给 AI）")
+
+                        Divider().frame(height: 16)
+
+                        Button {
+                            showExportOptionsPopover = true
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 34)
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showExportOptionsPopover) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("手写草稿导出设置")
+                                    .font(.subheadline.weight(.bold))
+
+                                Picker("导出方式", selection: Binding(
+                                    get: { controller.draftExportDestination },
+                                    set: { controller.setDraftExportDestination($0) }
+                                )) {
+                                    Text("复制到剪贴板").tag(DraftExportDestination.clipboard)
+                                    Text("保存到图库").tag(DraftExportDestination.photoLibrary)
+                                }
+                                .pickerStyle(.segmented)
+
+                                Toggle("导出时包含原题图", isOn: Binding(
+                                    get: { controller.draftExportIncludeQuestion },
+                                    set: { controller.setDraftExportIncludeQuestion($0) }
+                                ))
+                                .font(.caption)
+
+                                Text("开启后将把原题与下方手写推导合并为高清图，直接粘贴给 AI 批改更准确；关闭则仅导出手写笔迹。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(14)
+                            .frame(width: 260)
+                        }
+                        .help("切换：复制到剪贴板 / 保存到图库")
+                    }
+                    .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 Divider().frame(height: 20)

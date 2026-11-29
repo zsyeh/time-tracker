@@ -308,6 +308,7 @@ public struct QuestionWorkspaceView: View {
                     case .undo: Task { await undoLastAttempt() }
                     case .toggleFavorite: Task { await toggleFavorite() }
                     case .copyImage: copyQuestionImage(includeOverlay: false)
+                    case .exportDraft: Task { await exportHandwrittenDraft() }
                     case .previous: navigatePrevious()
                     case .next: navigateNext()
                     }
@@ -642,6 +643,9 @@ public struct QuestionWorkspaceView: View {
                             overlayDrawing = PKDrawing()
                             overlayDrawingRevision += 1
                             scheduleOverlaySave(overlayDrawing)
+                        },
+                        onExportDraft: {
+                            Task { await exportHandwrittenDraft() }
                         },
                         showPaperPicker: true
                     )
@@ -1655,6 +1659,50 @@ public struct QuestionWorkspaceView: View {
         }
         ImageStitcher.copyToPasteboard(image: finalImg)
         showToast(includeOverlay ? "已复制原题 + 手写批注图" : "已复制 \(Int(sessionStore.copyImageScale))× 高清题图")
+    }
+
+    private func exportHandwrittenDraft() async {
+        let images = questionImages
+        let drawing = overlayDrawing
+        let includeQuestion = pencilController.draftExportIncludeQuestion
+        let destination = pencilController.draftExportDestination
+
+        if !includeQuestion && drawing.strokes.isEmpty {
+            showToast("当前还没有手写笔迹可导出")
+            return
+        }
+        if images.isEmpty && drawing.strokes.isEmpty {
+            showToast("暂无可导出的草稿内容")
+            return
+        }
+
+        let rendered: UIImage? = await Task.detached(priority: .userInitiated) {
+            ImageStitcher.renderHandwrittenDraftImage(
+                questionImages: images,
+                drawing: drawing,
+                includeQuestionImages: includeQuestion
+            )
+        }.value
+
+        guard let image = rendered else {
+            showToast("草稿图渲染失败，请重试")
+            return
+        }
+
+        switch destination {
+        case .clipboard:
+            ImageStitcher.copyToPasteboard(image: image)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showToast(includeQuestion ? "已复制草稿图到剪贴板，可直接粘贴给 AI" : "已复制手写笔迹到剪贴板，可直接粘贴给 AI")
+        case .photoLibrary:
+            do {
+                try await ImageStitcher.saveToPhotoLibrary(image: image)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showToast("已保存手写草稿图到系统图库")
+            } catch {
+                showToast(error.localizedDescription)
+            }
+        }
     }
 
     private func shareCanonicalQuestionLink() async {
