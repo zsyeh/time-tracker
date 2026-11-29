@@ -306,7 +306,7 @@ public struct TaskPreset: Codable, Identifiable, Hashable {
 
 public struct StudySession: Codable, Identifiable, Hashable {
     public let id: Int
-    public let uuid: String
+    public let uuid: String?
     public let subject: String
     public let subjectLabel: String?
     public let taskPreset: Int?
@@ -554,7 +554,7 @@ public struct TodayMetrics: Codable {
 }
 
 public struct TargetPair: Codable {
-    public let minutes: Int
+    public let minutes: Double
     public let hours: Double
 }
 

@@ -389,8 +389,9 @@ public struct PaperExamRunnerView: View {
                                     questionUUID: item.resolvedQuestionUUID,
                                     controller: pencilController
                                 )
-                                .frame(height: 360)
+                                .frame(height: 440)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                                .pencilHardwareInteraction(controller: pencilController)
                             }
 
                             AdaptiveGlassCard {

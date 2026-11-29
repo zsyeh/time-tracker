@@ -37,7 +37,7 @@ public struct TimerSessionsView: View {
             Section("共 \(totalCount) 条记录") {
                 ForEach(sessions) { session in
                     NavigationLink {
-                        TimerSessionDetailView(sessionUUID: session.uuid)
+                        TimerSessionDetailView(sessionUUID: session.uuid ?? String(session.id))
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {

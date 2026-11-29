@@ -440,7 +440,7 @@ public struct TimerTodayView: View {
                     Text("\(LearningTime.formatMinutes(ov.today.minutes)) / \(LearningTime.formatMinutes(ov.dailyTarget.minutes))")
                         .font(.subheadline.monospacedDigit().bold())
                 }
-                ProgressView(value: min(1.0, Double(ov.today.minutes) / Double(max(1, ov.dailyTarget.minutes))))
+                ProgressView(value: min(1.0, Double(ov.today.minutes) / max(1.0, ov.dailyTarget.minutes)))
 
                 // Math >= 4h (240m) daily minimum bar (Web parity)
                 HStack {
@@ -930,7 +930,7 @@ private struct DayTimelineSheet: View {
                     } else {
                         ForEach(completedSessions) { s in
                             NavigationLink {
-                                TimerSessionDetailView(sessionUUID: s.uuid)
+                                TimerSessionDetailView(sessionUUID: s.uuid ?? String(s.id))
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(s.displayTitle).font(.headline)

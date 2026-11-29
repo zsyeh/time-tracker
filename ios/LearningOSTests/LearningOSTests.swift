@@ -111,10 +111,147 @@ final class LearningOSTests: XCTestCase {
         let ctrl = PencilToolController()
         ctrl.select(.blueNote)
         XCTAssertEqual(ctrl.activePreset, .blueNote)
+
+        // First double-tap switches blue pen -> vector eraser
+        ctrl.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: true)
+        XCTAssertEqual(ctrl.activePreset, .vectorEraser)
+
+        // Duplicate callback arriving within 180ms MUST be debounced (cannot cancel out!)
+        ctrl.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: false)
+        XCTAssertEqual(ctrl.activePreset, .vectorEraser)
+
+        // Next genuine double-tap switches eraser -> back to blue pen
+        ctrl.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: true)
+        XCTAssertEqual(ctrl.activePreset, .blueNote)
+
+        // Switch-previous toggles between last two tools
+        ctrl.select(.redCorrection)
+        ctrl.handlePencilDoubleTap(actionOverride: .switchPrevious, bypassDebounce: true)
+        XCTAssertEqual(ctrl.activePreset, .blueNote)
+
         ctrl.handlePencilProSqueeze()
         XCTAssertTrue(ctrl.showSystemToolPicker)
         ctrl.handlePencilProSqueeze()
         XCTAssertFalse(ctrl.showSystemToolPicker)
+    }
+
+    func testDashboardOverviewWithActiveRunningSessionExactBackendSchema() throws {
+        // Mirrors tracker/analytics.py build_dashboard_overview() + serialize_session() (note: active_session omits uuid!)
+        let json = Data("""
+        {
+          "server_time": "2026-11-29T14:03:00+08:00",
+          "range_days": 180,
+          "features": {"math_visualization": true},
+          "calendar": {
+            "today": "2026-11-29",
+            "exam_date": "2026-12-19",
+            "days_until_exam": 20,
+            "heatmap_start_date": "2026-06-03"
+          },
+          "private_display": {
+            "study_room_code": "A101",
+            "homepage_content": "冲刺",
+            "countdown_label": "考研倒计时"
+          },
+          "today": {"minutes": 185, "sessions": 3, "first_start": "08:15"},
+          "daily_target": {"minutes": 681, "hours": 11.35},
+          "subject_targets": {
+            "math": {"minutes": 300, "hours": 5.0},
+            "major": {"minutes": 240, "hours": 4.0}
+          },
+          "active_session": {
+            "id": 912,
+            "subject": "math",
+            "subject_label": "Mathematics",
+            "chapter": "",
+            "topic": "",
+            "task_preset": 12,
+            "task_path": "数学 › 严选题",
+            "tags": [{"id": 1, "name": "高数", "color": "#2563eb"}],
+            "status": "running",
+            "learning_mode": "",
+            "start_time": "2026-11-29T13:45:00+08:00",
+            "end_time": null,
+            "duration_minutes": 18,
+            "is_paused": false,
+            "efficiency_grade": "A",
+            "efficiency_coefficient": 1.0,
+            "credited_duration_minutes": 0,
+            "title": "",
+            "details": "",
+            "breakthrough": "",
+            "problems": "",
+            "next_action": "",
+            "disturbance_count": 0,
+            "last_disturbance_at": null
+          },
+          "summary": {
+            "total_minutes": 24500,
+            "session_count": 320,
+            "active_days": 140,
+            "five_hour_days": 95,
+            "current_streak": 14,
+            "longest_streak": 42,
+            "current_five_hour_streak": 6,
+            "longest_five_hour_streak": 18,
+            "average_start_time": "08:30"
+          },
+          "subject_totals": [{"subject": "math", "minutes": 12000}],
+          "today_subject_totals": [
+            {"subject": "math", "minutes": 125},
+            {"subject": "english", "minutes": 0},
+            {"subject": "major", "minutes": 60},
+            {"subject": "training", "minutes": 0}
+          ],
+          "task_shortcuts": [],
+          "tag_totals": [],
+          "task_totals": [],
+          "weekly_totals": [{"week_start": "2026-11-23", "minutes": 1800}],
+          "monthly_totals": [{"month": "2026-11", "minutes": 8400}],
+          "heatmap": [
+            {"date": "2026-11-29", "minutes": 185, "sessions": 3, "first_start": "08:15", "level": 2, "five_hour_goal": false, "is_future": false, "is_exam_day": false}
+          ],
+          "daily_start_times": [{"date": "2026-11-29", "first_start": "08:15"}],
+          "sprint_available": true,
+          "sprint_progress": {
+            "name": "考研最后20天冲刺",
+            "start_date": "2026-11-26",
+            "end_date": "2026-12-15",
+            "days": 20,
+            "day_index": 4,
+            "daily_target_minutes": 681,
+            "today": {
+              "subjects": [
+                {"subject": "math", "label": "数学二", "target_minutes": 300, "actual_minutes": 125.5, "base_minutes": 125.5, "extra_minutes": 0.0, "remaining_minutes": 174.5, "completion_percent": 41.8, "task": "Selected 严选题30道"}
+              ],
+              "credited_minutes": 185.5,
+              "actual_minutes": 185.5,
+              "extra_minutes": 0.0,
+              "complete": false,
+              "completion_percent": 27.2,
+              "remaining_minutes": 495.5
+            },
+            "cumulative": {
+              "target_minutes": 13620,
+              "credited_minutes": 1950.5,
+              "actual_minutes": 2010.0,
+              "extra_minutes": 59.5,
+              "completion_percent": 14.3,
+              "completed_days": 2
+            },
+            "calendar": [
+              {"date": "2026-11-26", "subjects": [], "credited_minutes": 681.0, "actual_minutes": 700.0, "extra_minutes": 19.0, "complete": true}
+            ],
+            "updated_at": "2026-11-29T14:03:00+08:00"
+          }
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(DashboardOverview.self, from: json)
+        XCTAssertEqual(decoded.activeSession?.id, 912)
+        XCTAssertNil(decoded.activeSession?.uuid)
+        XCTAssertEqual(decoded.activeSession?.subject, "math")
+        XCTAssertEqual(decoded.sprintProgress?.dayIndex, 4)
+        XCTAssertEqual(decoded.dailyTarget.minutes, 681)
     }
 
     func testCollectionPreviewResponseExactBackendSchemaDecoding() throws {

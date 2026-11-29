@@ -246,6 +246,8 @@ public final class APIClient {
         )
         do {
             return try decoder.decode(T.self, from: data)
+        } catch let decodingErr as DecodingError {
+            throw APIError.decodingError(Self.describeDecodingError(decodingErr))
         } catch {
             throw APIError.decodingError(error.localizedDescription)
         }
@@ -294,5 +296,25 @@ public final class APIClient {
             if let msg = obj["error"] as? String { return msg }
         }
         return String(data: data, encoding: .utf8)?.prefix(200).description ?? ""
+    }
+
+    private static func describeDecodingError(_ error: DecodingError) -> String {
+        func formatPath(_ path: [CodingKey]) -> String {
+            let joined = path.map { $0.intValue.map { "[\($0)]" } ?? $0.stringValue }.joined(separator: ".")
+            return joined.isEmpty ? "root" : joined
+        }
+        switch error {
+        case .keyNotFound(let key, let ctx):
+            let path = formatPath(ctx.codingPath + [key])
+            return "缺少字段 \(path)"
+        case .typeMismatch(let type, let ctx):
+            return "字段类型不匹配 \(formatPath(ctx.codingPath))（期望 \(type)）"
+        case .valueNotFound(let type, let ctx):
+            return "字段为空 \(formatPath(ctx.codingPath))（期望 \(type)）"
+        case .dataCorrupted(let ctx):
+            return "数据格式损坏 \(formatPath(ctx.codingPath)): \(ctx.debugDescription)"
+        @unknown default:
+            return error.localizedDescription
+        }
     }
 }

@@ -38,62 +38,71 @@ public struct FullscreenQuestionReaderView: View {
 
     public var body: some View {
         ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                ScrollView([.vertical, .horizontal]) {
-                    VStack(spacing: 16) {
-                        if !showAnswer {
-                            if !questionImages.isEmpty {
-                                AnnotatedQuestionCanvas(
-                                    images: questionImages,
-                                    overlayDrawing: $overlayDrawing,
-                                    drawingRevision: drawingRevision + localDrawingRevision,
-                                    controller: pencilController,
-                                    onOverlayChanged: onOverlayChanged,
-                                    onCanvasReady: { overlayCanvasRef = $0 }
-                                )
-                                .frame(minHeight: 540)
-                            } else if let text = detail?.promptText, !text.isEmpty {
-                                KaTeXMarkdownView(markdown: text)
-                                    .frame(minHeight: 320)
-                                    .padding(.horizontal, 16)
-                            } else {
-                                ProgressView("加载题目…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 80)
-                            }
-                        } else {
-                            if isLoadingAnswerImages && answerImages.isEmpty {
-                                ProgressView("加载答案解析图…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 60)
-                            }
-                            ForEach(Array(answerImages.enumerated()), id: \.offset) { _, img in
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .background(Color.white)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                                    .padding(.horizontal, 12)
-                            }
+            Group {
+                if !showAnswer {
+                    if !questionImages.isEmpty {
+                        AnnotatedQuestionCanvas(
+                            images: questionImages,
+                            overlayDrawing: $overlayDrawing,
+                            drawingRevision: drawingRevision + localDrawingRevision,
+                            controller: pencilController,
+                            externalZoomMultiplier: zoomScale,
+                            bottomContentInset: 96,
+                            onOverlayChanged: onOverlayChanged,
+                            onCanvasReady: { overlayCanvasRef = $0 }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let text = detail?.promptText, !text.isEmpty {
+                        ScrollView {
+                            KaTeXMarkdownView(markdown: text)
+                                .frame(minHeight: 320)
+                                .padding(16)
+                        }
+                    } else {
+                        ProgressView("加载题目…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    if isLoadingAnswerImages && answerImages.isEmpty {
+                        ProgressView("加载答案解析图…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if !answerImages.isEmpty {
+                        VStack(spacing: 0) {
+                            AnnotatedQuestionCanvas(
+                                images: answerImages,
+                                overlayDrawing: .constant(PKDrawing()),
+                                drawingRevision: 0,
+                                controller: pencilController,
+                                externalZoomMultiplier: zoomScale,
+                                bottomContentInset: 48,
+                                allowDrawing: false,
+                                onOverlayChanged: { _ in }
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
                             if let md = detail?.answerMarkdown, !md.isEmpty {
+                                Divider()
                                 KaTeXMarkdownView(markdown: md)
-                                    .frame(minHeight: 320)
+                                    .frame(height: 220)
                                     .padding(.horizontal, 16)
-                            }
-                            if !isLoadingAnswerImages && answerImages.isEmpty && (detail?.answerMarkdown?.isEmpty ?? true) {
-                                Text("本题暂无答案解析。")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.vertical, 48)
                             }
                         }
+                    } else if let md = detail?.answerMarkdown, !md.isEmpty {
+                        ScrollView {
+                            KaTeXMarkdownView(markdown: md)
+                                .frame(minHeight: 320)
+                                .padding(16)
+                        }
+                    } else {
+                        Text("本题暂无答案解析。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(width: max(geo.size.width * zoomScale, geo.size.width * 0.5))
-                    .frame(minWidth: geo.size.width, alignment: .center)
-                    .padding(.vertical, 12)
                 }
             }
             .background(Color(uiColor: .systemBackground))
+            .pencilHardwareInteraction(controller: pencilController)
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 6) {
                     HStack(spacing: 10) {
@@ -236,8 +245,8 @@ public struct FullscreenQuestionReaderView: View {
                 }
             }
 
-            // In-fullscreen toast overlay so actions inside fullScreenCover give instant feedback
-            if let toast = toastMessage, !toast.isEmpty {
+            // In-fullscreen toast overlay so actions & Apple Pencil double-tap give instant feedback
+            if let toast = toastMessage ?? pencilController.toolSwitchFeedback, !toast.isEmpty {
                 Text(toast)
                     .font(.footnote.weight(.semibold))
                     .padding(.horizontal, 16)
