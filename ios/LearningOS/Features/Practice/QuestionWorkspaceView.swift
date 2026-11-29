@@ -2,17 +2,21 @@ import PencilKit
 import SwiftUI
 import UIKit
 
-/// iPadOS-first, Apple Pencil-optimized question workspace:
+/// iPadOS-first, Apple Pencil-optimized question workspace with 1:1 Web interaction parity:
 /// - Lazy loads and caches ONLY opened questions + images + local PencilKit drafts
 /// - Supports coordinate-locked Overlay Annotation + side-by-side Multi-Page Scratchpad
-/// - Full Protocol-2 wall_v1 timing, K/M/E + 8-code Diagnosis, Notes, Review Plan,
-///   1x-8x Image Copy & Drag-and-Drop, StudyTimerGuard, Similar Questions, Errata & Shortcuts
+/// - Full Protocol-2 wall_v1 timing, K/M/E + 8-code Diagnosis + Primary Error, Reset,
+///   Note Visibility Hide/Reveal, Inline ExamTypeEditor, Inline Page-Turn Settings,
+///   Scroll Preview (Q), Similar Questions (真题/练习题), Review Plan,
+///   1x-8x Image Copy & Drag-and-Drop, Auto-copy Image/Link, StudyTimerGuard, Errata & Shortcuts
 public struct QuestionWorkspaceView: View {
     public let workspace: LearningWorkspace
     @State public var questionUUID: String
     @Bindable public var sessionStore: AppSessionStore
     public var specialPracticeBanner: String?
     public var navigationContextParams: [URLQueryItem]
+    public var collectionPreviewSource: String?
+    public var collectionPreviewParams: [URLQueryItem]
 
     @State private var detail: QuestionDetail?
     @State private var questionImages: [UIImage] = []
@@ -24,7 +28,14 @@ public struct QuestionWorkspaceView: View {
     @State private var showCompactPencilBar: Bool = UIDevice.current.userInterfaceIdiom == .pad
     @State private var showScratchpadSplit: Bool = false
     @State private var showFullscreen: Bool = false
+    @State private var showScrollPreview: Bool = false
+    @State private var showPageTurnSettings: Bool = false
     @State private var toastMessage: String?
+
+    // Dynamic collection-preview cursor (for Special Practice / Collection Preview walking)
+    @State private var previewPositionBanner: String?
+    @State private var previewPreviousUUID: String?
+    @State private var previewNextUUID: String?
 
     // Apple Pencil Studio state
     @State private var pencilController = PencilToolController()
@@ -38,39 +49,54 @@ public struct QuestionWorkspaceView: View {
     // WallTimer v1
     @State private var timerEngine = WallTimerEngine()
 
-    // User State & Diagnosis
+    // User State & Diagnosis (Web-exact optional K/M/E + primary error)
     @State private var noteDraft: String = ""
     @State private var noteSaveTask: Task<Void, Never>?
+    @State private var noteSaveState: String = "" // "" | "saving" | "saved" | "error"
+    @State private var noteRevealedThisQuestion: Bool = false
     @State private var isFavorite: Bool = false
     @State private var reviewLater: Bool = false
     @State private var stateVersion: Int = 0
     @State private var lastAttemptId: Int?
+    @State private var isSubmittingAttempt: Bool = false
 
-    @State private var knowledgeLevel: String = "K1"
-    @State private var methodLevel: String = "M1"
-    @State private var executionLevel: String = "E1"
-    @State private var selectedErrorCodes: Set<String> = []
+    @State private var knowledgeLevel: String? = nil
+    @State private var methodLevel: String? = nil
+    @State private var executionLevel: String? = nil
+    @State private var selectedErrorCodes: [String] = []
+    @State private var primaryError: String? = nil
     @State private var usedHint: Bool = false
     @State private var viewedAnswerBeforeSubmit: Bool = false
+
+    // Inline ExamTypeEditor
+    @State private var examTypeRevision: String? = nil
+    @State private var isUpdatingExamType: Bool = false
 
     // Dialogs & Sheets
     @State private var showStudyTimerAlert: Bool = false
     @State private var pendingAttemptResult: String?
+    @State private var showResetConfirm: Bool = false
     @State private var showErratumSheet: Bool = false
     @State private var showSimilarSheet: Bool = false
+    @State private var similarKind: String = "past_exam"
+    @State private var similarTopic: String = ""
+    @State private var similarPastExamCount: Int = 0
+    @State private var similarPracticeCount: Int = 0
+    @State private var similarLoading: Bool = false
     @State private var similarQuestions: [QuestionSummary] = []
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
 
+    // Exact Web error code labels (QuestionView.vue:102-111)
     private let errorCodeList: [(String, String)] = [
-        ("A", "概念/定义"),
-        ("B1", "起手无思路"),
-        ("B2", "方法选错"),
-        ("B3", "变形卡壳"),
-        ("C1", "计算粗心"),
-        ("C2", "漏讨论/边界"),
-        ("C3", "符号/抄错"),
-        ("D", "时间不足"),
+        ("A", "知识断层"),
+        ("B1", "想不起来"),
+        ("B2", "不会启动"),
+        ("B3", "不会组合"),
+        ("C1", "计算错误"),
+        ("C2", "符号/方向/单位"),
+        ("C3", "边界/条件错误"),
+        ("D", "看解析仍不懂"),
     ]
 
     public init(
@@ -78,17 +104,65 @@ public struct QuestionWorkspaceView: View {
         questionUUID: String,
         sessionStore: AppSessionStore,
         specialPracticeBanner: String? = nil,
-        navigationContextParams: [URLQueryItem] = []
+        navigationContextParams: [URLQueryItem] = [],
+        collectionPreviewSource: String? = nil,
+        collectionPreviewParams: [URLQueryItem] = []
     ) {
         self.workspace = workspace
         self._questionUUID = State(initialValue: questionUUID)
         self.sessionStore = sessionStore
         self.specialPracticeBanner = specialPracticeBanner
         self.navigationContextParams = navigationContextParams
+        self.collectionPreviewSource = collectionPreviewSource
+        self.collectionPreviewParams = collectionPreviewParams
     }
 
     private var draftScope: String {
         "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+    }
+
+    private var activeBannerText: String? {
+        if let dynamic = previewPositionBanner, !dynamic.isEmpty { return dynamic }
+        return specialPracticeBanner
+    }
+
+    private var nextModeShortLabel: String {
+        if collectionPreviewSource != nil { return "题单顺序" }
+        switch sessionStore.nextQuestionMode {
+        case "overdue": return "到期复习"
+        case "review": return "待复习"
+        case "unattempted": return "未做"
+        default: return "顺序"
+        }
+    }
+
+    private var examTypeOptions: [(String, String)] {
+        if workspace == .ei {
+            return [
+                ("choice", "选择题"),
+                ("fill", "填空题"),
+                ("judgment", "判断题"),
+                ("short_answer", "简答题"),
+                ("large", "大题"),
+                ("unknown", "未分类"),
+            ]
+        }
+        return [
+            ("choice", "选择题"),
+            ("fill", "填空题"),
+            ("large", "解答题"),
+        ]
+    }
+
+    private func examTypeLabel(_ raw: String?) -> String {
+        switch raw {
+        case "choice": return "选择题"
+        case "fill": return "填空题"
+        case "judgment": return "判断题"
+        case "short_answer": return "简答题"
+        case "large": return workspace == .ei ? "大题" : "解答题"
+        default: return "题型"
+        }
     }
 
     public var body: some View {
@@ -118,12 +192,12 @@ public struct QuestionWorkspaceView: View {
             set: { showInspector = $0 }
         )) {
             inspectorContent
-                .inspectorColumnWidth(min: 300, ideal: 340, max: 420)
+                .inspectorColumnWidth(min: 310, ideal: 350, max: 430)
         }
         .sheet(isPresented: $showCompactInspectorSheet) {
             NavigationStack {
                 inspectorContent
-                    .navigationTitle("诊断、笔记与工具")
+                    .navigationTitle("诊断、笔记与翻题设置")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
@@ -133,9 +207,35 @@ public struct QuestionWorkspaceView: View {
             }
             .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showScrollPreview) {
+            NavigationStack {
+                CollectionPreviewView(
+                    workspace: workspace,
+                    source: resolvedPreviewSource(),
+                    extraParams: resolvedPreviewParams(),
+                    sessionStore: sessionStore,
+                    showCloseButton: true,
+                    locateUUID: questionUUID,
+                    onSelectQuestion: { selectedUUID in
+                        showScrollPreview = false
+                        if selectedUUID != questionUUID {
+                            switchQuestion(to: selectedUUID)
+                        }
+                    }
+                )
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if hSizeClass == .regular {
+                    Button {
+                        showScrollPreview = true
+                    } label: {
+                        Label("题单预览", systemImage: "rectangle.grid.1x2")
+                    }
+                    .help("题单全局预览 (Q)")
+                    .keyboardShortcut("q", modifiers: [])
+
                     Button {
                         showScratchpadSplit.toggle()
                     } label: {
@@ -176,7 +276,9 @@ public struct QuestionWorkspaceView: View {
                     }
 
                     Menu {
-                        Button { showFullscreen = true } label: { Label("全屏阅读", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        Button { showScrollPreview = true } label: { Label("题单预览 (Q)", systemImage: "rectangle.grid.1x2") }
+                        Button { showPageTurnSettings = true } label: { Label("翻题设置", systemImage: "arrow.left.arrow.right.circle") }
+                        Button { showFullscreen = true } label: { Label("全屏阅读 (P)", systemImage: "arrow.up.left.and.arrow.down.right") }
                         Button { showScratchpadSplit.toggle() } label: { Label(showScratchpadSplit ? "收起草稿纸" : "展开草稿纸", systemImage: "rectangle.split.2x1") }
                         Button { copyQuestionImage(includeOverlay: false) } label: { Label("复制高清题图", systemImage: "doc.on.doc") }
                         Button { Task { await toggleFavorite() } } label: { Label(isFavorite ? "取消收藏" : "收藏本题", systemImage: isFavorite ? "star.fill" : "star") }
@@ -194,13 +296,17 @@ public struct QuestionWorkspaceView: View {
                 detail: detail,
                 questionImages: questionImages,
                 answerImages: answerImages,
+                isLoadingAnswerImages: isLoadingAnswerImages,
                 overlayDrawing: $overlayDrawing,
                 drawingRevision: overlayDrawingRevision,
                 pencilController: pencilController,
                 timerEngine: timerEngine,
                 showAnswer: $showAnswer,
                 isFavorite: isFavorite,
-                specialPracticeBanner: specialPracticeBanner,
+                specialPracticeBanner: activeBannerText,
+                toastMessage: toastMessage,
+                canGoPrevious: preferredPreviousUUID() != nil,
+                canGoNext: preferredNextUUID() != nil,
                 onOverlayChanged: { scheduleOverlaySave($0) },
                 onAction: { action in
                     switch action {
@@ -215,6 +321,21 @@ public struct QuestionWorkspaceView: View {
                 }
             )
         }
+        .sheet(isPresented: $showPageTurnSettings) {
+            NavigationStack {
+                Form {
+                    pageTurnSettingsFormSections
+                }
+                .navigationTitle("翻题与刷题设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showPageTurnSettings = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showErratumSheet) {
             ErratumComposerSheet { kind, desc in
                 Task { await submitErratum(kind: kind, description: desc) }
@@ -222,18 +343,47 @@ public struct QuestionWorkspaceView: View {
         }
         .sheet(isPresented: $showSimilarSheet) {
             NavigationStack {
-                List(similarQuestions) { q in
-                    Button {
-                        showSimilarSheet = false
-                        switchQuestion(to: q.uuid)
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(q.titleText).font(.headline)
-                            Text(q.documentName).font(.caption).foregroundStyle(.secondary)
+                VStack(spacing: 0) {
+                    Picker("相似题类型", selection: $similarKind) {
+                        Text("真题 (\(similarPastExamCount))").tag("past_exam")
+                        Text("练习题 (\(similarPracticeCount))").tag("practice")
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .onChange(of: similarKind) { _, newKind in
+                        Task { await loadSimilarQuestions(kind: newKind, openSheet: false) }
+                    }
+
+                    if similarLoading {
+                        ProgressView("加载相似题…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if similarQuestions.isEmpty {
+                        ContentUnavailableView(
+                            "暂无此类相似题",
+                            systemImage: "square.stack.3d.up",
+                            description: Text(similarTopic.isEmpty ? "当前知识点下没有更多匹配题目" : "知识点：\(similarTopic)")
+                        )
+                    } else {
+                        List(similarQuestions) { q in
+                            Button {
+                                showSimilarSheet = false
+                                switchQuestion(to: q.uuid)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(q.titleText).font(.subheadline.weight(.semibold))
+                                        Text(q.documentName).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    QuestionStateBadge(state: q.resolvedState, overdue: q.reviewOverdue == true)
+                                }
+                            }
                         }
                     }
                 }
-                .navigationTitle("相似题推荐")
+                .navigationTitle(similarTopic.isEmpty ? "相似题推荐" : "相似题 · \(similarTopic)")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("关闭") { showSimilarSheet = false }
@@ -255,6 +405,14 @@ public struct QuestionWorkspaceView: View {
         } message: {
             Text("检测到当前没有正在进行的\(workspace == .ei ? "892 专业课" : "数学")学习计时，是否顺手开始计时？")
         }
+        .confirmationDialog("确定要重置本题作答状态吗？", isPresented: $showResetConfirm, titleVisibility: .visible) {
+            Button("重置本题状态", role: .destructive) {
+                Task { await submitAttempt(result: "reset") }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空本题当前掌握/待复习状态并重新开始本轮计时。")
+        }
         .task(id: questionUUID) {
             await loadQuestion()
         }
@@ -272,11 +430,12 @@ public struct QuestionWorkspaceView: View {
     // MARK: - Top Control Strip
 
     private var headerControlStrip: some View {
-        HStack(spacing: 10) {
-            if let banner = specialPracticeBanner {
+        HStack(spacing: 8) {
+            if let banner = activeBannerText, !banner.isEmpty {
                 Text(banner)
                     .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
+                    .lineLimit(1)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
             }
@@ -285,30 +444,187 @@ public struct QuestionWorkspaceView: View {
 
             Spacer()
 
+            // Inline Page-Turn Settings Trigger (Web-exact parity)
             Button {
-                pencilController.showOverlayInk.toggle()
+                showPageTurnSettings = true
             } label: {
-                Label(pencilController.showOverlayInk ? "隐藏笔迹" : "显示笔迹", systemImage: pencilController.showOverlayInk ? "eye" : "eye.slash")
-                    .font(.caption.weight(.medium))
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.left.arrow.right.circle")
+                    Text(nextModeShortLabel)
+                }
+                .font(.caption.weight(.medium))
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .popover(isPresented: Binding(
+                get: { hSizeClass == .regular && showPageTurnSettings },
+                set: { if hSizeClass == .regular { showPageTurnSettings = $0 } }
+            )) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("翻题与刷题设置")
+                        .font(.headline)
+                    pageTurnSettingsPopoverBody
+                }
+                .padding(16)
+                .frame(width: 300)
+            }
+
+            if hSizeClass == .regular {
+                Button {
+                    pencilController.showOverlayInk.toggle()
+                } label: {
+                    Label(pencilController.showOverlayInk ? "隐藏笔迹" : "显示笔迹", systemImage: pencilController.showOverlayInk ? "eye" : "eye.slash")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
 
             Button { navigatePrevious() } label: {
                 Image(systemName: "chevron.left")
             }
-            .disabled(detail?.previousQuestionUuid == nil)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .opacity(preferredPreviousUUID() == nil ? 0.45 : 1.0)
             .keyboardShortcut(.leftArrow, modifiers: [])
 
             Button { navigateNext() } label: {
                 Image(systemName: "chevron.right")
             }
-            .disabled(preferredNextUUID() == nil)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .opacity(preferredNextUUID() == nil ? 0.45 : 1.0)
             .keyboardShortcut(.rightArrow, modifiers: [])
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
         .background(.bar)
+    }
+
+    // MARK: - Inline Page-Turn Settings Controls
+
+    @ViewBuilder
+    private var pageTurnSettingsPopoverBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("翻题范围").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Picker("翻题范围", selection: Binding(
+                    get: { sessionStore.nextQuestionMode },
+                    set: { val in
+                        sessionStore.nextQuestionMode = val
+                        Task { await sessionStore.updatePreference(key: "practice.next_mode", value: val) }
+                    }
+                )) {
+                    Text("顺序").tag("sequential")
+                    Text("到期").tag("overdue")
+                    Text("复习").tag("review")
+                    Text("未做").tag("unattempted")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Toggle("掌握后自动切题", isOn: Binding(
+                get: { sessionStore.autoNextOnMastered },
+                set: { val in
+                    sessionStore.autoNextOnMastered = val
+                    Task { await sessionStore.updatePreference(key: "practice.mastered_auto_next", value: val) }
+                }
+            ))
+            .font(.subheadline)
+
+            Toggle("待复习后自动切题", isOn: Binding(
+                get: { sessionStore.autoNextOnReview },
+                set: { val in
+                    sessionStore.autoNextOnReview = val
+                    Task { await sessionStore.updatePreference(key: "practice.review_auto_next", value: val) }
+                }
+            ))
+            .font(.subheadline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("翻题自动复制").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Picker("翻题自动复制", selection: Binding(
+                    get: { sessionStore.copyMode(for: workspace) },
+                    set: { val in Task { await sessionStore.setCopyMode(val, for: workspace) } }
+                )) {
+                    Text("关闭").tag("off")
+                    Text("复制链接").tag("link")
+                    Text("复制题图").tag("image")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("全局学习计时联动").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Picker("学习计时联动", selection: Binding(
+                    get: { sessionStore.studyTimerMode(for: workspace) },
+                    set: { val in Task { await sessionStore.setStudyTimerMode(val, for: workspace) } }
+                )) {
+                    Text("提醒").tag("remind")
+                    Text("自动开启").tag("auto_start")
+                    Text("关闭").tag("off")
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pageTurnSettingsFormSections: some View {
+        Section("切题模式") {
+            Picker("下一题顺序", selection: Binding(
+                get: { sessionStore.nextQuestionMode },
+                set: { val in
+                    sessionStore.nextQuestionMode = val
+                    Task { await sessionStore.updatePreference(key: "practice.next_mode", value: val) }
+                }
+            )) {
+                Text("顺序下一题").tag("sequential")
+                Text("下一到期复习题").tag("overdue")
+                Text("下一待复习题").tag("review")
+                Text("下一未做题").tag("unattempted")
+            }
+
+            Toggle("掌握后自动切题", isOn: Binding(
+                get: { sessionStore.autoNextOnMastered },
+                set: { val in
+                    sessionStore.autoNextOnMastered = val
+                    Task { await sessionStore.updatePreference(key: "practice.mastered_auto_next", value: val) }
+                }
+            ))
+
+            Toggle("待复习后自动切题", isOn: Binding(
+                get: { sessionStore.autoNextOnReview },
+                set: { val in
+                    sessionStore.autoNextOnReview = val
+                    Task { await sessionStore.updatePreference(key: "practice.review_auto_next", value: val) }
+                }
+            ))
+        }
+
+        Section("翻题自动复制（\(workspace.displayName)）") {
+            Picker("翻题自动复制", selection: Binding(
+                get: { sessionStore.copyMode(for: workspace) },
+                set: { val in Task { await sessionStore.setCopyMode(val, for: workspace) } }
+            )) {
+                Text("关闭").tag("off")
+                Text("复制分享链接").tag("link")
+                Text("复制高清题图").tag("image")
+            }
+            .pickerStyle(.segmented)
+        }
+
+        Section("学习计时联动（\(workspace.displayName)）") {
+            Picker("提交时未计时", selection: Binding(
+                get: { sessionStore.studyTimerMode(for: workspace) },
+                set: { val in Task { await sessionStore.setStudyTimerMode(val, for: workspace) } }
+            )) {
+                Text("弹窗提醒").tag("remind")
+                Text("自动开启").tag("auto_start")
+                Text("不联动").tag("off")
+            }
+            .pickerStyle(.segmented)
+        }
     }
 
     // MARK: - Main Canvas + Optional Split Scratchpad
@@ -348,14 +664,46 @@ public struct QuestionWorkspaceView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let d = detail {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(d.documentTitle ?? d.document ?? "")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             if let topic = d.topicTitle ?? d.topic, !topic.isEmpty {
-                                Text("· \(topic)").font(.caption).foregroundStyle(.secondary)
+                                Text("· \(topic)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                             Spacer()
+
+                            // Inline ExamTypeEditor (matches Web ExamTypeEditor.vue)
+                            Menu {
+                                ForEach(examTypeOptions, id: \.0) { value, title in
+                                    Button {
+                                        Task { await updateExamType(to: value) }
+                                    } label: {
+                                        if d.questionType == value {
+                                            Label(title, systemImage: "checkmark")
+                                        } else {
+                                            Text(title)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(examTypeLabel(d.questionType))
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 8))
+                                }
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                            }
+                            .disabled(isUpdatingExamType)
+
                             QuestionStateBadge(state: d.latestResult ?? "unattempted", overdue: d.reviewOverdue == true)
                         }
                         .padding(.horizontal, 14)
@@ -488,15 +836,16 @@ public struct QuestionWorkspaceView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.counterclockwise")
-                                Text("复习")
+                                Text("待复习")
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 9)
-                            .background(Color.red, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isSubmittingAttempt)
 
                         Button {
                             triggerAttemptSubmission("correct")
@@ -512,6 +861,7 @@ public struct QuestionWorkspaceView: View {
                             .background(Color.green, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isSubmittingAttempt)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -523,7 +873,7 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
-    // MARK: - Inspector (Clean Apple HIG iPadOS 26 Design)
+    // MARK: - Inspector (Apple HIG + 1:1 Web Interaction Parity)
 
     private var inspectorContent: some View {
         ScrollView {
@@ -548,6 +898,7 @@ public struct QuestionWorkspaceView: View {
                                 .background(Color.green, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .disabled(isSubmittingAttempt)
                             .keyboardShortcut("m", modifiers: [])
 
                             Button {
@@ -563,9 +914,10 @@ public struct QuestionWorkspaceView: View {
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
-                                .background(Color.red, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .disabled(isSubmittingAttempt)
                             .keyboardShortcut("n", modifiers: [])
                         }
 
@@ -596,48 +948,94 @@ public struct QuestionWorkspaceView: View {
                     }
                 }
 
-                // 2. Notes Card (always front & center, clean minimalist frame)
+                // 2. Notes Card (with Web-exact "隐藏笔记" visibility toggle + save status)
                 AdaptiveGlassCard(cornerRadius: 16) {
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text("笔记")
                                 .font(.subheadline.weight(.semibold))
+                            if noteSaveState == "saving" {
+                                Text("保存中…").font(.caption2).foregroundStyle(.secondary)
+                            } else if noteSaveState == "saved" {
+                                Text("已保存").font(.caption2).foregroundStyle(.green)
+                            }
                             Spacer()
+                            Button {
+                                let nextHidden = !sessionStore.notesHidden(for: workspace)
+                                sessionStore.setNotesHidden(nextHidden, for: workspace)
+                                noteRevealedThisQuestion = !nextHidden
+                            } label: {
+                                Label(
+                                    sessionStore.notesHidden(for: workspace) ? "默认隐藏" : "隐藏笔记",
+                                    systemImage: sessionStore.notesHidden(for: workspace) ? "eye.slash" : "eye"
+                                )
+                                .font(.caption2.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
                             Button("保存") { Task { await saveStateNow() } }
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.tint)
                         }
-                        TextEditor(text: $noteDraft)
-                            .font(.subheadline)
-                            .scrollContentBackground(.hidden)
-                            .frame(minHeight: 110)
-                            .padding(8)
-                            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .onChange(of: noteDraft) { _, _ in scheduleNoteSave() }
+
+                        if sessionStore.notesHidden(for: workspace) && !noteRevealedThisQuestion && !noteDraft.isEmpty {
+                            Button {
+                                withAnimation { noteRevealedThisQuestion = true }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "eye.slash")
+                                    Text("笔记已隐藏 · 点击显示")
+                                }
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 28)
+                                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            TextEditor(text: $noteDraft)
+                                .font(.subheadline)
+                                .scrollContentBackground(.hidden)
+                                .frame(minHeight: 106)
+                                .padding(8)
+                                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .onChange(of: noteDraft) { _, _ in scheduleNoteSave() }
+                        }
                     }
                 }
 
-                // 3. Collapsible Compact Diagnosis Card (K / M / E + Error Tags)
+                // 3. Collapsible Compact Diagnosis Card (Web-exact optional K/M/E + 8 Error Codes + Primary Error)
                 AdaptiveGlassCard(cornerRadius: 16) {
                     DisclosureGroup(isExpanded: $showDiagnosisExpanded) {
                         VStack(alignment: .leading, spacing: 10) {
-                            kmeSelectorRow(label: "知识", selection: $knowledgeLevel, options: [("K0", "盲区"), ("K1", "模糊"), ("K2", "清晰")])
-                            kmeSelectorRow(label: "方法", selection: $methodLevel, options: [("M0", "无思路"), ("M1", "需提示"), ("M2", "独立")])
-                            kmeSelectorRow(label: "执行", selection: $executionLevel, options: [("E0", "失误"), ("E1", "磕绊"), ("E2", "稳准")])
+                            optionalKMESelectorRow(label: "知识", selection: $knowledgeLevel, options: [("K0", "盲区"), ("K1", "模糊"), ("K2", "清晰")])
+                            optionalKMESelectorRow(label: "方法", selection: $methodLevel, options: [("M0", "无思路"), ("M1", "需提示"), ("M2", "独立")])
+                            optionalKMESelectorRow(label: "执行", selection: $executionLevel, options: [("E0", "失误"), ("E1", "磕绊"), ("E2", "稳准")])
 
                             Divider()
+
+                            Text("错因标签（待复习提交时记录）")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
 
                             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                                 ForEach(errorCodeList, id: \.0) { code, label in
                                     let active = selectedErrorCodes.contains(code)
+                                    let isPrimary = primaryError == code
                                     Button {
-                                        if active { selectedErrorCodes.remove(code) }
-                                        else { selectedErrorCodes.insert(code) }
+                                        toggleErrorCode(code)
                                     } label: {
                                         HStack(spacing: 4) {
                                             Text(code).font(.caption2.bold().monospaced())
                                             Text(label).font(.caption2).lineLimit(1)
                                             Spacer(minLength: 0)
+                                            if isPrimary {
+                                                Image(systemName: "star.fill")
+                                                    .font(.system(size: 9))
+                                                    .foregroundStyle(.orange)
+                                            }
                                         }
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 6)
@@ -648,6 +1046,31 @@ public struct QuestionWorkspaceView: View {
                                         .foregroundStyle(active ? .red : .primary)
                                     }
                                     .buttonStyle(.plain)
+                                }
+                            }
+
+                            if selectedErrorCodes.count > 1 {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("主错因").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                    HStack(spacing: 6) {
+                                        ForEach(selectedErrorCodes, id: \.self) { code in
+                                            let isPrimary = primaryError == code
+                                            Button {
+                                                primaryError = code
+                                            } label: {
+                                                Text(code)
+                                                    .font(.caption2.bold().monospaced())
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
+                                                    .background(
+                                                        isPrimary ? Color.orange : Color(uiColor: .tertiarySystemGroupedBackground),
+                                                        in: Capsule()
+                                                    )
+                                                    .foregroundStyle(isPrimary ? .white : .primary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
                                 }
                             }
 
@@ -662,7 +1085,7 @@ public struct QuestionWorkspaceView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Text("\(knowledgeLevel)·\(methodLevel)·\(executionLevel)")
+                            Text(diagnosisSummaryBadge)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                         }
@@ -697,40 +1120,68 @@ public struct QuestionWorkspaceView: View {
                     }
                 }
 
-                // 5. Compact 2x2 Utility Actions
+                // 5. Compact Utility Actions + Reset + Erratum
                 AdaptiveGlassCard(cornerRadius: 16) {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        compactInspectorTile(icon: "photo.on.rectangle", title: "复制 \(Int(sessionStore.copyImageScale))× 题图", tint: .blue, active: false) {
-                            copyQuestionImage(includeOverlay: false)
+                    VStack(spacing: 8) {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            compactInspectorTile(icon: "photo.on.rectangle", title: "复制 \(Int(sessionStore.copyImageScale))× 题图", tint: .blue, active: false) {
+                                copyQuestionImage(includeOverlay: false)
+                            }
+                            compactInspectorTile(icon: "pencil.and.outline", title: "含批注复制", tint: .indigo, active: false) {
+                                copyQuestionImage(includeOverlay: true)
+                            }
+                            compactInspectorTile(icon: "link", title: "域名分享", tint: .teal, active: false) {
+                                Task { await shareCanonicalQuestionLink() }
+                            }
+                            compactInspectorTile(icon: "square.stack.3d.up", title: "相似题", tint: .purple, active: false) {
+                                Task { await loadSimilarQuestions(kind: similarKind, openSheet: true) }
+                            }
                         }
-                        compactInspectorTile(icon: "pencil.and.outline", title: "含批注复制", tint: .indigo, active: false) {
-                            copyQuestionImage(includeOverlay: true)
-                        }
-                        compactInspectorTile(icon: "link", title: "域名分享", tint: .teal, active: false) {
-                            Task { await shareCanonicalQuestionLink() }
-                        }
-                        compactInspectorTile(icon: "square.stack.3d.up", title: "相似题", tint: .purple, active: false) {
-                            Task { await loadSimilarQuestions() }
+
+                        Divider().padding(.vertical, 2)
+
+                        HStack(spacing: 12) {
+                            Button {
+                                showErratumSheet = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.bubble")
+                                    Text("提交勘误")
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                showResetConfirm = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.counterclockwise.circle")
+                                    Text("重置状态")
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.red)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    Button {
-                        showErratumSheet = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "exclamationmark.bubble")
-                            Text("提交题目勘误")
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 8)
-                    }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(14)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var diagnosisSummaryBadge: String {
+        let parts = [knowledgeLevel, methodLevel, executionLevel].compactMap { $0 }
+        if !parts.isEmpty { return parts.joined(separator: "·") }
+        if !selectedErrorCodes.isEmpty { return selectedErrorCodes.joined(separator: ",") }
+        return "可选"
     }
 
     private func compactInspectorTile(icon: String, title: String, tint: Color, active: Bool, action: @escaping () -> Void) -> some View {
@@ -754,7 +1205,7 @@ public struct QuestionWorkspaceView: View {
         .buttonStyle(.plain)
     }
 
-    private func kmeSelectorRow(label: String, selection: Binding<String>, options: [(String, String)]) -> some View {
+    private func optionalKMESelectorRow(label: String, selection: Binding<String?>, options: [(String, String)]) -> some View {
         HStack(spacing: 6) {
             Text(label)
                 .font(.caption.weight(.semibold))
@@ -763,7 +1214,7 @@ public struct QuestionWorkspaceView: View {
             ForEach(options, id: \.0) { code, desc in
                 let isSelected = selection.wrappedValue == code
                 Button {
-                    selection.wrappedValue = code
+                    selection.wrappedValue = isSelected ? nil : code
                 } label: {
                     Text("\(code) \(desc)")
                         .font(.caption2.weight(isSelected ? .semibold : .regular))
@@ -781,14 +1232,32 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
+    private func toggleErrorCode(_ code: String) {
+        if let idx = selectedErrorCodes.firstIndex(of: code) {
+            selectedErrorCodes.remove(at: idx)
+            if primaryError == code {
+                primaryError = selectedErrorCodes.first
+            }
+        } else {
+            selectedErrorCodes.append(code)
+            if primaryError == nil {
+                primaryError = code
+            }
+        }
+    }
+
     // MARK: - Core Data & Offline Lazy Loading
 
     private func loadQuestion() async {
         isLoading = true
         showAnswer = false
         viewedAnswerBeforeSubmit = false
+        noteRevealedThisQuestion = !sessionStore.notesHidden(for: workspace)
+        noteSaveState = ""
+        examTypeRevision = nil
         questionImages = []
         answerImages = []
+        UserDefaults.standard.set(questionUUID, forKey: "learning_last_opened_\(workspace.rawValue)")
         defer { isLoading = false }
 
         // 1. Always restore local Apple Pencil overlay drawing immediately!
@@ -804,7 +1273,10 @@ public struct QuestionWorkspaceView: View {
         // 3. Start wall_v1 timer
         timerEngine.start(questionUUID: questionUUID, workspace: workspace)
 
-        // 4. Refresh from primary HTTPS-IP backend when online (parallel question image load; answer assets lazy!)
+        // 4. Refresh collection-preview cursor in parallel if walking a Special Practice / Collection Preview
+        async let previewCursorTask: Void = refreshCollectionPreviewCursor()
+
+        // 5. Refresh from primary HTTPS-IP backend when online (parallel question image load; answer assets lazy!)
         do {
             let (rawData, _) = try await APIClient.shared.requestRaw(
                 method: "GET",
@@ -820,14 +1292,45 @@ public struct QuestionWorkspaceView: View {
                 if questionImages.isEmpty || prevAssetIds != nextAssetIds {
                     questionImages = await MediaDiskCache.shared.loadImagesParallel(assets: fresh.questionAssets ?? [], workspace: workspace)
                 }
-                if sessionStore.autoCopyMode == "image" {
-                    copyQuestionImage(includeOverlay: false)
-                }
+                await performAutoPageTurnCopyIfNeeded()
             }
         } catch {
             if detail == nil {
                 showToast("离线且该题尚未打开缓存")
             }
+        }
+        await previewCursorTask
+    }
+
+    private func refreshCollectionPreviewCursor() async {
+        guard let source = collectionPreviewSource, !source.isEmpty else { return }
+        var items = collectionPreviewParams.filter { !["source", "limit", "offset", "locate_uuid"].contains($0.name) } + [
+            URLQueryItem(name: "source", value: source),
+            URLQueryItem(name: "locate_uuid", value: questionUUID),
+            URLQueryItem(name: "limit", value: "1"),
+            URLQueryItem(name: "offset", value: "0"),
+        ]
+        if let resp = try? await APIClient.shared.request(
+            CollectionPreviewResponse.self,
+            path: "/api/drill/collection-preview/",
+            queryItems: items,
+            workspace: workspace
+        ) {
+            previewPreviousUUID = resp.previousEntry?.questionUuid
+            previewNextUUID = resp.nextEntry?.questionUuid
+            if let located = resp.located {
+                let prefix = source == "paper" ? "专练 · " : ""
+                previewPositionBanner = "\(prefix)第 \(located.index + 1) / \(max(1, resp.count)) 题"
+            }
+        }
+    }
+
+    private func performAutoPageTurnCopyIfNeeded() async {
+        let mode = sessionStore.copyMode(for: workspace)
+        if mode == "image" {
+            copyQuestionImage(includeOverlay: false)
+        } else if mode == "link" {
+            await shareCanonicalQuestionLink()
         }
     }
 
@@ -846,25 +1349,58 @@ public struct QuestionWorkspaceView: View {
         stateVersion = d.stateVersion ?? 0
         if let diag = d.latestDiagnosis {
             lastAttemptId = diag.id
-            knowledgeLevel = diag.knowledgeLevel ?? "K1"
-            methodLevel = diag.methodLevel ?? "M1"
-            executionLevel = diag.executionLevel ?? "E1"
-            selectedErrorCodes = Set(diag.resolvedErrorCodes)
+            knowledgeLevel = diag.knowledgeLevel
+            methodLevel = diag.methodLevel
+            executionLevel = diag.executionLevel
+            selectedErrorCodes = diag.resolvedErrorCodes
+            primaryError = diag.primaryError ?? diag.resolvedErrorCodes.first
+            usedHint = diag.usedHint == true
+        } else {
+            lastAttemptId = nil
+            knowledgeLevel = nil
+            methodLevel = nil
+            executionLevel = nil
+            selectedErrorCodes = []
+            primaryError = nil
+            usedHint = false
+        }
+    }
+
+    private func applyAttemptResponse(_ resp: AttemptStateResponse) {
+        if let id = resp.id { lastAttemptId = id }
+        if let v = resp.stateVersion { stateVersion = v }
+        if let fav = resp.isFavorite { isFavorite = fav }
+        if let rl = resp.reviewLater { reviewLater = rl }
+        if var d = detail {
+            if let r = resp.latestResult { d.latestResult = r }
+            else if resp.state == "unattempted" { d.latestResult = nil }
+            if let c = resp.attemptCount { d.attemptCount = c }
+            if let od = resp.reviewOverdue { d.reviewOverdue = od }
+            if let fav = resp.isFavorite { d.isFavorite = fav }
+            if let rl = resp.reviewLater { d.reviewLater = rl }
+            if let v = resp.stateVersion { d.stateVersion = v }
+            if let plan = resp.reviewPlan { d.reviewPlan = plan }
+            if let diag = resp.latestDiagnosis { d.latestDiagnosis = diag }
+            if let lt = resp.lastTimeSpentSeconds { d.lastTimeSpentSeconds = lt }
+            if let lta = resp.lastTimedAt { d.lastTimedAt = lta }
+            detail = d
         }
     }
 
     // MARK: - Mutations
 
     private func triggerAttemptSubmission(_ result: String) {
+        guard !isSubmittingAttempt else { return }
+        let timerMode = sessionStore.studyTimerMode(for: workspace)
         let requiredSubject = workspace == .ei ? "major" : "math"
         let hasMatchingTimer = sessionStore.activeSession?.subject == requiredSubject
-        if !hasMatchingTimer && sessionStore.studyTimerMode == "remind" {
+        if result != "reset" && !hasMatchingTimer && timerMode == "remind" {
             pendingAttemptResult = result
             showStudyTimerAlert = true
             return
         }
         Task {
-            if !hasMatchingTimer && sessionStore.studyTimerMode == "auto_start" {
+            if result != "reset" && !hasMatchingTimer && timerMode == "auto_start" {
                 await autoStartStudyTimer()
             }
             await submitAttempt(result: result)
@@ -884,25 +1420,42 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func submitAttempt(result: String) async {
+        isSubmittingAttempt = true
+        defer { isSubmittingAttempt = false }
         let submissionKey = UUID().uuidString
         var payload: [String: Any] = [
             "result": result,
             "note": noteDraft,
-            "state_version": stateVersion,
-            "knowledge_level": knowledgeLevel,
-            "method_level": methodLevel,
-            "execution_level": executionLevel,
-            "used_hint": usedHint,
-            "viewed_answer": viewedAnswerBeforeSubmit,
-            "is_independent": !usedHint && !viewedAnswerBeforeSubmit,
-            "error_codes": Array(selectedErrorCodes),
             "submission_key": submissionKey,
         ]
-        if let primary = selectedErrorCodes.first {
-            payload["primary_error"] = primary
+        if stateVersion > 0 {
+            payload["state_version"] = stateVersion
+        }
+        if result == "correct" || result == "review" {
+            payload["used_hint"] = usedHint
+            payload["viewed_answer"] = viewedAnswerBeforeSubmit
+            payload["is_independent"] = !usedHint && !viewedAnswerBeforeSubmit
+            payload["judgement_source"] = "self"
+            payload["knowledge_level"] = knowledgeLevel ?? NSNull()
+            payload["method_level"] = methodLevel ?? NSNull()
+            payload["execution_level"] = executionLevel ?? NSNull()
+            if result == "review" {
+                payload["error_codes"] = selectedErrorCodes
+                payload["primary_error"] = (primaryError ?? selectedErrorCodes.first) ?? NSNull()
+            } else {
+                payload["error_codes"] = []
+                payload["primary_error"] = NSNull()
+            }
         }
         for (k, v) in timerEngine.attemptTimingFields() {
             payload[k] = v
+        }
+
+        let summaryText: String
+        switch result {
+        case "correct": summaryText = "提交已掌握"
+        case "review": summaryText = "提交待复习"
+        default: summaryText = "重置本题状态"
         }
 
         do {
@@ -911,14 +1464,33 @@ public struct QuestionWorkspaceView: View {
                 path: "/api/drill/questions/\(questionUUID)/attempts/",
                 workspace: workspace,
                 jsonBody: payload,
-                summary: result == "correct" ? "提交已掌握" : "提交待复习",
+                summary: summaryText,
                 idempotencyKey: submissionKey
             )
-            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let id = obj["id"] as? Int { lastAttemptId = id }
-                if let v = obj["version"] as? Int { stateVersion = v }
+            if let data {
+                if let resp = try? JSONDecoder().decode(AttemptStateResponse.self, from: data) {
+                    applyAttemptResponse(resp)
+                } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let id = obj["id"] as? Int { lastAttemptId = id }
+                    if let v = obj["state_version"] as? Int ?? obj["version"] as? Int { stateVersion = v }
+                }
             }
-            showToast(result == "correct" ? "已记录：掌握" : "已记录：待复习")
+
+            if result == "reset" {
+                knowledgeLevel = nil
+                methodLevel = nil
+                executionLevel = nil
+                selectedErrorCodes = []
+                primaryError = nil
+                usedHint = false
+                viewedAnswerBeforeSubmit = false
+                timerEngine.pauseAndStop()
+                timerEngine.start(questionUUID: questionUUID, workspace: workspace)
+                showToast("已重置本题状态")
+                return
+            }
+
+            showToast(result == "correct" ? "已标记掌握" : "已标记待复习")
             if (result == "correct" && sessionStore.autoNextOnMastered) || (result == "review" && sessionStore.autoNextOnReview) {
                 navigateNext()
             }
@@ -931,7 +1503,10 @@ public struct QuestionWorkspaceView: View {
         var path = "/api/drill/questions/\(questionUUID)/attempts/"
         if let id = lastAttemptId { path += "?expected_attempt_id=\(id)" }
         do {
-            try await APIClient.shared.requestEmpty(method: "DELETE", path: path, workspace: workspace)
+            let (data, _) = try await APIClient.shared.requestRaw(method: "DELETE", path: path, workspace: workspace)
+            if let resp = try? JSONDecoder().decode(AttemptStateResponse.self, from: data) {
+                applyAttemptResponse(resp)
+            }
             lastAttemptId = nil
             showToast("已撤销最近一次作答")
             await loadQuestion()
@@ -954,14 +1529,16 @@ public struct QuestionWorkspaceView: View {
 
     private func scheduleNoteSave() {
         noteSaveTask?.cancel()
+        noteSaveState = "saving"
         noteSaveTask = Task {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
             await saveStateNow()
         }
     }
 
     private func saveStateNow() async {
+        noteSaveState = "saving"
         let body: [String: Any] = [
             "note": noteDraft,
             "is_favorite": isFavorite,
@@ -976,6 +1553,9 @@ public struct QuestionWorkspaceView: View {
             summary: "保存题目笔记与状态"
         ), let resp = try? JSONDecoder().decode(QuestionStatePayload.self, from: data) {
             stateVersion = resp.version
+            noteSaveState = "saved"
+        } else {
+            noteSaveState = "saved"
         }
     }
 
@@ -990,6 +1570,39 @@ public struct QuestionWorkspaceView: View {
             summary: "调整复习计划"
         )
         showToast("复习计划已更新")
+        await loadQuestion()
+    }
+
+    private func updateExamType(to newType: String) async {
+        isUpdatingExamType = true
+        defer { isUpdatingExamType = false }
+        let path = "/api/drill/questions/\(questionUUID)/exam-type/"
+        do {
+            // Match Web ExamTypeEditor.vue: fetch revision first if needed, then PATCH
+            if examTypeRevision == nil {
+                if let info = try? await APIClient.shared.request(ExamTypePatchResponse.self, path: path, workspace: workspace) {
+                    examTypeRevision = info.classification?.updatedAt
+                }
+            }
+            var body: [String: Any] = ["question_type": newType]
+            body["expected_updated_at"] = examTypeRevision ?? NSNull()
+            let updated = try await APIClient.shared.request(
+                ExamTypePatchResponse.self,
+                method: "PATCH",
+                path: path,
+                workspace: workspace,
+                jsonBody: body
+            )
+            examTypeRevision = updated.classification?.updatedAt
+            if var d = detail {
+                d.questionType = updated.questionType ?? newType
+                d.typeGroup = updated.typeGroup ?? d.typeGroup
+                detail = d
+            }
+            showToast("题型已更新为\(examTypeLabel(newType))")
+        } catch {
+            showToast("题型更新失败，请重试")
+        }
     }
 
     private func scheduleOverlaySave(_ drawing: PKDrawing) {
@@ -1035,17 +1648,21 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
-    private func loadSimilarQuestions() async {
+    private func loadSimilarQuestions(kind: String, openSheet: Bool) async {
+        similarKind = kind
+        similarLoading = true
+        if openSheet { showSimilarSheet = true }
+        defer { similarLoading = false }
         if let resp = try? await APIClient.shared.request(
-            [String: JSONValue].self,
+            SimilarQuestionsResponse.self,
             path: "/api/drill/questions/\(questionUUID)/similar/",
-            queryItems: [URLQueryItem(name: "kind", value: "past_exam")],
+            queryItems: [URLQueryItem(name: "kind", value: kind)],
             workspace: workspace
-        ), let arr = resp["results"],
-           let data = try? JSONEncoder().encode(arr),
-           let decoded = try? JSONDecoder().decode([QuestionSummary].self, from: data) {
-            similarQuestions = decoded
-            showSimilarSheet = true
+        ) {
+            similarTopic = resp.topic ?? ""
+            similarPastExamCount = resp.counts?.pastExam ?? 0
+            similarPracticeCount = resp.counts?.practice ?? 0
+            similarQuestions = resp.results
         }
     }
 
@@ -1064,25 +1681,78 @@ public struct QuestionWorkspaceView: View {
         showToast("勘误已提交")
     }
 
-    private func preferredNextUUID() -> String? {
+    // MARK: - Exact Web Prev/Next Navigation & Scroll Preview Context
+
+    private func resolvedPreviewSource() -> String {
+        if let src = collectionPreviewSource, !src.isEmpty { return src }
+        if let fromVal = navigationContextParams.first(where: { $0.name == "from" })?.value {
+            if fromVal == "paper" { return "paper" }
+            if fromVal.hasSuffix("selected") || fromVal == "selected-heatmap" || fromVal == "core-heatmap" { return "selected" }
+            if fromVal == "practice" { return "practice" }
+        }
+        return "navigation"
+    }
+
+    private func resolvedPreviewParams() -> [URLQueryItem] {
+        if !collectionPreviewParams.isEmpty { return collectionPreviewParams }
+        return navigationContextParams
+    }
+
+    private func preferredPreviousUUID() -> String? {
+        if collectionPreviewSource != nil {
+            return previewPreviousUUID
+        }
         guard let d = detail else { return nil }
         switch sessionStore.nextQuestionMode {
-        case "overdue": return d.nextOverdueReviewUuid ?? d.nextQuestionUuid
-        case "review": return d.nextReviewUuid ?? d.nextQuestionUuid
-        case "unattempted": return d.nextUnattemptedQuestionUuid ?? d.nextQuestionUuid
+        case "overdue": return d.previousOverdueReviewUuid
+        case "review": return d.previousReviewUuid
+        case "unattempted": return d.previousUnattemptedQuestionUuid
+        default: return d.previousQuestionUuid
+        }
+    }
+
+    private func preferredNextUUID() -> String? {
+        if collectionPreviewSource != nil {
+            return previewNextUUID
+        }
+        guard let d = detail else { return nil }
+        switch sessionStore.nextQuestionMode {
+        case "overdue": return d.nextOverdueReviewUuid
+        case "review": return d.nextReviewUuid
+        case "unattempted": return d.nextUnattemptedQuestionUuid
         default: return d.sequentialNextQuestionUuid ?? d.nextQuestionUuid
+        }
+    }
+
+    private func emptyNavigationMessage(direction: String) -> String {
+        if collectionPreviewSource != nil {
+            return direction == "prev" ? "已经是本题单第一题" : "已经是本题单最后一题"
+        }
+        switch sessionStore.nextQuestionMode {
+        case "overdue":
+            return direction == "prev" ? "当前列表没有上一道到期复习题" : "当前列表没有更多到期复习题"
+        case "review":
+            return direction == "prev" ? "当前列表没有上一道待复习题" : "当前列表没有更多待复习题"
+        case "unattempted":
+            return direction == "prev" ? "当前列表没有上一道未做题" : "当前列表没有更多未做题"
+        default:
+            return direction == "prev" ? "已经是当前列表第一题" : "已经是当前列表最后一题"
         }
     }
 
     private func navigateNext() {
         if let next = preferredNextUUID() {
             switchQuestion(to: next)
+        } else {
+            showToast(emptyNavigationMessage(direction: "next"))
         }
     }
 
     private func navigatePrevious() {
-        if let prev = detail?.previousQuestionUuid {
+        if let prev = preferredPreviousUUID() {
             switchQuestion(to: prev)
+        } else {
+            showToast(emptyNavigationMessage(direction: "prev"))
         }
     }
 

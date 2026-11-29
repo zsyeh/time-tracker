@@ -18,20 +18,68 @@ public final class AppSessionStore {
     public var activeWorkspace: LearningWorkspace = .drill
     public var authError: String?
 
-    // Synced UI & Study Preferences (mirrored from /api/user-preferences/)
+    // Synced UI & Study Preferences (1:1 exact Web schema keys in /api/user-preferences/)
     public var appearance: LearningAppearance = .system
     public var accent: LearningAccent = .blue
     public var copyImageScale: Double = 2.0
-    public var autoCopyMode: String = "off" // off | link | image
-    public var studyTimerMode: String = "remind" // remind | auto_start | off
+    public var drillCopyMode: String = "off" // off | link | image
+    public var eiCopyMode: String = "off" // off | link | image
+    public var drillStudyTimerMode: String = "remind" // remind | auto_start | off
+    public var eiStudyTimerMode: String = "remind" // remind | auto_start | off
     public var nextQuestionMode: String = "sequential" // sequential | overdue | review | unattempted
-    public var autoNextOnMastered: Bool = false
+    public var autoNextOnMastered: Bool = true // Web default is true!
     public var autoNextOnReview: Bool = false
+    public var hideNotesDrill: Bool = false
+    public var hideNotesEI: Bool = false
     public var sprintMode: String = "standard" // standard | sprint20
     public var sprintStartDate: String = LearningTime.todayShanghaiISO()
     public var preferenceConflictFields: [String] = []
 
+    public func copyMode(for workspace: LearningWorkspace) -> String {
+        workspace == .ei ? eiCopyMode : drillCopyMode
+    }
+
+    public func setCopyMode(_ mode: String, for workspace: LearningWorkspace) async {
+        if workspace == .ei {
+            eiCopyMode = mode
+            await updatePreference(key: "practice.ei.copy_mode", value: mode)
+        } else {
+            drillCopyMode = mode
+            await updatePreference(key: "practice.drill.copy_mode", value: mode)
+        }
+    }
+
+    public func studyTimerMode(for workspace: LearningWorkspace) -> String {
+        workspace == .ei ? eiStudyTimerMode : drillStudyTimerMode
+    }
+
+    public func setStudyTimerMode(_ mode: String, for workspace: LearningWorkspace) async {
+        if workspace == .ei {
+            eiStudyTimerMode = mode
+            await updatePreference(key: "practice.ei.study_timer_mode", value: mode)
+        } else {
+            drillStudyTimerMode = mode
+            await updatePreference(key: "practice.drill.study_timer_mode", value: mode)
+        }
+    }
+
+    public func notesHidden(for workspace: LearningWorkspace) -> Bool {
+        workspace == .ei ? hideNotesEI : hideNotesDrill
+    }
+
+    public func setNotesHidden(_ hidden: Bool, for workspace: LearningWorkspace) {
+        if workspace == .ei {
+            hideNotesEI = hidden
+            UserDefaults.standard.set(hidden, forKey: "learning_hide_notes_ei")
+        } else {
+            hideNotesDrill = hidden
+            UserDefaults.standard.set(hidden, forKey: "learning_hide_notes_drill")
+        }
+    }
+
     public init() {
+        self.hideNotesDrill = UserDefaults.standard.bool(forKey: "learning_hide_notes_drill")
+        self.hideNotesEI = UserDefaults.standard.bool(forKey: "learning_hide_notes_ei")
         APIClient.shared.onUnauthorized = { [weak self] in
             Task { @MainActor in
                 self?.handleSessionExpired()
@@ -189,19 +237,25 @@ public final class AppSessionStore {
         if let scale = v["practice.image_copy_scale"]?.doubleValue {
             copyImageScale = max(1, min(8, scale))
         }
-        if let copy = v["practice.auto_copy"]?.stringValue {
-            autoCopyMode = copy
+        if let copy = v["practice.drill.copy_mode"]?.stringValue {
+            drillCopyMode = copy
         }
-        if let st = v["practice.study_timer_mode"]?.stringValue {
-            studyTimerMode = st
+        if let copy = v["practice.ei.copy_mode"]?.stringValue {
+            eiCopyMode = copy
+        }
+        if let st = v["practice.drill.study_timer_mode"]?.stringValue {
+            drillStudyTimerMode = st
+        }
+        if let st = v["practice.ei.study_timer_mode"]?.stringValue {
+            eiStudyTimerMode = st
         }
         if let next = v["practice.next_mode"]?.stringValue {
             nextQuestionMode = next
         }
-        if let am = v["practice.auto_next_mastered"]?.boolValue {
+        if let am = v["practice.mastered_auto_next"]?.boolValue {
             autoNextOnMastered = am
         }
-        if let ar = v["practice.auto_next_review"]?.boolValue {
+        if let ar = v["practice.review_auto_next"]?.boolValue {
             autoNextOnReview = ar
         }
         if let plan = v["timer.goal_plan"]?.objectValue {

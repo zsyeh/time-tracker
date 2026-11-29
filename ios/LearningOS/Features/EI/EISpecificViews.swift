@@ -31,13 +31,35 @@ public struct EISelectedCollectionView: View {
     @Bindable public var sessionStore: AppSessionStore
 
     @State private var data: EISelectedResponse?
-    @State private var tierFilter: String = ""
+    @State private var tierFilter: String = "core" // Exact Web default!
     @State private var stateFilter: String = ""
     @State private var isLoading: Bool = false
+    @State private var showPreview: Bool = false
+    @State private var showReviewItems: Bool = false
 
     public init(subject: EISelectedSubject, sessionStore: AppSessionStore) {
         self.subject = subject
         self.sessionStore = sessionStore
+    }
+
+    private var collectionNavParams: [URLQueryItem] {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "collection", value: "\(subject.rawValue)_selected"),
+            URLQueryItem(name: "from", value: "\(subject.rawValue)-selected"),
+        ]
+        if !tierFilter.isEmpty { items.append(URLQueryItem(name: "tier", value: tierFilter)) }
+        if !stateFilter.isEmpty { items.append(URLQueryItem(name: "state", value: stateFilter)) }
+        return items
+    }
+
+    private var primaryStartQuestionUUID: String? {
+        guard let groups = data?.groups else { return nil }
+        for g in groups {
+            if let q = g.questions.first(where: { $0.resolvedState == "unattempted" }) {
+                return q.uuid
+            }
+        }
+        return groups.first?.questions.first?.uuid
     }
 
     public var body: some View {
@@ -45,8 +67,8 @@ public struct EISelectedCollectionView: View {
             Section {
                 HStack {
                     Picker("层级", selection: $tierFilter) {
-                        Text("全部层级").tag("")
                         Text("核心 Core").tag("core")
+                        Text("全部层级").tag("")
                         Text("进阶 Advanced").tag("advanced")
                         Text("基础 Foundation").tag("foundation")
                     }
@@ -60,6 +82,37 @@ public struct EISelectedCollectionView: View {
                     }
                     .pickerStyle(.menu)
                 }
+
+                if let startUUID = primaryStartQuestionUUID {
+                    NavigationLink {
+                        QuestionWorkspaceView(
+                            workspace: .ei,
+                            questionUUID: startUUID,
+                            sessionStore: sessionStore,
+                            navigationContextParams: collectionNavParams,
+                            collectionPreviewSource: "selected",
+                            collectionPreviewParams: collectionNavParams.filter { $0.name != "from" }
+                        )
+                    } label: {
+                        HStack {
+                            Image(systemName: "play.fill")
+                            Text("开始 / 继续刷题")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if let ready = data?.readyCount, let total = data?.selectedCount, total > 0 {
+                                Text("已就绪 \(ready)/\(total)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
+                            Image(systemName: "arrow.right")
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                }
             }
 
             if let d = data {
@@ -69,10 +122,17 @@ public struct EISelectedCollectionView: View {
                     }
                 }
                 ForEach(d.groups) { group in
-                    Section("\(group.title) (\(group.questions.count) 题)") {
+                    Section {
                         ForEach(group.questions) { q in
                             NavigationLink {
-                                QuestionWorkspaceView(workspace: .ei, questionUUID: q.uuid, sessionStore: sessionStore)
+                                QuestionWorkspaceView(
+                                    workspace: .ei,
+                                    questionUUID: q.uuid,
+                                    sessionStore: sessionStore,
+                                    navigationContextParams: collectionNavParams,
+                                    collectionPreviewSource: "selected",
+                                    collectionPreviewParams: collectionNavParams.filter { $0.name != "from" }
+                                )
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
@@ -84,6 +144,45 @@ public struct EISelectedCollectionView: View {
                                 }
                             }
                         }
+                    } header: {
+                        HStack {
+                            Text("\(group.title) (\(group.questions.count) 题)")
+                            Spacer()
+                            if let groupStart = group.questions.first(where: { $0.resolvedState == "unattempted" }) ?? group.questions.first {
+                                NavigationLink {
+                                    QuestionWorkspaceView(
+                                        workspace: .ei,
+                                        questionUUID: groupStart.uuid,
+                                        sessionStore: sessionStore,
+                                        navigationContextParams: collectionNavParams,
+                                        collectionPreviewSource: "selected",
+                                        collectionPreviewParams: collectionNavParams.filter { $0.name != "from" }
+                                    )
+                                } label: {
+                                    Text("刷这一组 →")
+                                        .font(.caption.weight(.semibold))
+                                        .textCase(nil)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let reviewItems = d.reviewItems, !reviewItems.isEmpty {
+                    Section {
+                        DisclosureGroup("待核对条目 (\(reviewItems.count))", isExpanded: $showReviewItems) {
+                            ForEach(Array(reviewItems.enumerated()), id: \.offset) { _, item in
+                                let obj = item.objectValue
+                                let label = obj?["label"]?.stringValue ?? obj?["title"]?.stringValue ?? obj?["source_label"]?.stringValue ?? "条目"
+                                let reason = obj?["reason"]?.stringValue ?? obj?["note"]?.stringValue ?? ""
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(label).font(.caption.weight(.medium))
+                                    if !reason.isEmpty {
+                                        Text(reason).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else if isLoading {
@@ -91,10 +190,30 @@ public struct EISelectedCollectionView: View {
             }
         }
         .navigationTitle(subject.title)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showPreview = true
+                } label: {
+                    Label("全局预览", systemImage: "rectangle.grid.1x2")
+                }
+            }
+        }
         .onChange(of: tierFilter) { _, _ in Task { await load() } }
         .onChange(of: stateFilter) { _, _ in Task { await load() } }
         .refreshable { await load() }
         .task(id: subject) { await load() }
+        .sheet(isPresented: $showPreview) {
+            NavigationStack {
+                CollectionPreviewView(
+                    workspace: .ei,
+                    source: "selected",
+                    extraParams: collectionNavParams.filter { $0.name != "from" },
+                    sessionStore: sessionStore,
+                    showCloseButton: true
+                )
+            }
+        }
     }
 
     private func load() async {

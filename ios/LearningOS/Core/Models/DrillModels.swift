@@ -158,11 +158,17 @@ public struct QuestionListResponse: Codable {
     }
 }
 
+public struct SearchSuggestionFilters: Codable, Hashable {
+    public let document: Int?
+    public let topic: Int?
+}
+
 public struct SearchSuggestionItem: Codable, Identifiable, Hashable {
     public var id: String { "\(kind):\(label)" }
     public let kind: String
     public let label: String
     public let query: String?
+    public let filters: SearchSuggestionFilters?
     public let reason: String?
 }
 
@@ -239,20 +245,20 @@ public struct QuestionDetail: Codable, Identifiable {
     public let promptText: String?
     public let latexText: String?
     public let contentMode: String?
-    public let questionType: String?
-    public let typeGroup: String?
-    public let latestResult: String?
-    public let attemptCount: Int?
-    public let isFavorite: Bool?
-    public let reviewLater: Bool?
-    public let reviewOverdue: Bool?
-    public let note: String?
-    public let stateVersion: Int?
-    public let lastTimeSpentSeconds: Int?
-    public let lastTimedAt: String?
+    public var questionType: String?
+    public var typeGroup: String?
+    public var latestResult: String?
+    public var attemptCount: Int?
+    public var isFavorite: Bool?
+    public var reviewLater: Bool?
+    public var reviewOverdue: Bool?
+    public var note: String?
+    public var stateVersion: Int?
+    public var lastTimeSpentSeconds: Int?
+    public var lastTimedAt: String?
     public let markers: [String]?
-    public let latestDiagnosis: AttemptDiagnosis?
-    public let reviewPlan: QuestionReviewPlan?
+    public var latestDiagnosis: AttemptDiagnosis?
+    public var reviewPlan: QuestionReviewPlan?
     public let questionAssets: [QuestionAssetRef]?
     public let answerAssets: [QuestionAssetRef]?
     public let hasAnswer: Bool?
@@ -327,6 +333,78 @@ public struct QuestionStatePayload: Codable {
         case isFavorite = "is_favorite"
         case reviewLater = "review_later"
         case updatedAt = "updated_at"
+    }
+}
+
+public struct AttemptStateResponse: Codable {
+    public let id: Int?
+    public let attemptCount: Int?
+    public let latestResult: String?
+    public let state: String?
+    public let canUndo: Bool?
+    public let note: String?
+    public let stateVersion: Int?
+    public let noteConflict: Bool?
+    public let isFavorite: Bool?
+    public let reviewLater: Bool?
+    public let reviewOverdue: Bool?
+    public let timeSpentSeconds: Int?
+    public let lastTimeSpentSeconds: Int?
+    public let lastTimedAt: String?
+    public let latestDiagnosis: AttemptDiagnosis?
+    public let reviewPlan: QuestionReviewPlan?
+
+    enum CodingKeys: String, CodingKey {
+        case id, state, note
+        case attemptCount = "attempt_count"
+        case latestResult = "latest_result"
+        case canUndo = "can_undo"
+        case stateVersion = "state_version"
+        case noteConflict = "note_conflict"
+        case isFavorite = "is_favorite"
+        case reviewLater = "review_later"
+        case reviewOverdue = "review_overdue"
+        case timeSpentSeconds = "time_spent_seconds"
+        case lastTimeSpentSeconds = "last_time_spent_seconds"
+        case lastTimedAt = "last_timed_at"
+        case latestDiagnosis = "latest_diagnosis"
+        case reviewPlan = "review_plan"
+    }
+}
+
+public struct SimilarQuestionsResponse: Codable {
+    public let topic: String?
+    public let counts: SimilarCounts?
+    public let results: [QuestionSummary]
+
+    public struct SimilarCounts: Codable {
+        public let pastExam: Int
+        public let practice: Int
+
+        enum CodingKeys: String, CodingKey {
+            case pastExam = "past_exam"
+            case practice
+        }
+    }
+}
+
+public struct ExamTypePatchResponse: Codable {
+    public let questionType: String?
+    public let typeGroup: String?
+    public let classification: ExamTypeClassification?
+
+    enum CodingKeys: String, CodingKey {
+        case questionType = "question_type"
+        case typeGroup = "type_group"
+        case classification
+    }
+
+    public struct ExamTypeClassification: Codable {
+        public let updatedAt: String?
+
+        enum CodingKeys: String, CodingKey {
+            case updatedAt = "updated_at"
+        }
     }
 }
 
@@ -730,6 +808,7 @@ public struct EISelectedResponse: Codable {
     public let selectedCount: Int?
     public let reviewCount: Int?
     public let coverageNotes: [String]?
+    public let reviewItems: [JSONValue]?
 
     enum CodingKeys: String, CodingKey {
         case title, basis, groups
@@ -737,6 +816,7 @@ public struct EISelectedResponse: Codable {
         case selectedCount = "selected_count"
         case reviewCount = "review_count"
         case coverageNotes = "coverage_notes"
+        case reviewItems = "review_items"
     }
 }
 

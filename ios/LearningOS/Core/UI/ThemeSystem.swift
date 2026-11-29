@@ -184,11 +184,12 @@ public struct QuestionStateBadge: View {
     }
 
     public var body: some View {
+        // Exact Web color semantics: overdue = red, review = yellow/amber, mastered = green, unattempted = gray
         let (title, color): (String, Color) = {
-            if overdue { return ("逾期复习", .orange) }
+            if overdue { return ("逾期复习", .red) }
             switch state {
             case "mastered", "correct", "done": return ("已掌握", .green)
-            case "review": return ("待复习", .red)
+            case "review": return ("待复习", Color(red: 0.85, green: 0.56, blue: 0.04))
             default: return ("未做", .secondary)
             }
         }()

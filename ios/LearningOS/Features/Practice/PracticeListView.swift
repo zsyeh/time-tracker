@@ -51,6 +51,7 @@ public struct PracticeListView: View {
 
     @State private var catalog: DrillCatalogResponse?
     @State private var questions: [QuestionSummary] = []
+    @State private var typeStats: [String: JSONValue] = [:]
     @State private var suggestions: [SearchSuggestionItem] = []
     @State private var filters = PracticeFilterState()
     @State private var page: Int = 1
@@ -61,13 +62,31 @@ public struct PracticeListView: View {
     @State private var showPreview: Bool = false
     @State private var errorMessage: String?
 
-    public init(workspace: LearningWorkspace, sessionStore: AppSessionStore, initialDocumentId: Int? = nil, initialStatus: String = "all") {
+    public init(
+        workspace: LearningWorkspace,
+        sessionStore: AppSessionStore,
+        initialDocumentId: Int? = nil,
+        initialTopicId: Int? = nil,
+        initialStatus: String = "all"
+    ) {
         self.workspace = workspace
         self.sessionStore = sessionStore
         var f = PracticeFilterState()
         f.documentId = initialDocumentId
+        f.topicId = initialTopicId
         f.status = initialStatus
         self._filters = State(initialValue: f)
+    }
+
+    private var lastOpenedUUID: String? {
+        let raw = UserDefaults.standard.string(forKey: "learning_last_opened_\(workspace.rawValue)")
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private var questionNavigationContext: [URLQueryItem] {
+        var items = filters.toQueryItems(page: 1).filter { $0.name != "page" }
+        items.append(URLQueryItem(name: "from", value: "practice"))
+        return items
     }
 
     public var body: some View {
@@ -75,6 +94,28 @@ public struct PracticeListView: View {
             Section {
                 OfflineStatusBanner()
                     .listRowInsets(EdgeInsets())
+
+                if let resumeUUID = lastOpenedUUID {
+                    NavigationLink {
+                        QuestionWorkspaceView(
+                            workspace: workspace,
+                            questionUUID: resumeUUID,
+                            sessionStore: sessionStore,
+                            navigationContextParams: questionNavigationContext
+                        )
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                            Text("继续上次做题")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("一键续刷")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -88,14 +129,51 @@ public struct PracticeListView: View {
                     .padding(.vertical, 2)
                 }
 
+                // Clickable typeStatistics chips (小题 / 大题 / 简答) matching Web ExamTypeControls
+                let smallCount = typeStatCount("small")
+                let largeCount = typeStatCount("large")
+                let shortCount = typeStatCount("short_answer")
+                if smallCount > 0 || largeCount > 0 || shortCount > 0 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if smallCount > 0 {
+                                quickFilterChip("小题 \(smallCount)", active: filters.typeGroup == "small") {
+                                    filters.typeGroup = filters.typeGroup == "small" ? "" : "small"
+                                    Task { await loadQuestions(reset: true) }
+                                }
+                            }
+                            if largeCount > 0 {
+                                quickFilterChip("大题 \(largeCount)", active: filters.typeGroup == "large") {
+                                    filters.typeGroup = filters.typeGroup == "large" ? "" : "large"
+                                    Task { await loadQuestions(reset: true) }
+                                }
+                            }
+                            if workspace == .ei && shortCount > 0 {
+                                quickFilterChip("简答 \(shortCount)", active: filters.typeGroup == "short_answer") {
+                                    filters.typeGroup = filters.typeGroup == "short_answer" ? "" : "short_answer"
+                                    Task { await loadQuestions(reset: true) }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 if !suggestions.isEmpty && !filters.query.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(suggestions) { sug in
-                                Button(sug.label) {
-                                    filters.query = sug.query ?? sug.label
-                                    suggestions = []
-                                    Task { await loadQuestions(reset: true) }
+                                Button {
+                                    applySuggestion(sug)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if sug.kind == "document" {
+                                            Image(systemName: "book.closed").font(.caption2)
+                                        } else if sug.kind == "topic" {
+                                            Image(systemName: "tag").font(.caption2)
+                                        }
+                                        Text(sug.label)
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
@@ -124,7 +202,8 @@ public struct PracticeListView: View {
                             QuestionWorkspaceView(
                                 workspace: workspace,
                                 questionUUID: q.uuid,
-                                sessionStore: sessionStore
+                                sessionStore: sessionStore,
+                                navigationContextParams: questionNavigationContext
                             )
                         } label: {
                             questionRow(q)
@@ -258,12 +337,14 @@ public struct PracticeListView: View {
                 workspace: workspace
             )
             totalCount = resp.count
+            typeStats = resp.typeStatistics ?? [:]
             hasMore = resp.next != nil
             if reset { questions = resp.results } else { questions.append(contentsOf: resp.results) }
             await SQLiteStore.shared.saveCodable(resp, scope: scope, key: cacheKey)
         } catch APIError.offline {
             if reset, let cached = await SQLiteStore.shared.loadCodable(QuestionListResponse.self, scope: scope, key: cacheKey) {
                 totalCount = cached.count
+                typeStats = cached.typeStatistics ?? [:]
                 questions = cached.results
                 hasMore = false
             } else {
@@ -272,6 +353,29 @@ public struct PracticeListView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func typeStatCount(_ key: String) -> Int {
+        if let obj = typeStats[key]?.objectValue {
+            return obj["total"]?.intValue ?? obj["count"]?.intValue ?? 0
+        }
+        return typeStats[key]?.intValue ?? 0
+    }
+
+    private func applySuggestion(_ sug: SearchSuggestionItem) {
+        if sug.kind == "document", let docId = sug.filters?.document {
+            filters.documentId = docId
+            filters.topicId = nil
+            filters.query = ""
+        } else if sug.kind == "topic", let topicId = sug.filters?.topic {
+            filters.topicId = topicId
+            if let docId = sug.filters?.document { filters.documentId = docId }
+            filters.query = ""
+        } else {
+            filters.query = sug.query ?? sug.label
+        }
+        suggestions = []
+        Task { await loadQuestions(reset: true) }
     }
 
     private func fetchSuggestions(_ q: String) async {
@@ -317,10 +421,20 @@ private struct PracticeFilterSheet: View {
                 }
 
                 Section("题型与来源") {
+                    Picker("来源分类", selection: $filters.sourceCategory) {
+                        Text("全部来源").tag("")
+                        Text("历年真题").tag("past_exam")
+                        Text("模拟卷").tag("mock_exam")
+                        Text("习题集").tag("workbook")
+                        Text("教材/讲义").tag("textbook")
+                    }
                     Picker("大类", selection: $filters.typeGroup) {
                         Text("全部题型").tag("")
                         Text("小题").tag("small")
                         Text("大题").tag("large")
+                        if workspace == .ei {
+                            Text("简答").tag("short_answer")
+                        }
                     }
                     Picker("细分题型", selection: $filters.examType) {
                         Text("不限").tag("")

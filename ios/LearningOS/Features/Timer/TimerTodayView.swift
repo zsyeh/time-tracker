@@ -9,6 +9,9 @@ public struct TimerTodayView: View {
     @State private var errorMessage: String?
     @State private var showPresetPicker: Bool = false
     @State private var showFinishSheet: Bool = false
+    @State private var showDiscardPrecheckAlert: Bool = false
+    @State private var discardPrecheckMessage: String = ""
+    @State private var discardNoticeMessage: String?
     @State private var showAbandonAlert: Bool = false
     @State private var selectedHeatmapDay: TimerHeatmapCell?
     @State private var daySessions: [StudySession] = []
@@ -23,6 +26,19 @@ public struct TimerTodayView: View {
             VStack(spacing: 16) {
                 OfflineStatusBanner()
 
+                if let discardNoticeMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill").foregroundStyle(.orange)
+                        Text(discardNoticeMessage).font(.footnote)
+                        Spacer()
+                        Button { self.discardNoticeMessage = nil } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                }
+
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
@@ -35,7 +51,8 @@ public struct TimerTodayView: View {
                     activeSessionCard(overview)
                     if overview.sprintAvailable == true {
                         sprintPanel(overview)
-                    } else {
+                    }
+                    if overview.sprintProgress == nil {
                         standardProgressGrid(overview)
                     }
                     todaySubjectsCard(overview)
@@ -68,7 +85,15 @@ public struct TimerTodayView: View {
             }
         }
         .refreshable { await loadOverview() }
-        .task { await loadOverview() }
+        .task {
+            await loadOverview()
+            // Exact Web parity: silent 30s auto-refresh while on Today dashboard
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { break }
+                await loadOverview(silent: true)
+            }
+        }
         .sheet(isPresented: $showPresetPicker) {
             TaskPresetPickerSheet(presets: completionOptions?.presets ?? []) { preset in
                 Task { await startSession(subject: nil, presetId: preset.id) }
@@ -92,6 +117,18 @@ public struct TimerTodayView: View {
             NavigationStack {
                 TimerGlobalSearchView(showCloseButton: true)
             }
+        }
+        .alert("标准模式时长校验提醒", isPresented: $showDiscardPrecheckAlert) {
+            Button("继续计时", role: .cancel) {}
+            Button("仍然提交（将作废）", role: .destructive) {
+                if let active = overview?.activeSession ?? sessionStore.activeSession {
+                    Task {
+                        await finishSession(sessionId: active.id, payload: ["efficiency_grade": "A", "title": "", "details": ""])
+                    }
+                }
+            }
+        } message: {
+            Text(discardPrecheckMessage)
         }
         .alert("确定放弃当前计时？", isPresented: $showAbandonAlert) {
             Button("取消", role: .cancel) {}
@@ -183,10 +220,7 @@ public struct TimerTodayView: View {
                         }
 
                         Button {
-                            Task {
-                                await ensureCompletionOptions()
-                                showFinishSheet = true
-                            }
+                            handleFinishButtonTap(active: active, isSprintMode: ov.sprintProgress != nil)
                         } label: {
                             Label("完成并复盘", systemImage: "checkmark.circle.fill")
                                 .frame(maxWidth: .infinity)
@@ -354,6 +388,33 @@ public struct TimerTodayView: View {
                     Divider()
 
                     HStack {
+                        Text("冲刺起始日")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        DatePicker(
+                            "",
+                            selection: Binding(
+                                get: { parseISODate(sessionStore.sprintStartDate) ?? Date() },
+                                set: { newDate in
+                                    let iso = formatISODate(newDate)
+                                    sessionStore.sprintStartDate = iso
+                                    Task {
+                                        await sessionStore.updatePreference(
+                                            key: "timer.goal_plan",
+                                            value: ["mode": "sprint20", "start_date": iso]
+                                        )
+                                        await loadOverview()
+                                    }
+                                }
+                            ),
+                            displayedComponents: .date
+                        )
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    HStack {
                         Text("20 天累计 \(LearningTime.formatMinutes(sp.cumulative.creditedMinutes)) / 227h")
                             .font(.caption.weight(.semibold))
                         Spacer()
@@ -369,7 +430,8 @@ public struct TimerTodayView: View {
     }
 
     private func standardProgressGrid(_ ov: DashboardOverview) -> some View {
-        AdaptiveGlassCard {
+        let mathMinutes = ov.todaySubjectTotals.first(where: { $0.subject == "math" })?.minutes ?? 0
+        return AdaptiveGlassCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("今日进度")
@@ -379,6 +441,20 @@ public struct TimerTodayView: View {
                         .font(.subheadline.monospacedDigit().bold())
                 }
                 ProgressView(value: min(1.0, Double(ov.today.minutes) / Double(max(1, ov.dailyTarget.minutes))))
+
+                // Math >= 4h (240m) daily minimum bar (Web parity)
+                HStack {
+                    Text("数学保底 (≥4h)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(LearningTime.formatMinutes(mathMinutes)) / 4h")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(mathMinutes >= 240 ? .green : .blue)
+                }
+                ProgressView(value: min(1.0, Double(mathMinutes) / 240.0))
+                    .tint(mathMinutes >= 240 ? .green : .blue)
+
                 HStack(spacing: 16) {
                     metricPill("今日次数", "\(ov.today.sessions)")
                     metricPill("首次开始", ov.today.firstStart ?? "--")
@@ -473,15 +549,52 @@ public struct TimerTodayView: View {
 
     // MARK: - Data Actions
 
-    private func loadOverview() async {
-        isLoading = true
-        errorMessage = nil
+    private func handleFinishButtonTap(active: StudySession, isSprintMode: Bool) {
+        if !isSprintMode, let startDate = ISO8601DateParser.parse(active.startTime) {
+            let elapsedSeconds = Date().timeIntervalSince(startDate)
+            if elapsedSeconds < 25 * 60 {
+                let mins = max(0, Int(elapsedSeconds / 60))
+                discardPrecheckMessage = "本次已计时约 \(mins) 分钟，未满标准模式最低 25 分钟阈值；直接提交将自动作废且不计入今日有效时长。"
+                showDiscardPrecheckAlert = true
+                return
+            }
+            if elapsedSeconds > 12 * 3600 {
+                discardPrecheckMessage = "本次计时已超过 12 小时上限；标准模式下提交将自动作废，建议确认后再提交。"
+                showDiscardPrecheckAlert = true
+                return
+            }
+        }
+        Task {
+            await ensureCompletionOptions()
+            showFinishSheet = true
+        }
+    }
+
+    private func parseISODate(_ raw: String) -> Date? {
+        let f = DateFormatter()
+        f.timeZone = LearningTime.shanghai
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: raw)
+    }
+
+    private func formatISODate(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.timeZone = LearningTime.shanghai
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    private func loadOverview(silent: Bool = false) async {
+        if !silent {
+            isLoading = true
+            errorMessage = nil
+        }
         let scope = "\(APIClient.shared.cacheScopePrefix)|timer"
         if overview == nil, let cached = await SQLiteStore.shared.loadCodable(DashboardOverview.self, scope: scope, key: "overview_180") {
             overview = cached
             sessionStore.activeSession = cached.activeSession
         }
-        defer { isLoading = false }
+        defer { if !silent { isLoading = false } }
         do {
             let fresh = try await APIClient.shared.request(
                 DashboardOverview.self,
@@ -494,7 +607,7 @@ public struct TimerTodayView: View {
         } catch APIError.offline {
             // Keep cached overview
         } catch {
-            errorMessage = error.localizedDescription
+            if !silent { errorMessage = error.localizedDescription }
         }
     }
 
@@ -546,12 +659,20 @@ public struct TimerTodayView: View {
 
     private func finishSession(sessionId: Int, payload: [String: Any]) async {
         do {
-            _ = try await OfflineSyncEngine.shared.executeOrEnqueue(
+            let data = try await OfflineSyncEngine.shared.executeOrEnqueue(
                 method: "POST",
                 path: "/api/sessions/\(sessionId)/finish/",
                 jsonBody: payload,
                 summary: "完成学习计时"
             )
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let discarded = (obj["discarded"] as? Bool) == true
+                if discarded {
+                    let reason = (obj["discard_reason"] as? String) ?? "本次计时未满足有效条件，已作废"
+                    discardNoticeMessage = reason
+                }
+            }
             sessionStore.activeSession = nil
             await loadOverview()
         } catch {
@@ -742,6 +863,10 @@ private struct DayTimelineSheet: View {
     let sessions: [StudySession]
     @Environment(\.dismiss) private var dismiss
 
+    private var completedSessions: [StudySession] {
+        sessions.filter { $0.status == "completed" }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -753,11 +878,57 @@ private struct DayTimelineSheet: View {
                         LabeledContent("首次启动", value: first)
                     }
                 }
-                Section("当日学习记录") {
-                    if sessions.isEmpty {
-                        Text("暂无详细记录").foregroundStyle(.secondary)
+
+                // 24-Hour Visual Timeline Bar (00:00 - 24:00, subject-colored blocks, Web parity!)
+                Section("24 小时学习时间轴") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.primary.opacity(0.06))
+                                ForEach(completedSessions) { s in
+                                    if let range = dayFractionRange(for: s) {
+                                        let x = geo.size.width * range.start
+                                        let w = max(3, geo.size.width * max(0.005, range.end - range.start))
+                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                            .fill(timelineSubjectColor(s.subject))
+                                            .frame(width: w, height: 26)
+                                            .offset(x: x)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(height: 26)
+
+                        HStack {
+                            Text("00:00")
+                            Spacer()
+                            Text("06:00")
+                            Spacer()
+                            Text("12:00")
+                            Spacer()
+                            Text("18:00")
+                            Spacer()
+                            Text("24:00")
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                        HStack(spacing: 12) {
+                            timelineLegend("数学", .blue)
+                            timelineLegend("892", .indigo)
+                            timelineLegend("英语", .teal)
+                            timelineLegend("专项", .orange)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("当日已完成学习记录 (\(completedSessions.count))") {
+                    if completedSessions.isEmpty {
+                        Text("暂无已完成记录").foregroundStyle(.secondary)
                     } else {
-                        ForEach(sessions) { s in
+                        ForEach(completedSessions) { s in
                             NavigationLink {
                                 TimerSessionDetailView(sessionUUID: s.uuid)
                             } label: {
@@ -782,5 +953,36 @@ private struct DayTimelineSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
         }
+    }
+
+    private func timelineLegend(_ label: String, _ color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func timelineSubjectColor(_ subject: String) -> Color {
+        switch subject {
+        case "math": return .blue
+        case "major": return .indigo
+        case "english": return .teal
+        case "training": return .orange
+        default: return .accentColor
+        }
+    }
+
+    private func dayFractionRange(for session: StudySession) -> (start: Double, end: Double)? {
+        guard let sDate = ISO8601DateParser.parse(session.startTime) else { return nil }
+        let eDate = session.endTime.flatMap { ISO8601DateParser.parse($0) } ?? sDate.addingTimeInterval(Double((session.durationMinutes ?? 25) * 60))
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = LearningTime.shanghai
+        let sComps = cal.dateComponents([.hour, .minute], from: sDate)
+        let eComps = cal.dateComponents([.hour, .minute], from: eDate)
+        let startMin = Double((sComps.hour ?? 0) * 60 + (sComps.minute ?? 0))
+        let endMin = Double((eComps.hour ?? 0) * 60 + (eComps.minute ?? 0))
+        let clampedStart = max(0, min(1440, startMin)) / 1440.0
+        let clampedEnd = max(clampedStart + 0.005, min(1440, endMin < startMin ? 1440 : endMin) / 1440.0)
+        return (clampedStart, clampedEnd)
     }
 }

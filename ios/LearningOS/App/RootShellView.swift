@@ -4,7 +4,7 @@ public enum SidebarDestination: Hashable, Identifiable {
     // Timer
     case timerToday
     case timerTrends
-    case timerSessions
+    case timerSessions(String?) // optional subject filter
     case timerIssues
     case timerSearch
 
@@ -103,49 +103,57 @@ public struct RootShellView: View {
                     Section("Timer 计时与复盘") {
                         Label("今日冲刺", systemImage: "timer").tag(SidebarDestination.timerToday)
                         Label("学习趋势", systemImage: "chart.bar.xaxis").tag(SidebarDestination.timerTrends)
-                        Label("学习记录", systemImage: "doc.text").tag(SidebarDestination.timerSessions)
+                        Label("学习记录", systemImage: "doc.text").tag(SidebarDestination.timerSessions(nil))
                         Label("问题本", systemImage: "exclamationmark.bubble").tag(SidebarDestination.timerIssues)
                         Label("全局搜索", systemImage: "magnifyingglass").tag(SidebarDestination.timerSearch)
                     }
-                case .drill:
-                    Section("数学核心刷题") {
-                        Label("题库练习", systemImage: "pencil.and.list.clipboard").tag(SidebarDestination.practice(.drill))
-                        Label("专练模式", systemImage: "target").tag(SidebarDestination.specialPractice(.drill))
-                        Label("数学严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.drill, "selected"))
-                        Label("专注训练 / 试卷", systemImage: "doc.plaintext").tag(SidebarDestination.papers(.drill))
+                    Section("按科目看记录") {
+                        ForEach(StudySubject.allCases) { subj in
+                            Label(subj.displayName, systemImage: subj.systemImage)
+                                .tag(SidebarDestination.timerSessions(subj.rawValue))
+                        }
                     }
-                    Section("分析与复习工具") {
-                        Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.drill))
-                        Label("全库热图", systemImage: "square.grid.3x3").tag(SidebarDestination.heatmap(.drill, ""))
-                        Label("错因诊断", systemImage: "stethoscope").tag(SidebarDestination.diagnostics(.drill))
-                        Label("刷题活跃度", systemImage: "calendar").tag(SidebarDestination.activity(.drill))
+                case .drill:
+                    // Exact Web Drill primary sidebar order: selected-heatmap, insight, progress, special-practice
+                    Section("常用入口") {
+                        Label("数学严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.drill, "selected"))
                         Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.drill))
+                        Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.drill))
+                        Label("专练模式", systemImage: "target").tag(SidebarDestination.specialPractice(.drill))
+                    }
+                    Section("刷题与工具") {
+                        Label("题库练习", systemImage: "pencil.and.list.clipboard").tag(SidebarDestination.practice(.drill))
+                        Label("错因诊断", systemImage: "stethoscope").tag(SidebarDestination.diagnostics(.drill))
+                        Label("专注训练 / 试卷", systemImage: "doc.plaintext").tag(SidebarDestination.papers(.drill))
+                        Label("全库热图", systemImage: "square.grid.3x3").tag(SidebarDestination.heatmap(.drill, ""))
+                        Label("刷题活跃度", systemImage: "calendar").tag(SidebarDestination.activity(.drill))
                         Label("收藏夹", systemImage: "star").tag(SidebarDestination.favorites(.drill))
                         Label("稍后复习", systemImage: "bookmark").tag(SidebarDestination.reviewLater(.drill))
                         Label("书目手感", systemImage: "flame").tag(SidebarDestination.feel(.drill))
                         Label("勘误中心", systemImage: "wrench.and.screwdriver").tag(SidebarDestination.errata(.drill))
                     }
                 case .ei:
-                    Section("892 专业课核心") {
-                        Label("892 题库练习", systemImage: "cpu").tag(SidebarDestination.practice(.ei))
-                        Label("专练模式", systemImage: "target").tag(SidebarDestination.specialPractice(.ei))
-                        Label("892 考纲驾驶舱", systemImage: "gauge.with.dots.needle.67percent").tag(SidebarDestination.eiCockpit)
-                        Label("公式闭卷背诵", systemImage: "function").tag(SidebarDestination.eiSignalFormulas)
+                    // Exact Web EI primary sidebar order: core-heatmap, insight, progress, cockpit, special-practice
+                    Section("常用入口") {
                         Label("核心严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.ei, "core_selected"))
-                        Label("模拟卷与批阅", systemImage: "checkmark.seal").tag(SidebarDestination.papers(.ei))
+                        Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.ei))
+                        Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.ei))
+                        Label("892 考纲驾驶舱", systemImage: "gauge.with.dots.needle.67percent").tag(SidebarDestination.eiCockpit)
+                        Label("专练模式", systemImage: "target").tag(SidebarDestination.specialPractice(.ei))
                     }
-                    Section("五科严选") {
+                    Section("刷题与五科严选") {
+                        Label("892 题库练习", systemImage: "cpu").tag(SidebarDestination.practice(.ei))
+                        Label("公式闭卷背诵", systemImage: "function").tag(SidebarDestination.eiSignalFormulas)
+                        Label("模拟卷与批阅", systemImage: "checkmark.seal").tag(SidebarDestination.papers(.ei))
                         ForEach(EISelectedSubject.allCases) { subj in
                             Label(subj.title, systemImage: "books.vertical").tag(SidebarDestination.eiSelected(subj))
                         }
                         Label("PDF 页码批量录入", systemImage: "doc.badge.plus").tag(SidebarDestination.eiPdfPages)
                     }
                     Section("分析与复习工具") {
-                        Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.ei))
-                        Label("全库热图", systemImage: "square.grid.3x3").tag(SidebarDestination.heatmap(.ei, ""))
                         Label("错因诊断", systemImage: "stethoscope").tag(SidebarDestination.diagnostics(.ei))
+                        Label("全库热图", systemImage: "square.grid.3x3").tag(SidebarDestination.heatmap(.ei, ""))
                         Label("刷题活跃度", systemImage: "calendar").tag(SidebarDestination.activity(.ei))
-                        Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.ei))
                         Label("收藏夹", systemImage: "star").tag(SidebarDestination.favorites(.ei))
                         Label("稍后复习", systemImage: "bookmark").tag(SidebarDestination.reviewLater(.ei))
                         Label("书目手感", systemImage: "flame").tag(SidebarDestination.feel(.ei))
@@ -230,7 +238,7 @@ public struct RootShellView: View {
         switch dest {
         case .timerToday: TimerTodayView(sessionStore: sessionStore)
         case .timerTrends: TimerTrendsView()
-        case .timerSessions: TimerSessionsView()
+        case .timerSessions(let subj): TimerSessionsView(initialSubject: subj ?? "")
         case .timerIssues: TimerIssuesView()
         case .timerSearch: TimerGlobalSearchView()
         case .practice(let ws): PracticeListView(workspace: ws, sessionStore: sessionStore)

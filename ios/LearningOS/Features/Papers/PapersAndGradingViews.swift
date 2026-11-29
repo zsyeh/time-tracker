@@ -173,7 +173,7 @@ private struct PaperNewSheet: View {
     }
 }
 
-// MARK: - Paper Exam Runner (Strict Answer Lock + Apple Pencil Scratchpad + Item Replace + PDF)
+// MARK: - Paper Exam Runner (Live Countdown + Auto-Save + Omitted-Timing Marks + Preview/Share/PDF)
 
 public struct PaperExamRunnerView: View {
     public let workspace: LearningWorkspace
@@ -187,8 +187,13 @@ public struct PaperExamRunnerView: View {
     @State private var isLoadingItem: Bool = false
     @State private var loadError: String?
     @State private var userAnswerDraft: String = ""
+    @State private var savedAnswerDraft: String = ""
+    @State private var autoSaveTask: Task<Void, Never>?
+    @State private var masteryOverrides: [Int: String] = [:]
+    @State private var favoriteOverrides: [Int: Bool] = [:]
     @State private var showAnswer: Bool = false
     @State private var showPencilPad: Bool = false
+    @State private var showPreviewSheet: Bool = false
     @State private var pencilController = PencilToolController()
     @State private var showEndExamConfirm: Bool = false
     @State private var exportedPDFURL: URL?
@@ -200,37 +205,85 @@ public struct PaperExamRunnerView: View {
         self.sessionStore = sessionStore
     }
 
+    private var orderedItems: [ExamPaperItemPayload] {
+        (paper?.items ?? []).sorted { $0.position < $1.position }
+    }
+
     private var currentItem: ExamPaperItemPayload? {
-        paper?.items?.first(where: { $0.position == selectedPos }) ?? paper?.items?.first
+        orderedItems.first(where: { $0.position == selectedPos }) ?? orderedItems.first
     }
 
     private var isCompleted: Bool { paper?.status == "completed" }
 
+    private var currentIndex: Int? {
+        guard let item = currentItem else { return nil }
+        return orderedItems.firstIndex(where: { $0.position == item.position })
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             if let p = paper {
-                // Question Navigator Ribbon
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(p.items ?? []) { item in
-                            Button("\(item.position)") {
-                                selectedPos = item.position
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(item.position == selectedPos ? .accentColor : (item.userAnswer?.isEmpty == false ? .green : .secondary))
-                            .controlSize(.small)
+                // Live Countdown + Prev/Next + Question Navigator Ribbon
+                VStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        ExamCountdownBadge(
+                            startedAt: p.startedAt,
+                            durationMinutes: p.durationMinutes ?? 180,
+                            isCompleted: isCompleted
+                        )
+                        Spacer()
+                        Button {
+                            navigateStep(-1)
+                        } label: {
+                            Label("上一题", systemImage: "chevron.left")
+                                .font(.caption.weight(.medium))
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled((currentIndex ?? 0) <= 0)
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+
+                        Button {
+                            navigateStep(1)
+                        } label: {
+                            Label("下一题", systemImage: "chevron.right")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled((currentIndex ?? orderedItems.count) >= orderedItems.count - 1)
+                        .keyboardShortcut(.rightArrow, modifiers: [])
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.top, 6)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(orderedItems) { item in
+                                let hasAnswer = item.position == selectedPos
+                                    ? !userAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    : (item.userAnswer?.isEmpty == false)
+                                Button("\(item.position)") {
+                                    switchPosition(to: item.position)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(item.position == selectedPos ? .accentColor : (hasAnswer ? .green : .secondary))
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                    }
                 }
                 .background(.bar)
 
                 if let item = currentItem {
+                    let currentMastery = masteryOverrides[item.position] ?? item.resolvedMasteryState
+                    let currentFav = favoriteOverrides[item.position] ?? (item.question?.isFavorite ?? item.isFavorite ?? false)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text("第 \(item.position) 题 · \(item.resolvedLabel)").font(.headline)
                                     if !item.resolvedDocument.isEmpty {
                                         Text("\(item.resolvedDocument)\(item.resolvedTopic.isEmpty ? "" : " · \(item.resolvedTopic)")")
@@ -239,6 +292,7 @@ public struct PaperExamRunnerView: View {
                                     }
                                 }
                                 Spacer()
+                                QuestionStateBadge(state: currentMastery)
                                 if let score = item.score {
                                     Text("\(String(format: "%.0f", score)) 分")
                                         .font(.caption.bold())
@@ -246,6 +300,64 @@ public struct PaperExamRunnerView: View {
                                         .padding(.vertical, 4)
                                         .background(Color.accentColor.opacity(0.12), in: Capsule())
                                         .foregroundStyle(.tint)
+                                }
+                            }
+
+                            // Omitted-timing quick mastery & favorite bar (M / N / U / F, 1:1 Web parity)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        Task { await submitOmittedMastery(item: item, result: "correct") }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "checkmark")
+                                            Text("掌握 (M)")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.green, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .keyboardShortcut("m", modifiers: [])
+
+                                    Button {
+                                        Task { await submitOmittedMastery(item: item, result: "review") }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.counterclockwise")
+                                            Text("待复习 (N)")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .keyboardShortcut("n", modifiers: [])
+
+                                    Button {
+                                        Task { await undoOmittedMastery(item: item) }
+                                    } label: {
+                                        Label("撤销 (U)", systemImage: "arrow.uturn.backward")
+                                            .font(.caption.weight(.medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .keyboardShortcut("u", modifiers: [])
+
+                                    Button {
+                                        Task { await toggleItemFavorite(item: item, currentFav: currentFav) }
+                                    } label: {
+                                        Label(currentFav ? "已收藏" : "收藏 (F)", systemImage: currentFav ? "star.fill" : "star")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(currentFav ? .orange : .primary)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .keyboardShortcut("f", modifiers: [])
                                 }
                             }
 
@@ -283,11 +395,21 @@ public struct PaperExamRunnerView: View {
 
                             AdaptiveGlassCard {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text("本题作答 / 备注").font(.subheadline.weight(.semibold))
+                                    HStack {
+                                        Text("本题作答 / 备注（自动保存）").font(.subheadline.weight(.semibold))
+                                        Spacer()
+                                        if userAnswerDraft != savedAnswerDraft {
+                                            Text("待保存…").font(.caption2).foregroundStyle(.orange)
+                                        }
+                                    }
                                     TextEditor(text: $userAnswerDraft)
                                         .frame(minHeight: 90)
+                                        .onChange(of: userAnswerDraft) { _, newVal in
+                                            guard newVal != savedAnswerDraft else { return }
+                                            scheduleAnswerAutoSave(item: item)
+                                        }
                                     HStack {
-                                        Button("保存作答") { Task { await saveItemAnswer(item) } }
+                                        Button("立即保存") { Task { await saveItemAnswer(item) } }
                                             .buttonStyle(.borderedProminent).controlSize(.small)
                                         Spacer()
                                         if !isCompleted {
@@ -337,11 +459,20 @@ public struct PaperExamRunnerView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { showPencilPad.toggle() } label: {
-                    Label("草稿纸", systemImage: "pencil.tip.crop.circle")
+                    Label("草稿纸", systemImage: showPencilPad ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
                 }
-                Button { Task { await exportPDF(kind: "questions") } } label: {
-                    Label("导出PDF", systemImage: "doc.richtext")
+
+                Menu {
+                    Button { showPreviewSheet = true } label: { Label("整卷预览", systemImage: "rectangle.grid.1x2") }
+                    Button { Task { await sharePaperLink() } } label: { Label("分享整卷（域名链接）", systemImage: "link") }
+                    Button { Task { await exportPDF(kind: "questions") } } label: { Label("导出试题卷 PDF", systemImage: "doc.richtext") }
+                    if isCompleted {
+                        Button { Task { await exportPDF(kind: "solutions") } } label: { Label("导出解析卷 PDF", systemImage: "doc.text.magnifyingglass") }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
+
                 if !isCompleted {
                     Button("结束交卷") { showEndExamConfirm = true }
                         .tint(.red)
@@ -352,21 +483,71 @@ public struct PaperExamRunnerView: View {
             Button("取消", role: .cancel) {}
             Button("确认交卷", role: .destructive) { Task { await completePaper() } }
         }
+        .sheet(isPresented: $showPreviewSheet) {
+            NavigationStack {
+                CollectionPreviewView(
+                    workspace: workspace,
+                    source: "paper",
+                    extraParams: [URLQueryItem(name: "paper", value: paperUUID)],
+                    sessionStore: sessionStore,
+                    showCloseButton: true,
+                    locateUUID: currentItem?.resolvedQuestionUUID,
+                    onSelectQuestion: { uuid in
+                        showPreviewSheet = false
+                        if let found = orderedItems.first(where: { $0.resolvedQuestionUUID == uuid }) {
+                            switchPosition(to: found.position)
+                        }
+                    }
+                )
+            }
+        }
         .sheet(isPresented: Binding(get: { exportedPDFURL != nil }, set: { if !$0 { exportedPDFURL = nil } })) {
             if let url = exportedPDFURL { ShareLinkSheet(activityItems: [url]) }
         }
         .task { await loadPaper() }
         .onChange(of: selectedPos) { _, _ in Task { await syncSelectedItem() } }
+        .onDisappear {
+            if let item = currentItem, userAnswerDraft != savedAnswerDraft {
+                Task { await saveItemAnswer(item) }
+            }
+        }
+    }
+
+    private func switchPosition(to newPos: Int) {
+        if let item = currentItem, userAnswerDraft != savedAnswerDraft {
+            autoSaveTask?.cancel()
+            Task { await saveItemAnswer(item) }
+        }
+        selectedPos = newPos
+    }
+
+    private func navigateStep(_ delta: Int) {
+        guard let idx = currentIndex else { return }
+        let targetIdx = idx + delta
+        guard targetIdx >= 0 && targetIdx < orderedItems.count else { return }
+        switchPosition(to: orderedItems[targetIdx].position)
     }
 
     private func loadPaper() async {
         loadError = nil
         do {
-            let loaded = try await APIClient.shared.request(
+            var loaded = try await APIClient.shared.request(
                 ExamPaperSummary.self,
                 path: "/api/drill/papers/\(paperUUID)/",
                 workspace: workspace
             )
+            // Web parity: auto-start exam timer if not started yet
+            if loaded.status != "completed" && loaded.startedAt == nil {
+                if let started = try? await APIClient.shared.request(
+                    ExamPaperSummary.self,
+                    method: "PATCH",
+                    path: "/api/drill/papers/\(paperUUID)/",
+                    workspace: workspace,
+                    jsonBody: ["action": "start"]
+                ) {
+                    loaded = started
+                }
+            }
             paper = loaded
             if loaded.status == "completed",
                let rev = try? await APIClient.shared.request(ExamPaperSummary.self, path: "/api/drill/papers/\(paperUUID)/review/", workspace: workspace) {
@@ -386,6 +567,7 @@ public struct PaperExamRunnerView: View {
         answerImages = []
         guard let item = currentItem else { return }
         userAnswerDraft = item.userAnswer ?? ""
+        savedAnswerDraft = userAnswerDraft
         isLoadingItem = true
         itemImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedQuestionAssets, workspace: workspace)
         isLoadingItem = false
@@ -395,21 +577,86 @@ public struct PaperExamRunnerView: View {
         answerImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedAnswerAssets, workspace: workspace)
     }
 
+    private func scheduleAnswerAutoSave(item: ExamPaperItemPayload) {
+        autoSaveTask?.cancel()
+        autoSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            await saveItemAnswer(item)
+        }
+    }
+
     private func saveItemAnswer(_ item: ExamPaperItemPayload) async {
+        let draftToSave = userAnswerDraft
         _ = try? await OfflineSyncEngine.shared.executeOrEnqueue(
             method: "PATCH",
             path: "/api/drill/papers/\(paperUUID)/items/\(item.position)/",
             workspace: workspace,
             jsonBody: [
                 "expected_question_uuid": item.resolvedQuestionUUID,
-                "user_answer": userAnswerDraft,
+                "user_answer": draftToSave,
             ],
             summary: "保存试卷第 \(item.position) 题作答"
         )
+        savedAnswerDraft = draftToSave
         statusMessage = "第 \(item.position) 题作答已保存"
     }
 
+    private func submitOmittedMastery(item: ExamPaperItemPayload, result: String) async {
+        let uuid = item.resolvedQuestionUUID
+        guard !uuid.isEmpty else { return }
+        let submissionKey = UUID().uuidString
+        _ = try? await OfflineSyncEngine.shared.executeOrEnqueue(
+            method: "POST",
+            path: "/api/drill/questions/\(uuid)/attempts/",
+            workspace: workspace,
+            jsonBody: [
+                "result": result,
+                "timing_protocol": 2,
+                "timing_omit": true,
+                "submission_key": submissionKey,
+            ],
+            summary: result == "correct" ? "卷面标记掌握" : "卷面标记待复习",
+            idempotencyKey: submissionKey
+        )
+        masteryOverrides[item.position] = result == "correct" ? "mastered" : "review"
+        statusMessage = result == "correct" ? "第 \(item.position) 题已标记掌握（不计入单题时长）" : "第 \(item.position) 题已标记待复习（不计入单题时长）"
+    }
+
+    private func undoOmittedMastery(item: ExamPaperItemPayload) async {
+        let uuid = item.resolvedQuestionUUID
+        guard !uuid.isEmpty else { return }
+        _ = try? await APIClient.shared.requestEmpty(
+            method: "DELETE",
+            path: "/api/drill/questions/\(uuid)/attempts/",
+            workspace: workspace
+        )
+        masteryOverrides[item.position] = "unattempted"
+        statusMessage = "已撤销第 \(item.position) 题最近一次标记"
+    }
+
+    private func toggleItemFavorite(item: ExamPaperItemPayload, currentFav: Bool) async {
+        let uuid = item.resolvedQuestionUUID
+        guard !uuid.isEmpty else { return }
+        let nextFav = !currentFav
+        favoriteOverrides[item.position] = nextFav
+        _ = try? await OfflineSyncEngine.shared.executeOrEnqueue(
+            method: "POST",
+            path: "/api/drill/questions/\(uuid)/state/",
+            workspace: workspace,
+            jsonBody: [
+                "is_favorite": nextFav,
+                "version": item.question?.stateVersion ?? 0,
+            ],
+            summary: nextFav ? "收藏卷面题目" : "取消收藏卷面题目"
+        )
+        statusMessage = nextFav ? "已收藏第 \(item.position) 题" : "已取消收藏第 \(item.position) 题"
+    }
+
     private func replaceItem(_ item: ExamPaperItemPayload) async {
+        if userAnswerDraft != savedAnswerDraft {
+            await saveItemAnswer(item)
+        }
         if let updated = try? await APIClient.shared.request(
             ExamPaperSummary.self,
             method: "POST",
@@ -424,6 +671,9 @@ public struct PaperExamRunnerView: View {
     }
 
     private func completePaper() async {
+        if let item = currentItem, userAnswerDraft != savedAnswerDraft {
+            await saveItemAnswer(item)
+        }
         _ = try? await APIClient.shared.request(
             ExamPaperSummary.self,
             method: "PATCH",
@@ -433,6 +683,19 @@ public struct PaperExamRunnerView: View {
         )
         await loadPaper()
         statusMessage = "已交卷并解锁标准答案"
+    }
+
+    private func sharePaperLink() async {
+        if let resp = try? await APIClient.shared.request(
+            DrillContentShareResponse.self,
+            method: "POST",
+            path: "/api/drill/papers/\(paperUUID)/share/",
+            workspace: workspace
+        ) {
+            let canonical = APIClient.shared.canonicalShareURL(rawURL: resp.shareUrl, workspace: workspace)
+            UIPasteboard.general.string = canonical
+            statusMessage = "已复制整卷域名分享：\(canonical)"
+        }
     }
 
     private func exportPDF(kind: String) async {
@@ -448,7 +711,41 @@ public struct PaperExamRunnerView: View {
     }
 }
 
-// MARK: - Paper Review (AI Grading Report + 5-Field Optimistic Editor + Self Eval + Full Paper)
+/// Isolated 1-second exam countdown timer so ticks never re-render the exam canvas.
+private struct ExamCountdownBadge: View {
+    let startedAt: String?
+    let durationMinutes: Int
+    let isCompleted: Bool
+
+    var body: some View {
+        if isCompleted {
+            Label("已交卷", systemImage: "checkmark.seal.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.green)
+        } else if let startedAt, let startDate = ISO8601DateParser.parse(startedAt) {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let totalSec = max(60, durationMinutes * 60)
+                let elapsed = Int(ctx.date.timeIntervalSince(startDate))
+                let remaining = totalSec - elapsed
+                let isOver = remaining < 0
+                let absSec = abs(remaining)
+                let h = absSec / 3600
+                let m = (absSec % 3600) / 60
+                let s = absSec % 60
+                let formatted = String(format: "%@%d:%02d:%02d", isOver ? "超时 +" : "", h, m, s)
+                Label(formatted, systemImage: isOver ? "exclamationmark.clock.fill" : "timer")
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(isOver ? .red : (remaining < 600 ? .orange : .primary))
+            }
+        } else {
+            Label("\(durationMinutes)m", systemImage: "timer")
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Paper Review (AI Grading Report + Original Media + 5-Subject Chart + Decimal Self Eval + Full Paper)
 
 public struct PaperReviewView: View {
     public let workspace: LearningWorkspace
@@ -458,18 +755,31 @@ public struct PaperReviewView: View {
     @State private var paper: ExamPaperSummary?
     @State private var mode: String = "grading" // grading | self | all
     @State private var selectedPos: Int = 1
+    @State private var pendingSwitchPos: Int? = nil
+    @State private var showUnsavedAlert: Bool = false
+    @State private var gradingEditMode: Bool = false
     @State private var editUserAnswer: String = ""
     @State private var editReference: String = ""
     @State private var editNote: String = ""
     @State private var editPriority: String = ""
     @State private var editVerification: String = ""
     @State private var origValues: [String: String] = [:]
+    @State private var selfScores: [Int: Double] = [:]
+    @State private var selfNotes: [Int: String] = [:]
     @State private var feedback: String?
 
     public init(workspace: LearningWorkspace, paperUUID: String, sessionStore: AppSessionStore) {
         self.workspace = workspace
         self.paperUUID = paperUUID
         self.sessionStore = sessionStore
+    }
+
+    private var hasUnsavedGradingChanges: Bool {
+        editUserAnswer != (origValues["user_answer"] ?? "")
+            || editReference != (origValues["reference"] ?? "")
+            || editNote != (origValues["note"] ?? "")
+            || editPriority != (origValues["priority"] ?? "")
+            || editVerification != (origValues["verification"] ?? "")
     }
 
     public var body: some View {
@@ -518,16 +828,56 @@ public struct PaperReviewView: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("批阅与回顾")
+        .alert("当前题目批阅有未保存修改", isPresented: $showUnsavedAlert) {
+            Button("放弃修改并切换", role: .destructive) {
+                if let target = pendingSwitchPos, let p = paper {
+                    selectedPos = target
+                    loadGradingItemFields(p, pos: target)
+                    pendingSwitchPos = nil
+                }
+            }
+            Button("留在本题", role: .cancel) {
+                pendingSwitchPos = nil
+            }
+        } message: {
+            Text("是否放弃当前批阅表单中的改动？")
+        }
         .task { await loadReview() }
     }
 
     @ViewBuilder
     private func gradingReportSection(_ p: ExamPaperSummary) -> some View {
+        // 5-Subject Score Bar Chart (when grading.subjects is present)
+        let subjectRows = parseGradingSubjects(p.grading?["subjects"])
+        if !subjectRows.isEmpty {
+            AdaptiveGlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("分科得分概览").font(.headline)
+                    Chart(subjectRows) { row in
+                        BarMark(
+                            x: .value("科目", row.name),
+                            y: .value("得分率", row.percent)
+                        )
+                        .foregroundStyle(row.percent >= 80 ? Color.green : (row.percent >= 60 ? Color.orange : Color.red))
+                        .cornerRadius(5)
+                        .annotation(position: .top) {
+                            Text("\(String(format: "%.0f", row.earned))/\(String(format: "%.0f", row.total))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .chartYScale(domain: 0...105)
+                    .frame(height: 170)
+                }
+            }
+        }
+
         if let summary = p.grading?["summary"]?.stringValue, !summary.isEmpty {
             AdaptiveGlassCard {
                 KaTeXMarkdownView(markdown: summary).frame(minHeight: 160)
             }
         }
+
         if let weaknessesObj = p.grading?["weaknesses"]?.objectValue, !weaknessesObj.isEmpty {
             AdaptiveGlassCard {
                 VStack(alignment: .leading, spacing: 10) {
@@ -552,13 +902,36 @@ public struct PaperReviewView: View {
             }
         }
 
+        if let conflicts = p.grading?["conflicts"]?.stringValue, !conflicts.isEmpty {
+            AdaptiveGlassCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("标答冲突 / 争议复核").font(.headline)
+                    KaTeXMarkdownView(markdown: conflicts).frame(minHeight: 120)
+                }
+            }
+        }
+
+        if let strategy = p.grading?["strategy"]?.stringValue, !strategy.isEmpty {
+            AdaptiveGlassCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("下阶段复习策略").font(.headline)
+                    KaTeXMarkdownView(markdown: strategy).frame(minHeight: 120)
+                }
+            }
+        }
+
         if let items = p.items, !items.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(items) { item in
                         Button("Q\(item.position)") {
-                            selectedPos = item.position
-                            loadGradingItemFields(p, pos: item.position)
+                            if item.position != selectedPos && hasUnsavedGradingChanges {
+                                pendingSwitchPos = item.position
+                                showUnsavedAlert = true
+                            } else {
+                                selectedPos = item.position
+                                loadGradingItemFields(p, pos: item.position)
+                            }
                         }
                         .buttonStyle(.bordered)
                         .tint(item.position == selectedPos ? .accentColor : .secondary)
@@ -568,83 +941,263 @@ public struct PaperReviewView: View {
             }
 
             if let item = items.first(where: { $0.position == selectedPos }) {
+                // Auto-expanded Original Question + Original Answer Images right above grading table (Web parity!)
+                PaperReviewItemMediaCard(
+                    item: item,
+                    workspace: workspace,
+                    expandAnswerByDefault: true
+                )
+                .id("media-\(item.position)-\(item.resolvedQuestionUUID)")
+
                 AdaptiveGlassCard {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("第 \(item.position) 题批阅表编辑").font(.headline)
+                            Text("第 \(item.position) 题批阅表").font(.headline)
                             Spacer()
+                            Picker("视图", selection: $gradingEditMode) {
+                                Text("阅读").tag(false)
+                                Text("编辑").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 116)
+
                             NavigationLink("去刷此题") {
-                                QuestionWorkspaceView(workspace: workspace, questionUUID: item.resolvedQuestionUUID, sessionStore: sessionStore)
+                                QuestionWorkspaceView(
+                                    workspace: workspace,
+                                    questionUUID: item.resolvedQuestionUUID,
+                                    sessionStore: sessionStore,
+                                    navigationContextParams: [
+                                        URLQueryItem(name: "from", value: "paper"),
+                                        URLQueryItem(name: "paper", value: paperUUID),
+                                    ]
+                                )
                             }
                             .font(.caption.weight(.semibold))
                         }
 
-                        TextField("我的作答", text: $editUserAnswer).textFieldStyle(.roundedBorder)
-                        TextField("标准参考", text: $editReference).textFieldStyle(.roundedBorder)
-                        TextField("批阅短评 / Note", text: $editNote).textFieldStyle(.roundedBorder)
-                        TextField("优先级", text: $editPriority).textFieldStyle(.roundedBorder)
-                        TextField("复核结论", text: $editVerification).textFieldStyle(.roundedBorder)
+                        if gradingEditMode {
+                            gradingFieldEditor(title: "我的作答", text: $editUserAnswer)
+                            gradingFieldEditor(title: "标准参考", text: $editReference)
+                            gradingFieldEditor(title: "批阅短评 / Note", text: $editNote)
+                            TextField("优先级", text: $editPriority).textFieldStyle(.roundedBorder)
+                            gradingFieldEditor(title: "复核结论", text: $editVerification)
 
-                        Button("乐观锁保存五项批阅") {
-                            Task { await saveGradingItem(item) }
+                            Button("乐观锁保存五项批阅") {
+                                Task { await saveGradingItem(item) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        } else {
+                            gradingReadBlock("我的作答", value: editUserAnswer)
+                            gradingReadBlock("标准参考", value: editReference)
+                            gradingReadBlock("批阅短评", value: editNote)
+                            if !editPriority.isEmpty {
+                                LabeledContent("优先级", value: editPriority).font(.footnote)
+                            }
+                            gradingReadBlock("复核结论", value: editVerification)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                 }
             }
         }
     }
 
+    private func gradingFieldEditor(title: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            TextEditor(text: text)
+                .font(.subheadline)
+                .frame(minHeight: 68)
+                .padding(6)
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    @ViewBuilder
+    private func gradingReadBlock(_ title: String, value: String) -> some View {
+        if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                KaTeXMarkdownView(markdown: value)
+                    .frame(minHeight: 54)
+            }
+            Divider()
+        }
+    }
+
+    // Self-Evaluation mode: Decimal 0..score (step 0.5) + self_note; NEVER sends `result`!
     private func selfEvalSection(_ p: ExamPaperSummary) -> some View {
-        VStack(spacing: 10) {
-            ForEach(p.items ?? []) { item in
-                AdaptiveGlassCard(cornerRadius: 14) {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text("第 \(item.position) 题 · \(item.resolvedLabel)").font(.subheadline.weight(.semibold))
-                            Text("满分 \(String(format: "%.0f", item.score ?? 0)) 分 · 当前 \(String(format: "%.1f", item.selfScore ?? 0)) 分")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("满分") {
-                            Task { await setSelfScore(item, score: item.score ?? 0, result: "correct") }
-                        }
-                        .buttonStyle(.borderedProminent).tint(.green).controlSize(.mini)
-                        Button("0 分") {
-                            Task { await setSelfScore(item, score: 0, result: "review") }
-                        }
-                        .buttonStyle(.borderedProminent).tint(.red).controlSize(.mini)
-                    }
-                }
-            }
-        }
-    }
-
-    private func fullPaperReviewSection(_ p: ExamPaperSummary) -> some View {
         VStack(spacing: 12) {
             ForEach(p.items ?? []) { item in
-                NavigationLink {
-                    QuestionWorkspaceView(workspace: workspace, questionUUID: item.resolvedQuestionUUID, sessionStore: sessionStore)
-                } label: {
-                    AdaptiveGlassCard(cornerRadius: 14) {
+                let maxScore = item.score ?? 10
+                let currentScore = selfScores[item.position] ?? item.selfScore ?? 0
+                let noteBinding = Binding<String>(
+                    get: { selfNotes[item.position] ?? item.selfNote ?? "" },
+                    set: { selfNotes[item.position] = $0 }
+                )
+                AdaptiveGlassCard(cornerRadius: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("第 \(item.position) 题 · \(item.resolvedLabel)")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("满分 \(String(format: "%.1f", maxScore)) 分")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(String(format: "%.1f 分", currentScore))
+                                .font(.headline.monospacedDigit().bold())
+                                .foregroundStyle(.red)
+                        }
+
+                        HStack(spacing: 8) {
+                            Stepper(
+                                value: Binding(
+                                    get: { selfScores[item.position] ?? item.selfScore ?? 0 },
+                                    set: { selfScores[item.position] = max(0, min(maxScore, ($0 * 2).rounded() / 2)) }
+                                ),
+                                in: 0...max(0.5, maxScore),
+                                step: 0.5
+                            ) {
+                                Text("调整分值 (±0.5)").font(.caption)
+                            }
+
+                            Button("0") { selfScores[item.position] = 0 }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("半") { selfScores[item.position] = ((maxScore / 2) * 2).rounded() / 2 }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                            Button("满") { selfScores[item.position] = maxScore }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("自评备注（可选）", text: noteBinding)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            Button("保存") {
+                                Task {
+                                    await saveSelfEvaluation(
+                                        item,
+                                        score: selfScores[item.position] ?? item.selfScore ?? 0,
+                                        note: selfNotes[item.position] ?? item.selfNote ?? ""
+                                    )
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full Paper Review mode: inline question images + user_answer + expandable answer + jump to Practice/Grading
+    private func fullPaperReviewSection(_ p: ExamPaperSummary) -> some View {
+        VStack(spacing: 14) {
+            ForEach(p.items ?? []) { item in
+                AdaptiveGlassCard(cornerRadius: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text("Q\(item.position) · \(item.resolvedLabel)").font(.headline)
                                 Text(item.resolvedDocument).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             QuestionStateBadge(state: item.resolvedMasteryState)
                         }
+
+                        PaperReviewItemMediaCard(
+                            item: item,
+                            workspace: workspace,
+                            expandAnswerByDefault: false
+                        )
+
+                        if let ans = item.userAnswer, !ans.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("我的卷面作答").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                Text(ans).font(.footnote)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        HStack(spacing: 10) {
+                            Button("查看批阅") {
+                                selectedPos = item.position
+                                loadGradingItemFields(p, pos: item.position)
+                                mode = "grading"
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            NavigationLink {
+                                QuestionWorkspaceView(
+                                    workspace: workspace,
+                                    questionUUID: item.resolvedQuestionUUID,
+                                    sessionStore: sessionStore,
+                                    navigationContextParams: [
+                                        URLQueryItem(name: "from", value: "paper"),
+                                        URLQueryItem(name: "paper", value: paperUUID),
+                                    ]
+                                )
+                            } label: {
+                                Label("去刷此题", systemImage: "arrow.right.circle")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
                     }
                 }
-                .buttonStyle(.plain)
             }
         }
+    }
+
+    private struct SubjectScoreRow: Identifiable {
+        let id: String
+        let name: String
+        let earned: Double
+        let total: Double
+        var percent: Double { total > 0 ? min(100, earned / total * 100) : 0 }
+    }
+
+    private func parseGradingSubjects(_ raw: JSONValue?) -> [SubjectScoreRow] {
+        guard let raw else { return [] }
+        if let arr = raw.arrayValue {
+            return arr.compactMap { entry in
+                guard let o = entry.objectValue else { return nil }
+                let name = o["subject"]?.stringValue ?? o["label"]?.stringValue ?? o["name"]?.stringValue ?? ""
+                let earned = o["earned"]?.doubleValue ?? o["score"]?.doubleValue ?? 0
+                let total = o["total"]?.doubleValue ?? o["max_score"]?.doubleValue ?? 0
+                guard !name.isEmpty, total > 0 else { return nil }
+                return SubjectScoreRow(id: name, name: name, earned: earned, total: total)
+            }
+        }
+        if let obj = raw.objectValue {
+            return obj.keys.sorted().compactMap { key in
+                guard let o = obj[key]?.objectValue else { return nil }
+                let earned = o["earned"]?.doubleValue ?? o["score"]?.doubleValue ?? 0
+                let total = o["total"]?.doubleValue ?? o["max_score"]?.doubleValue ?? 0
+                guard total > 0 else { return nil }
+                return SubjectScoreRow(id: key, name: key, earned: earned, total: total)
+            }
+        }
+        return []
     }
 
     private func loadReview() async {
         if let loaded = try? await APIClient.shared.request(ExamPaperSummary.self, path: "/api/drill/papers/\(paperUUID)/review/", workspace: workspace) {
             paper = loaded
+            for item in loaded.items ?? [] {
+                if selfScores[item.position] == nil, let sc = item.selfScore {
+                    selfScores[item.position] = sc
+                }
+                if selfNotes[item.position] == nil, let sn = item.selfNote {
+                    selfNotes[item.position] = sn
+                }
+            }
             loadGradingItemFields(loaded, pos: selectedPos)
         }
     }
@@ -696,13 +1249,15 @@ public struct PaperReviewView: View {
                 ])
             )
             origValues = current
+            gradingEditMode = false
             feedback = "第 \(item.position) 题批阅已保存"
         } catch {
             feedback = "保存失败：\(error.localizedDescription)"
         }
     }
 
-    private func setSelfScore(_ item: ExamPaperItemPayload, score: Double, result: String) async {
+    private func saveSelfEvaluation(_ item: ExamPaperItemPayload, score: Double, note: String) async {
+        // Exact Web parity: NEVER send `result` from self-evaluation!
         _ = try? await OfflineSyncEngine.shared.executeOrEnqueue(
             method: "PATCH",
             path: "/api/drill/papers/\(paperUUID)/items/\(item.position)/",
@@ -710,10 +1265,93 @@ public struct PaperReviewView: View {
             jsonBody: [
                 "expected_question_uuid": item.resolvedQuestionUUID,
                 "self_score": score,
-                "result": result,
+                "self_note": note,
             ],
             summary: "保存自评分 Q\(item.position)"
         )
+        feedback = "第 \(item.position) 题自评分（\(String(format: "%.1f", score)) 分）已保存"
         await loadReview()
+    }
+}
+
+/// Lazy-loaded Original Question + Answer images for PaperReviewView (Grading & Full Paper modes).
+private struct PaperReviewItemMediaCard: View {
+    let item: ExamPaperItemPayload
+    let workspace: LearningWorkspace
+    let expandAnswerByDefault: Bool
+
+    @State private var questionImages: [UIImage] = []
+    @State private var answerImages: [UIImage] = []
+    @State private var showAnswer: Bool = false
+    @State private var isLoadingQ: Bool = false
+    @State private var isLoadingA: Bool = false
+
+    var body: some View {
+        AdaptiveGlassCard(cornerRadius: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("原题 · \(item.resolvedLabel)")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button(showAnswer ? "收起标答" : "展开标答") {
+                        withAnimation { showAnswer.toggle() }
+                        if showAnswer && answerImages.isEmpty {
+                            Task { await loadAnswer() }
+                        }
+                    }
+                    .font(.caption.weight(.medium))
+                }
+
+                if isLoadingQ && questionImages.isEmpty {
+                    ProgressView("加载原题图…").frame(maxWidth: .infinity).padding(.vertical, 16)
+                } else if !questionImages.isEmpty {
+                    ForEach(Array(questionImages.enumerated()), id: \.offset) { _, img in
+                        Image(uiImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                } else if !item.resolvedPromptText.isEmpty {
+                    KaTeXMarkdownView(markdown: item.resolvedPromptText).frame(minHeight: 100)
+                }
+
+                if showAnswer {
+                    Divider()
+                    Text("标准答案").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    if isLoadingA && answerImages.isEmpty {
+                        ProgressView("加载标答图…").frame(maxWidth: .infinity).padding(.vertical, 12)
+                    }
+                    ForEach(Array(answerImages.enumerated()), id: \.offset) { _, img in
+                        Image(uiImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    if !item.resolvedAnswerMarkdown.isEmpty {
+                        KaTeXMarkdownView(markdown: item.resolvedAnswerMarkdown).frame(minHeight: 120)
+                    }
+                }
+            }
+        }
+        .task {
+            showAnswer = expandAnswerByDefault
+            if questionImages.isEmpty && !item.resolvedQuestionAssets.isEmpty {
+                isLoadingQ = true
+                questionImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedQuestionAssets, workspace: workspace)
+                isLoadingQ = false
+            }
+            if expandAnswerByDefault {
+                await loadAnswer()
+            }
+        }
+    }
+
+    private func loadAnswer() async {
+        guard answerImages.isEmpty, !item.resolvedAnswerAssets.isEmpty else { return }
+        isLoadingA = true
+        answerImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedAnswerAssets, workspace: workspace)
+        isLoadingA = false
     }
 }

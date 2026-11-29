@@ -197,28 +197,46 @@ public struct SettingsView: View {
                 Task { await sessionStore.updatePreference(key: "practice.image_copy_scale", value: val) }
             }
 
-            Picker("进入/切题自动复制", selection: $sessionStore.autoCopyMode) {
+            Picker("数学翻题自动复制", selection: $sessionStore.drillCopyMode) {
                 Text("关闭").tag("off")
                 Text("复制链接").tag("link")
                 Text("复制高清题图").tag("image")
             }
-            .onChange(of: sessionStore.autoCopyMode) { _, val in
-                Task { await sessionStore.updatePreference(key: "practice.auto_copy", value: val) }
+            .onChange(of: sessionStore.drillCopyMode) { _, val in
+                Task { await sessionStore.setCopyMode(val, for: .drill) }
             }
 
-            Picker("作答前全局学习计时", selection: $sessionStore.studyTimerMode) {
+            Picker("892 翻题自动复制", selection: $sessionStore.eiCopyMode) {
+                Text("关闭").tag("off")
+                Text("复制链接").tag("link")
+                Text("复制高清题图").tag("image")
+            }
+            .onChange(of: sessionStore.eiCopyMode) { _, val in
+                Task { await sessionStore.setCopyMode(val, for: .ei) }
+            }
+
+            Picker("数学作答前学习计时", selection: $sessionStore.drillStudyTimerMode) {
                 Text("弹窗提醒").tag("remind")
                 Text("自动开启计时").tag("auto_start")
                 Text("关闭").tag("off")
             }
-            .onChange(of: sessionStore.studyTimerMode) { _, val in
-                Task { await sessionStore.updatePreference(key: "practice.study_timer_mode", value: val) }
+            .onChange(of: sessionStore.drillStudyTimerMode) { _, val in
+                Task { await sessionStore.setStudyTimerMode(val, for: .drill) }
+            }
+
+            Picker("892 作答前学习计时", selection: $sessionStore.eiStudyTimerMode) {
+                Text("弹窗提醒").tag("remind")
+                Text("自动开启计时").tag("auto_start")
+                Text("关闭").tag("off")
+            }
+            .onChange(of: sessionStore.eiStudyTimerMode) { _, val in
+                Task { await sessionStore.setStudyTimerMode(val, for: .ei) }
             }
 
             Picker("下一题跳转策略", selection: $sessionStore.nextQuestionMode) {
                 Text("顺序下一题").tag("sequential")
-                Text("优先逾期复习").tag("overdue")
-                Text("优先待复习").tag("review")
+                Text("优先红色到期复习").tag("overdue")
+                Text("优先黄色待复习").tag("review")
                 Text("优先未做题").tag("unattempted")
             }
             .onChange(of: sessionStore.nextQuestionMode) { _, val in
@@ -227,12 +245,12 @@ public struct SettingsView: View {
 
             Toggle("标记已掌握后自动跳下一题", isOn: $sessionStore.autoNextOnMastered)
                 .onChange(of: sessionStore.autoNextOnMastered) { _, val in
-                    Task { await sessionStore.updatePreference(key: "practice.auto_next_mastered", value: val) }
+                    Task { await sessionStore.updatePreference(key: "practice.mastered_auto_next", value: val) }
                 }
 
             Toggle("标记待复习后自动跳下一题", isOn: $sessionStore.autoNextOnReview)
                 .onChange(of: sessionStore.autoNextOnReview) { _, val in
-                    Task { await sessionStore.updatePreference(key: "practice.auto_next_review", value: val) }
+                    Task { await sessionStore.updatePreference(key: "practice.review_auto_next", value: val) }
                 }
         }
     }

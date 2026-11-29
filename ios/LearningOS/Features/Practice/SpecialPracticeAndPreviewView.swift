@@ -51,9 +51,13 @@ public struct SpecialPracticeView: View {
                                         workspace: workspace,
                                         questionUUID: first,
                                         sessionStore: sessionStore,
-                                        specialPracticeBanner: "专练 · 共 \(item.questionCount) 题",
+                                        specialPracticeBanner: "专练 · 第 1 / \(item.questionCount) 题",
                                         navigationContextParams: [
                                             URLQueryItem(name: "from", value: "paper"),
+                                            URLQueryItem(name: "paper", value: item.uuid),
+                                        ],
+                                        collectionPreviewSource: "paper",
+                                        collectionPreviewParams: [
                                             URLQueryItem(name: "paper", value: item.uuid),
                                         ]
                                     )
@@ -176,6 +180,8 @@ public struct CollectionPreviewView: View {
     public let extraParams: [URLQueryItem]
     @Bindable public var sessionStore: AppSessionStore
     public var showCloseButton: Bool
+    public var locateUUID: String?
+    public var onSelectQuestion: ((String) -> Void)?
 
     @State private var entries: [CollectionPreviewEntry] = []
     @State private var totalCount: Int = 0
@@ -183,15 +189,26 @@ public struct CollectionPreviewView: View {
     @State private var hasMore: Bool = false
     @State private var collectionVersion: String?
     @State private var jumpText: String = ""
+    @State private var noticeMessage: String?
     @State private var isLoading: Bool = false
     @Environment(\.dismiss) private var dismiss
 
-    public init(workspace: LearningWorkspace, source: String, extraParams: [URLQueryItem] = [], sessionStore: AppSessionStore, showCloseButton: Bool = false) {
+    public init(
+        workspace: LearningWorkspace,
+        source: String,
+        extraParams: [URLQueryItem] = [],
+        sessionStore: AppSessionStore,
+        showCloseButton: Bool = false,
+        locateUUID: String? = nil,
+        onSelectQuestion: ((String) -> Void)? = nil
+    ) {
         self.workspace = workspace
         self.source = source
         self.extraParams = extraParams
         self.sessionStore = sessionStore
         self.showCloseButton = showCloseButton
+        self.locateUUID = locateUUID
+        self.onSelectQuestion = onSelectQuestion
     }
 
     public var body: some View {
@@ -208,7 +225,7 @@ public struct CollectionPreviewView: View {
                         .frame(width: 86)
                     Button("跳转") {
                         if let idx = Int(jumpText), idx >= 1 {
-                            Task { await loadChunk(newOffset: max(0, idx - 1), reset: true) }
+                            Task { await loadChunk(newOffset: max(0, idx - 1), reset: true, locate: nil) }
                         }
                     }
                     .buttonStyle(.bordered)
@@ -216,24 +233,60 @@ public struct CollectionPreviewView: View {
                 }
                 .padding(.horizontal, 16)
 
+                if let notice = noticeMessage, !notice.isEmpty {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if isLoading && entries.isEmpty {
+                    ProgressView("加载题单预览…")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                }
+
                 ForEach(entries) { entry in
-                    NavigationLink {
-                        QuestionWorkspaceView(
-                            workspace: workspace,
-                            questionUUID: entry.questionUuid,
-                            sessionStore: sessionStore,
-                            specialPracticeBanner: "第 \(entry.index + 1) / \(max(1, totalCount)) 题"
-                        )
-                    } label: {
-                        PreviewEntryCard(entry: entry, workspace: workspace)
+                    if let onSelectQuestion {
+                        Button {
+                            onSelectQuestion(entry.questionUuid)
+                            dismiss()
+                        } label: {
+                            PreviewEntryCard(
+                                entry: entry,
+                                workspace: workspace,
+                                isHighlighted: entry.questionUuid == locateUUID
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                    } else {
+                        NavigationLink {
+                            QuestionWorkspaceView(
+                                workspace: workspace,
+                                questionUUID: entry.questionUuid,
+                                sessionStore: sessionStore,
+                                specialPracticeBanner: "\(source == "paper" ? "专练 · " : "")第 \(entry.index + 1) / \(max(1, totalCount)) 题",
+                                navigationContextParams: extraParams,
+                                collectionPreviewSource: source,
+                                collectionPreviewParams: extraParams
+                            )
+                        } label: {
+                            PreviewEntryCard(
+                                entry: entry,
+                                workspace: workspace,
+                                isHighlighted: entry.questionUuid == locateUUID
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 16)
                 }
 
                 if hasMore {
                     Button("加载下一批（50 题）") {
-                        Task { await loadChunk(newOffset: offset + 50, reset: false) }
+                        Task { await loadChunk(newOffset: offset + 50, reset: false, locate: nil) }
                     }
                     .buttonStyle(.bordered)
                     .padding(.vertical, 12)
@@ -250,17 +303,20 @@ public struct CollectionPreviewView: View {
                 }
             }
         }
-        .task { await loadChunk(newOffset: 0, reset: true) }
+        .task { await loadChunk(newOffset: 0, reset: true, locate: locateUUID) }
     }
 
-    private func loadChunk(newOffset: Int, reset: Bool) async {
+    private func loadChunk(newOffset: Int, reset: Bool, locate: String?) async {
         isLoading = true
         defer { isLoading = false }
-        var items = extraParams + [
+        var items = extraParams.filter { !["source", "limit", "offset", "collection_version", "locate_uuid"].contains($0.name) } + [
             URLQueryItem(name: "source", value: source),
             URLQueryItem(name: "limit", value: "50"),
             URLQueryItem(name: "offset", value: String(newOffset)),
         ]
+        if let locate, !locate.isEmpty {
+            items.append(URLQueryItem(name: "locate_uuid", value: locate))
+        }
         if !reset, let ver = collectionVersion {
             items.append(URLQueryItem(name: "collection_version", value: ver))
         }
@@ -275,10 +331,14 @@ public struct CollectionPreviewView: View {
             offset = resp.offset
             hasMore = resp.hasMore
             collectionVersion = resp.collectionVersion
+            noticeMessage = resp.notice
+            if let located = resp.located {
+                jumpText = "\(located.index + 1)"
+            }
             if reset { entries = resp.results } else { entries.append(contentsOf: resp.results) }
         } catch APIError.conflict {
             collectionVersion = nil
-            await loadChunk(newOffset: newOffset, reset: true)
+            await loadChunk(newOffset: newOffset, reset: true, locate: locate)
         } catch {}
     }
 }
@@ -286,6 +346,7 @@ public struct CollectionPreviewView: View {
 private struct PreviewEntryCard: View {
     let entry: CollectionPreviewEntry
     let workspace: LearningWorkspace
+    var isHighlighted: Bool = false
     @State private var firstImage: UIImage?
 
     var body: some View {
@@ -294,6 +355,14 @@ private struct PreviewEntryCard: View {
                 HStack {
                     Text("#\(entry.index + 1) · \(entry.label)")
                         .font(.subheadline.weight(.semibold))
+                    if isHighlighted {
+                        Text("当前")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor, in: Capsule())
+                    }
                     Spacer()
                     QuestionStateBadge(state: entry.state ?? "unattempted", overdue: entry.reviewOverdue == true)
                 }
@@ -309,6 +378,10 @@ private struct PreviewEntryCard: View {
                 }
             }
         }
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isHighlighted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
         .task {
             if firstImage == nil, let firstAsset = entry.preview?.assets?.first {
                 firstImage = try? await MediaDiskCache.shared.loadImage(asset: firstAsset, workspace: workspace)

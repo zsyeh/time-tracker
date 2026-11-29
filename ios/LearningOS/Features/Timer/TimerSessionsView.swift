@@ -12,7 +12,9 @@ public struct TimerSessionsView: View {
     @State private var onlyWithMarkdown: Bool = true
     @State private var isLoading: Bool = false
 
-    public init() {}
+    public init(initialSubject: String = "") {
+        self._subjectFilter = State(initialValue: initialSubject)
+    }
 
     public var body: some View {
         List {
