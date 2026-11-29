@@ -26,7 +26,6 @@ public struct QuestionWorkspaceView: View {
     @State private var showInspector: Bool = UIDevice.current.userInterfaceIdiom == .pad
     @State private var showCompactInspectorSheet: Bool = false
     @State private var showCompactPencilBar: Bool = UIDevice.current.userInterfaceIdiom == .pad
-    @State private var showScratchpadSplit: Bool = false
     @State private var showFullscreen: Bool = false
     @State private var showScrollPreview: Bool = false
     @State private var showPageTurnSettings: Bool = false
@@ -43,8 +42,6 @@ public struct QuestionWorkspaceView: View {
     @State private var overlayDrawing = PKDrawing()
     @State private var overlayDrawingRevision: Int = 0
     @State private var overlayCanvasRef: PKCanvasView?
-    @State private var scratchpadCanvasRef: PKCanvasView?
-    @State private var scratchpadClearToken: Int = 0
     @State private var overlaySaveTask: Task<Void, Never>?
     @State private var showDiagnosisExpanded: Bool = false
     @State private var isLoadingAnswerImages: Bool = false
@@ -241,13 +238,6 @@ public struct QuestionWorkspaceView: View {
                     .keyboardShortcut("q", modifiers: [])
 
                     Button {
-                        showScratchpadSplit.toggle()
-                    } label: {
-                        Label("演算草稿", systemImage: showScratchpadSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                    }
-                    .help("展开/收起独立多页 Apple Pencil 草稿纸")
-
-                    Button {
                         showFullscreen = true
                     } label: {
                         Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -283,7 +273,6 @@ public struct QuestionWorkspaceView: View {
                         Button { showScrollPreview = true } label: { Label("题单预览 (Q)", systemImage: "rectangle.grid.1x2") }
                         Button { showPageTurnSettings = true } label: { Label("翻题设置", systemImage: "arrow.left.arrow.right.circle") }
                         Button { showFullscreen = true } label: { Label("全屏阅读 (P)", systemImage: "arrow.up.left.and.arrow.down.right") }
-                        Button { showScratchpadSplit.toggle() } label: { Label(showScratchpadSplit ? "收起草稿纸" : "展开草稿纸", systemImage: "rectangle.split.2x1") }
                         Button { copyQuestionImage(includeOverlay: false) } label: { Label("复制高清题图", systemImage: "doc.on.doc") }
                         Button { Task { await toggleFavorite() } } label: { Label(isFavorite ? "取消收藏" : "收藏本题", systemImage: isFavorite ? "star.fill" : "star") }
                         Button { Task { await shareCanonicalQuestionLink() } } label: { Label("复制域名分享链接", systemImage: "link") }
@@ -631,84 +620,30 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
-    // MARK: - Main Canvas + Optional Split Scratchpad
-
-    private var activeUndoCanvas: PKCanvasView? {
-        if showScratchpadSplit && pencilController.activeCanvasID == "scratchpad" {
-            return scratchpadCanvasRef ?? overlayCanvasRef
-        }
-        return overlayCanvasRef ?? scratchpadCanvasRef
-    }
+    // MARK: - Main Unified Question + Infinite Paper Canvas
 
     @ViewBuilder
     private var mainCanvasSplit: some View {
         ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                if showScratchpadSplit && hSizeClass == .regular {
-                    let leftWidth = max(240, floor((geo.size.width - 1) * 0.5))
-                    let rightWidth = max(240, geo.size.width - leftWidth - 1)
-                    HStack(spacing: 0) {
-                        questionScrollCanvas
-                            .frame(width: leftWidth, height: geo.size.height)
-                            .clipped()
-                        Divider()
-                        MultiPageScratchpadView(
-                            scope: draftScope,
-                            questionUUID: questionUUID,
-                            controller: pencilController,
-                            showInlineToolbar: false,
-                            externalClearToken: scratchpadClearToken,
-                            onCanvasReady: { scratchpadCanvasRef = $0 }
-                        )
-                        .frame(width: rightWidth, height: geo.size.height)
-                        .clipped()
-                    }
-                } else if showScratchpadSplit {
-                    let scratchHeight = min(360, max(240, floor(geo.size.height * 0.45)))
-                    let topHeight = max(200, geo.size.height - scratchHeight - 1)
-                    VStack(spacing: 0) {
-                        questionScrollCanvas
-                            .frame(width: geo.size.width, height: topHeight)
-                            .clipped()
-                        Divider()
-                        MultiPageScratchpadView(
-                            scope: draftScope,
-                            questionUUID: questionUUID,
-                            controller: pencilController,
-                            showInlineToolbar: false,
-                            externalClearToken: scratchpadClearToken,
-                            onCanvasReady: { scratchpadCanvasRef = $0 }
-                        )
-                        .frame(width: geo.size.width, height: scratchHeight)
-                        .clipped()
-                    }
-                } else {
-                    questionScrollCanvas
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                }
-            }
+            questionScrollCanvas
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
 
-            // Single unified GoodNotes-style floating bottom bar across left & right canvases
+            // Single unified GoodNotes-style floating bottom bar
             VStack(spacing: 8) {
                 if hSizeClass == .regular || showCompactPencilBar {
                     StudyPencilToolbar(
                         controller: pencilController,
-                        canUndo: activeUndoCanvas?.undoManager?.canUndo ?? true,
-                        canRedo: activeUndoCanvas?.undoManager?.canRedo ?? true,
-                        onUndo: { activeUndoCanvas?.undoManager?.undo() },
-                        onRedo: { activeUndoCanvas?.undoManager?.redo() },
+                        canUndo: overlayCanvasRef?.undoManager?.canUndo ?? true,
+                        canRedo: overlayCanvasRef?.undoManager?.canRedo ?? true,
+                        onUndo: { overlayCanvasRef?.undoManager?.undo() },
+                        onRedo: { overlayCanvasRef?.undoManager?.redo() },
                         onClear: {
                             overlayDrawing = PKDrawing()
                             overlayDrawingRevision += 1
                             scheduleOverlaySave(overlayDrawing)
                         },
-                        onClearSecondary: showScratchpadSplit ? {
-                            scratchpadClearToken += 1
-                        } : nil,
-                        primaryClearTitle: "清空题面批注",
-                        secondaryClearTitle: "清空当前草稿页",
-                        showPaperPicker: showScratchpadSplit
+                        showPaperPicker: true
                     )
                     .padding(.horizontal, 12)
                 }
@@ -834,7 +769,7 @@ public struct QuestionWorkspaceView: View {
                     .buttonStyle(.plain)
                     .keyboardShortcut("a", modifiers: [])
 
-                    if !questionImages.isEmpty && hSizeClass == .regular && !showScratchpadSplit {
+                    if !questionImages.isEmpty && hSizeClass == .regular {
                         HStack(spacing: 4) {
                             Image(systemName: "hand.draw")
                             Text("拖入笔记")
@@ -851,31 +786,77 @@ public struct QuestionWorkspaceView: View {
                 .padding(.vertical, 8)
 
                 if !questionImages.isEmpty {
-                    // Single native UIKit UIScrollView + PKCanvasView (zero nested ScrollView!)
+                    // Single native UIKit UIScrollView + PKCanvasView with infinite paper background below question
                     AnnotatedQuestionCanvas(
                         images: questionImages,
-                        answerImages: answerImages,
-                        showAnswer: showAnswer,
-                        isLoadingAnswerImages: isLoadingAnswerImages,
-                        hasAnswerMarkdown: !(d.answerMarkdown?.isEmpty ?? true),
                         overlayDrawing: $overlayDrawing,
                         drawingRevision: overlayDrawingRevision,
                         controller: pencilController,
-                        bottomContentInset: hSizeClass == .compact ? 148 : 96,
+                        bottomContentInset: showAnswer ? 28 : (hSizeClass == .compact ? 148 : 96),
+                        allowDrawing: true,
+                        infiniteVerticalWriting: true,
+                        writingPaperStyle: pencilController.paperStyle,
                         onOverlayChanged: { scheduleOverlaySave($0) },
                         onCanvasReady: { overlayCanvasRef = $0 }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if showAnswer, let md = d.answerMarkdown, !md.isEmpty {
+                    // Non-destructive Answer Panel below the infinite canvas so revealing answers never overlaps handwriting!
+                    if showAnswer {
                         Divider()
-                        AdaptiveGlassCard {
-                            KaTeXMarkdownView(markdown: md)
-                                .frame(height: 200)
+                        VStack(spacing: 0) {
+                            HStack {
+                                Label("答案解析", systemImage: "lightbulb.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("收起") {
+                                    withAnimation(.snappy(duration: 0.2)) { showAnswer = false }
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(.bar)
+
+                            if isLoadingAnswerImages && answerImages.isEmpty {
+                                ProgressView("加载答案解析图…")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if !answerImages.isEmpty {
+                                VStack(spacing: 0) {
+                                    AnnotatedQuestionCanvas(
+                                        images: answerImages,
+                                        overlayDrawing: .constant(PKDrawing()),
+                                        drawingRevision: 0,
+                                        controller: pencilController,
+                                        bottomContentInset: (d.answerMarkdown?.isEmpty ?? true) ? (hSizeClass == .compact ? 148 : 88) : 20,
+                                        allowDrawing: false,
+                                        infiniteVerticalWriting: false,
+                                        onOverlayChanged: { _ in }
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                                    if let md = d.answerMarkdown, !md.isEmpty {
+                                        Divider()
+                                        KaTeXMarkdownView(markdown: md)
+                                            .frame(height: 130)
+                                            .padding(.horizontal, 12)
+                                            .padding(.bottom, hSizeClass == .compact ? 128 : 74)
+                                    }
+                                }
+                            } else if let md = d.answerMarkdown, !md.isEmpty {
+                                KaTeXMarkdownView(markdown: md)
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, hSizeClass == .compact ? 128 : 74)
+                            } else {
+                                Text("本题暂无答案解析。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
-                        .padding(.bottom, hSizeClass == .compact ? 128 : 74)
+                        .frame(height: hSizeClass == .regular ? 320 : 250)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
                     }
                 } else if let text = d.promptText, !text.isEmpty {
                     ScrollView {

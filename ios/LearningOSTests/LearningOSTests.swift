@@ -108,26 +108,59 @@ final class LearningOSTests: XCTestCase {
 
     @MainActor
     func testPencilToolControllerDoubleTapAndSqueeze() {
-        let ctrl = PencilToolController()
-        ctrl.select(.blueNote)
-        XCTAssertEqual(ctrl.activePreset, .blueNote)
+        let suiteName = "site.ehzsy.learningos.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let ctrl = PencilToolController(defaults: defaults)
+        XCTAssertEqual(ctrl.presets.count, 4)
+        XCTAssertEqual(ctrl.paperStyle, .grid)
+
+        // Select second default preset (blue)
+        let blueId = ctrl.presets[1].id
+        ctrl.selectPreset(id: blueId)
+        XCTAssertEqual(ctrl.activeTool, .preset(blueId))
 
         // First double-tap switches blue pen -> vector eraser
         ctrl.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: true)
-        XCTAssertEqual(ctrl.activePreset, .vectorEraser)
+        XCTAssertEqual(ctrl.activeTool, .vectorEraser)
 
         // Duplicate callback arriving within 180ms MUST be debounced (cannot cancel out!)
         ctrl.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: false)
-        XCTAssertEqual(ctrl.activePreset, .vectorEraser)
+        XCTAssertEqual(ctrl.activeTool, .vectorEraser)
 
         // Next genuine double-tap switches eraser -> back to blue pen
         ctrl.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: true)
-        XCTAssertEqual(ctrl.activePreset, .blueNote)
+        XCTAssertEqual(ctrl.activeTool, .preset(blueId))
 
-        // Switch-previous toggles between last two tools
-        ctrl.select(.redCorrection)
+        // Add custom pen preset with custom width & color and verify persistence
+        let custom = ctrl.addPreset(CustomPenPreset(
+            name: "0.5 翠绿推导",
+            inkKind: .fountainPen,
+            colorHex: "#16A34A",
+            width: 1.6
+        ))
+        XCTAssertEqual(ctrl.presets.count, 5)
+        XCTAssertEqual(ctrl.activeTool, .preset(custom.id))
+
+        // Switch-previous toggles back to blue pen
         ctrl.handlePencilDoubleTap(actionOverride: .switchPrevious, bypassDebounce: true)
-        XCTAssertEqual(ctrl.activePreset, .blueNote)
+        XCTAssertEqual(ctrl.activeTool, .preset(blueId))
+
+        // Paper background preset & bitmap eraser size persist across controller re-init
+        ctrl.setPaperStyle(.dot)
+        ctrl.setBitmapEraserWidth(28.0)
+
+        let reloaded = PencilToolController(defaults: defaults)
+        XCTAssertEqual(reloaded.presets.count, 5)
+        XCTAssertEqual(reloaded.presets.last?.name, "0.5 翠绿推导")
+        XCTAssertEqual(reloaded.presets.last?.width ?? 0, 1.6, accuracy: 0.01)
+        XCTAssertEqual(reloaded.paperStyle, .dot)
+        XCTAssertEqual(reloaded.bitmapEraserWidth, 28.0, accuracy: 0.01)
+
+        // Delete custom preset cleanly
+        reloaded.deletePreset(id: custom.id)
+        XCTAssertEqual(reloaded.presets.count, 4)
 
         ctrl.handlePencilProSqueeze()
         XCTAssertTrue(ctrl.showSystemToolPicker)

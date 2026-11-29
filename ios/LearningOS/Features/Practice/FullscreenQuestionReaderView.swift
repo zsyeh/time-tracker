@@ -48,6 +48,9 @@ public struct FullscreenQuestionReaderView: View {
                             controller: pencilController,
                             externalZoomMultiplier: zoomScale,
                             bottomContentInset: 96,
+                            allowDrawing: true,
+                            infiniteVerticalWriting: true,
+                            writingPaperStyle: pencilController.paperStyle,
                             onOverlayChanged: onOverlayChanged,
                             onCanvasReady: { overlayCanvasRef = $0 }
                         )
@@ -238,7 +241,8 @@ public struct FullscreenQuestionReaderView: View {
                             overlayDrawing = PKDrawing()
                             localDrawingRevision += 1
                             onOverlayChanged(overlayDrawing)
-                        }
+                        },
+                        showPaperPicker: true
                     )
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
