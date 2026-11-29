@@ -29,6 +29,7 @@ public struct QuestionWorkspaceView: View {
     @State private var showFullscreen: Bool = false
     @State private var showScrollPreview: Bool = false
     @State private var showPageTurnSettings: Bool = false
+    @State private var showPageTurnPopover: Bool = false
     @State private var toastMessage: String?
 
     // Dynamic collection-preview cursor (for Special Practice / Collection Preview walking)
@@ -450,7 +451,11 @@ public struct QuestionWorkspaceView: View {
 
             // Inline Page-Turn Settings Trigger (Web-exact parity)
             Button {
-                showPageTurnSettings = true
+                if hSizeClass == .regular {
+                    showPageTurnPopover = true
+                } else {
+                    showPageTurnSettings = true
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.left.arrow.right.circle")
@@ -460,17 +465,14 @@ public struct QuestionWorkspaceView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            .popover(isPresented: Binding(
-                get: { hSizeClass == .regular && showPageTurnSettings },
-                set: { if hSizeClass == .regular { showPageTurnSettings = $0 } }
-            )) {
+            .popover(isPresented: $showPageTurnPopover) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("翻题与刷题设置")
                         .font(.headline)
                     pageTurnSettingsPopoverBody
                 }
                 .padding(16)
-                .frame(width: 300)
+                .frame(width: 310)
             }
 
             if hSizeClass == .regular {
