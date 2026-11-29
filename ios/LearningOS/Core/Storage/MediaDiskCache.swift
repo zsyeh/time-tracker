@@ -61,20 +61,52 @@ public actor MediaDiskCache {
         return image
     }
 
+    private static func extractVersionToken(from asset: QuestionAssetRef) -> String? {
+        if let sha = asset.sha256, !sha.isEmpty { return sha }
+        if let comps = URLComponents(string: asset.url),
+           let v = comps.queryItems?.first(where: { $0.name == "v" })?.value,
+           !v.isEmpty {
+            return v
+        }
+        return nil
+    }
+
+    public func loadImagesParallel(assets: [QuestionAssetRef], workspace: LearningWorkspace) async -> [UIImage] {
+        guard !assets.isEmpty else { return [] }
+        return await withTaskGroup(of: (Int, UIImage?).self) { group in
+            for (idx, asset) in assets.enumerated() {
+                group.addTask {
+                    let img = try? await self.loadImage(asset: asset, workspace: workspace)
+                    return (idx, img)
+                }
+            }
+            var ordered = Array<UIImage?>(repeating: nil, count: assets.count)
+            for await (idx, img) in group {
+                ordered[idx] = img
+            }
+            return ordered.compactMap { $0 }
+        }
+    }
+
     public func loadImage(asset: QuestionAssetRef, workspace: LearningWorkspace) async throws -> UIImage {
         let memKey = "\(workspace.rawValue):\(asset.id)" as NSString
+        let expectedVersion = Self.extractVersionToken(from: asset)
+
+        if let memImg = memoryCache.object(forKey: memKey), expectedVersion != nil {
+            return memImg
+        }
+
         let diskURL = fileURL(for: asset.id, workspace: workspace)
         let tagURL = etagURL(for: asset.id, workspace: workspace)
 
         let existingData = try? Data(contentsOf: diskURL)
         let savedETag = (try? String(contentsOf: tagURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // If we already have the exact sha256 cached locally, serve instantly with zero network traffic!
+        // Instant <1ms disk hit whenever the immutable ?v=<sha> or ETag matches!
         if let data = existingData,
-           let expectedSha = asset.sha256,
-           !expectedSha.isEmpty,
+           let expectedVer = expectedVersion,
            let tag = savedETag,
-           tag.contains(expectedSha),
+           tag.contains(expectedVer),
            let image = UIImage(data: data) {
             touchFile(diskURL)
             memoryCache.setObject(image, forKey: memKey, cost: data.count)
@@ -99,8 +131,8 @@ public actor MediaDiskCache {
             try? data.write(to: diskURL, options: .atomic)
             if let newTag = http.value(forHTTPHeaderField: "ETag") {
                 try? newTag.write(to: tagURL, atomically: true, encoding: .utf8)
-            } else if let sha = asset.sha256 {
-                try? "\"\(sha)\"".write(to: tagURL, atomically: true, encoding: .utf8)
+            } else if let ver = expectedVersion {
+                try? "\"\(ver)\"".write(to: tagURL, atomically: true, encoding: .utf8)
             }
             memoryCache.setObject(image, forKey: memKey, cost: data.count)
             enforceLRU()

@@ -184,6 +184,8 @@ public struct PaperExamRunnerView: View {
     @State private var selectedPos: Int = 1
     @State private var itemImages: [UIImage] = []
     @State private var answerImages: [UIImage] = []
+    @State private var isLoadingItem: Bool = false
+    @State private var loadError: String?
     @State private var userAnswerDraft: String = ""
     @State private var showAnswer: Bool = false
     @State private var showPencilPad: Bool = false
@@ -228,12 +230,22 @@ public struct PaperExamRunnerView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
-                                Text("第 \(item.position) 题 · \(item.label ?? "")").font(.headline)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("第 \(item.position) 题 · \(item.resolvedLabel)").font(.headline)
+                                    if !item.resolvedDocument.isEmpty {
+                                        Text("\(item.resolvedDocument)\(item.resolvedTopic.isEmpty ? "" : " · \(item.resolvedTopic)")")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                                 Spacer()
                                 if let score = item.score {
                                     Text("\(String(format: "%.0f", score)) 分")
                                         .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                        .foregroundStyle(.tint)
                                 }
                             }
 
@@ -241,18 +253,28 @@ public struct PaperExamRunnerView: View {
                                 Text(statusMessage).font(.caption).foregroundStyle(.green)
                             }
 
-                            ForEach(Array(itemImages.enumerated()), id: \.offset) { _, img in
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .background(Color.white)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                            if isLoadingItem && itemImages.isEmpty {
+                                ProgressView("正在加载题图…")
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 40)
+                            } else if !itemImages.isEmpty {
+                                ForEach(Array(itemImages.enumerated()), id: \.offset) { _, img in
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fit)
+                                        .background(Color.white)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                            } else if !item.resolvedPromptText.isEmpty {
+                                AdaptiveGlassCard {
+                                    KaTeXMarkdownView(markdown: item.resolvedPromptText).frame(minHeight: 160)
+                                }
                             }
 
                             if showPencilPad {
                                 MultiPageScratchpadView(
                                     scope: "\(APIClient.shared.cacheScopePrefix)|paper_\(paperUUID)",
-                                    questionUUID: item.questionUuid,
+                                    questionUUID: item.resolvedQuestionUUID,
                                     controller: pencilController
                                 )
                                 .frame(height: 360)
@@ -280,6 +302,9 @@ public struct PaperExamRunnerView: View {
                             if isCompleted {
                                 Button(showAnswer ? "隐藏标准答案" : "查看标准答案") {
                                     showAnswer.toggle()
+                                    if showAnswer && answerImages.isEmpty {
+                                        Task { await loadAnswerImages(for: item) }
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
 
@@ -288,8 +313,8 @@ public struct PaperExamRunnerView: View {
                                         Image(uiImage: img).resizable().aspectRatio(contentMode: .fit)
                                             .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 10))
                                     }
-                                    if let md = item.answerMarkdown, !md.isEmpty {
-                                        KaTeXMarkdownView(markdown: md).frame(minHeight: 160)
+                                    if !item.resolvedAnswerMarkdown.isEmpty {
+                                        KaTeXMarkdownView(markdown: item.resolvedAnswerMarkdown).frame(minHeight: 160)
                                     }
                                 }
                             } else {
@@ -301,6 +326,9 @@ public struct PaperExamRunnerView: View {
                         .padding(16)
                     }
                 }
+            } else if let loadError {
+                ContentUnavailableView("试卷加载失败", systemImage: "exclamationmark.triangle", description: Text(loadError))
+                    .padding(.top, 40)
             } else {
                 ProgressView("加载试卷…").padding(.top, 60)
             }
@@ -332,31 +360,39 @@ public struct PaperExamRunnerView: View {
     }
 
     private func loadPaper() async {
-        let path = isCompleted ? "/api/drill/papers/\(paperUUID)/review/" : "/api/drill/papers/\(paperUUID)/"
-        if let loaded = try? await APIClient.shared.request(ExamPaperSummary.self, path: path, workspace: workspace) {
+        loadError = nil
+        do {
+            let loaded = try await APIClient.shared.request(
+                ExamPaperSummary.self,
+                path: "/api/drill/papers/\(paperUUID)/",
+                workspace: workspace
+            )
             paper = loaded
             if loaded.status == "completed",
                let rev = try? await APIClient.shared.request(ExamPaperSummary.self, path: "/api/drill/papers/\(paperUUID)/review/", workspace: workspace) {
                 paper = rev
             }
+            if let firstPos = paper?.items?.first?.position, paper?.items?.contains(where: { $0.position == selectedPos }) != true {
+                selectedPos = firstPos
+            }
             await syncSelectedItem()
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
     private func syncSelectedItem() async {
         showAnswer = false
+        answerImages = []
         guard let item = currentItem else { return }
         userAnswerDraft = item.userAnswer ?? ""
-        var qImgs: [UIImage] = []
-        for a in item.questionAssets ?? [] {
-            if let img = try? await MediaDiskCache.shared.loadImage(asset: a, workspace: workspace) { qImgs.append(img) }
-        }
-        itemImages = qImgs
-        var aImgs: [UIImage] = []
-        for a in item.answerAssets ?? [] {
-            if let img = try? await MediaDiskCache.shared.loadImage(asset: a, workspace: workspace) { aImgs.append(img) }
-        }
-        answerImages = aImgs
+        isLoadingItem = true
+        itemImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedQuestionAssets, workspace: workspace)
+        isLoadingItem = false
+    }
+
+    private func loadAnswerImages(for item: ExamPaperItemPayload) async {
+        answerImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedAnswerAssets, workspace: workspace)
     }
 
     private func saveItemAnswer(_ item: ExamPaperItemPayload) async {
@@ -365,7 +401,7 @@ public struct PaperExamRunnerView: View {
             path: "/api/drill/papers/\(paperUUID)/items/\(item.position)/",
             workspace: workspace,
             jsonBody: [
-                "expected_question_uuid": item.questionUuid,
+                "expected_question_uuid": item.resolvedQuestionUUID,
                 "user_answer": userAnswerDraft,
             ],
             summary: "保存试卷第 \(item.position) 题作答"
@@ -379,7 +415,7 @@ public struct PaperExamRunnerView: View {
             method: "POST",
             path: "/api/drill/papers/\(paperUUID)/items/\(item.position)/replace/",
             workspace: workspace,
-            jsonBody: ["expected_question_uuid": item.questionUuid]
+            jsonBody: ["expected_question_uuid": item.resolvedQuestionUUID]
         ) {
             paper = updated
             statusMessage = "已替换第 \(item.position) 题"
@@ -492,7 +528,22 @@ public struct PaperReviewView: View {
                 KaTeXMarkdownView(markdown: summary).frame(minHeight: 160)
             }
         }
-        if let weaknesses = p.grading?["weaknesses"]?.stringValue, !weaknesses.isEmpty {
+        if let weaknessesObj = p.grading?["weaknesses"]?.objectValue, !weaknessesObj.isEmpty {
+            AdaptiveGlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("五科薄弱点诊断").font(.headline)
+                    ForEach(weaknessesObj.keys.sorted(), id: \.self) { subj in
+                        if let text = weaknessesObj[subj]?.stringValue, !text.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(subj).font(.subheadline.bold()).foregroundStyle(.tint)
+                                Text(text).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Divider()
+                        }
+                    }
+                }
+            }
+        } else if let weaknesses = p.grading?["weaknesses"]?.stringValue, !weaknesses.isEmpty {
             AdaptiveGlassCard {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("分科漏洞与复习策略").font(.headline)
@@ -523,7 +574,7 @@ public struct PaperReviewView: View {
                             Text("第 \(item.position) 题批阅表编辑").font(.headline)
                             Spacer()
                             NavigationLink("去刷此题") {
-                                QuestionWorkspaceView(workspace: workspace, questionUUID: item.questionUuid, sessionStore: sessionStore)
+                                QuestionWorkspaceView(workspace: workspace, questionUUID: item.resolvedQuestionUUID, sessionStore: sessionStore)
                             }
                             .font(.caption.weight(.semibold))
                         }
@@ -550,7 +601,7 @@ public struct PaperReviewView: View {
                 AdaptiveGlassCard(cornerRadius: 14) {
                     HStack {
                         VStack(alignment: .leading) {
-                            Text("第 \(item.position) 题 · \(item.label ?? "")").font(.subheadline.weight(.semibold))
+                            Text("第 \(item.position) 题 · \(item.resolvedLabel)").font(.subheadline.weight(.semibold))
                             Text("满分 \(String(format: "%.0f", item.score ?? 0)) 分 · 当前 \(String(format: "%.1f", item.selfScore ?? 0)) 分")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
@@ -573,16 +624,16 @@ public struct PaperReviewView: View {
         VStack(spacing: 12) {
             ForEach(p.items ?? []) { item in
                 NavigationLink {
-                    QuestionWorkspaceView(workspace: workspace, questionUUID: item.questionUuid, sessionStore: sessionStore)
+                    QuestionWorkspaceView(workspace: workspace, questionUUID: item.resolvedQuestionUUID, sessionStore: sessionStore)
                 } label: {
                     AdaptiveGlassCard(cornerRadius: 14) {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Q\(item.position) · \(item.label ?? "")").font(.headline)
-                                Text(item.document ?? "").font(.caption).foregroundStyle(.secondary)
+                                Text("Q\(item.position) · \(item.resolvedLabel)").font(.headline)
+                                Text(item.resolvedDocument).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            QuestionStateBadge(state: item.masteryState ?? item.result ?? "unattempted")
+                            QuestionStateBadge(state: item.resolvedMasteryState)
                         }
                     }
                 }
@@ -639,7 +690,7 @@ public struct PaperReviewView: View {
                 path: "/api/drill/papers/\(paperUUID)/items/\(item.position)/grading/",
                 workspace: workspace,
                 body: try JSONSerialization.data(withJSONObject: [
-                    "expected_question_uuid": item.questionUuid,
+                    "expected_question_uuid": item.resolvedQuestionUUID,
                     "changes": changes,
                     "expected": expected,
                 ])
@@ -657,7 +708,7 @@ public struct PaperReviewView: View {
             path: "/api/drill/papers/\(paperUUID)/items/\(item.position)/",
             workspace: workspace,
             jsonBody: [
-                "expected_question_uuid": item.questionUuid,
+                "expected_question_uuid": item.resolvedQuestionUUID,
                 "self_score": score,
                 "result": result,
             ],

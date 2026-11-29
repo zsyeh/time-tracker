@@ -84,16 +84,27 @@ public enum ImageStitcher {
     }
 }
 
+/// Lazy Transferable wrapper so stitching/PNG encoding ONLY executes when a user
+/// actually begins an iPadOS Drag & Drop gesture (never during SwiftUI body layout!).
 public struct DraggableQuestionImage: Transferable {
-    public let pngData: Data
+    private let renderProvider: @Sendable () -> Data
 
     public init(image: UIImage) {
-        self.pngData = image.pngData() ?? Data()
+        self.renderProvider = { image.pngData() ?? Data() }
+    }
+
+    public init(images: [UIImage], scaleMultiplier: CGFloat) {
+        self.renderProvider = {
+            guard let stitched = ImageStitcher.stitchVertically(images: images, scaleMultiplier: scaleMultiplier) else {
+                return Data()
+            }
+            return stitched.pngData() ?? Data()
+        }
     }
 
     public static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .png) { item in
-            item.pngData
+            item.renderProvider()
         }
     }
 }

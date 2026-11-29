@@ -128,8 +128,11 @@ public final class PencilToolController {
 
 /// High-frequency 120Hz PencilKit canvas with palm rejection, Pencil-only drawing policy,
 /// Apple Pencil 2 double-tap, and Apple Pencil Pro squeeze integration.
+/// Uses an explicit `drawingRevision` token instead of serializing `PKDrawing.dataRepresentation()`
+/// on every SwiftUI update, eliminating main-thread stuttering while writing.
 public struct PencilCanvasRepresentable: UIViewRepresentable {
     @Binding public var drawing: PKDrawing
+    public var drawingRevision: Int
     public let controller: PencilToolController
     public var isDarkPaper: Bool = false
     public var isInteractive: Bool = true
@@ -138,6 +141,7 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
 
     public init(
         drawing: Binding<PKDrawing>,
+        drawingRevision: Int = 0,
         controller: PencilToolController,
         isDarkPaper: Bool = false,
         isInteractive: Bool = true,
@@ -145,6 +149,7 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         onCanvasReady: ((PKCanvasView) -> Void)? = nil
     ) {
         self._drawing = drawing
+        self.drawingRevision = drawingRevision
         self.controller = controller
         self.isDarkPaper = isDarkPaper
         self.isInteractive = isInteractive
@@ -164,33 +169,53 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         canvas.alwaysBounceVertical = false
         canvas.showsVerticalScrollIndicator = false
         canvas.showsHorizontalScrollIndicator = false
+        canvas.isScrollEnabled = false
 
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = context.coordinator
         canvas.addInteraction(pencilInteraction)
 
         context.coordinator.canvasView = canvas
+        context.coordinator.lastDrawingRevision = drawingRevision
+        context.coordinator.lastPreset = controller.activePreset
+        context.coordinator.lastDarkPaper = isDarkPaper
+        context.coordinator.lastAllowFinger = controller.allowFingerDrawing
+        context.coordinator.lastToolPickerVisible = controller.showSystemToolPicker
         DispatchQueue.main.async { onCanvasReady?(canvas) }
         return canvas
     }
 
     public func updateUIView(_ canvas: PKCanvasView, context: Context) {
-        context.coordinator.parent = self
-        canvas.isUserInteractionEnabled = isInteractive
-        canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
+        let coord = context.coordinator
+        coord.parent = self
 
-        if !controller.showSystemToolPicker {
-            let tool = controller.activePreset.makePKTool(isDarkPaper: isDarkPaper)
-            canvas.tool = tool
+        if canvas.isUserInteractionEnabled != isInteractive {
+            canvas.isUserInteractionEnabled = isInteractive
         }
 
-        if context.coordinator.isUpdatingFromCanvas == false && canvas.drawing.dataRepresentation() != drawing.dataRepresentation() {
-            context.coordinator.suppressDelegate = true
+        if coord.lastAllowFinger != controller.allowFingerDrawing {
+            coord.lastAllowFinger = controller.allowFingerDrawing
+            canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
+        }
+
+        if !controller.showSystemToolPicker && (coord.lastPreset != controller.activePreset || coord.lastDarkPaper != isDarkPaper) {
+            coord.lastPreset = controller.activePreset
+            coord.lastDarkPaper = isDarkPaper
+            canvas.tool = controller.activePreset.makePKTool(isDarkPaper: isDarkPaper)
+        }
+
+        // Only push external drawing into PKCanvasView when explicitly loaded/cleared (never serialize mid-stroke!)
+        if coord.lastDrawingRevision != drawingRevision {
+            coord.lastDrawingRevision = drawingRevision
+            coord.suppressDelegate = true
             canvas.drawing = drawing
-            context.coordinator.suppressDelegate = false
+            coord.suppressDelegate = false
         }
 
-        context.coordinator.syncToolPicker(visible: controller.showSystemToolPicker, for: canvas)
+        if coord.lastToolPickerVisible != controller.showSystemToolPicker {
+            coord.lastToolPickerVisible = controller.showSystemToolPicker
+            coord.syncToolPicker(visible: controller.showSystemToolPicker, for: canvas)
+        }
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -201,8 +226,12 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         var parent: PencilCanvasRepresentable
         weak var canvasView: PKCanvasView?
         var toolPicker: PKToolPicker?
-        var isUpdatingFromCanvas = false
         var suppressDelegate = false
+        var lastDrawingRevision: Int = -1
+        var lastPreset: StudyPenPreset?
+        var lastDarkPaper: Bool = false
+        var lastAllowFinger: Bool = false
+        var lastToolPickerVisible: Bool = false
 
         init(parent: PencilCanvasRepresentable) {
             self.parent = parent
@@ -210,11 +239,9 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
 
         public func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !suppressDelegate else { return }
-            isUpdatingFromCanvas = true
             let updated = canvasView.drawing
             parent.drawing = updated
             parent.onDrawingChanged?(updated)
-            isUpdatingFromCanvas = false
         }
 
         public func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {

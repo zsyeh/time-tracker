@@ -7,6 +7,7 @@ import UIKit
 public struct AnnotatedQuestionCanvas: View {
     public let images: [UIImage]
     @Binding public var overlayDrawing: PKDrawing
+    public var drawingRevision: Int
     public let controller: PencilToolController
     public var onOverlayChanged: (PKDrawing) -> Void
     public var onCanvasReady: ((PKCanvasView) -> Void)?
@@ -17,12 +18,14 @@ public struct AnnotatedQuestionCanvas: View {
     public init(
         images: [UIImage],
         overlayDrawing: Binding<PKDrawing>,
+        drawingRevision: Int = 0,
         controller: PencilToolController,
         onOverlayChanged: @escaping (PKDrawing) -> Void,
         onCanvasReady: ((PKCanvasView) -> Void)? = nil
     ) {
         self.images = images
         self._overlayDrawing = overlayDrawing
+        self.drawingRevision = drawingRevision
         self.controller = controller
         self.onOverlayChanged = onOverlayChanged
         self.onCanvasReady = onCanvasReady
@@ -51,6 +54,7 @@ public struct AnnotatedQuestionCanvas: View {
                     if controller.showOverlayInk {
                         PencilCanvasRepresentable(
                             drawing: $overlayDrawing,
+                            drawingRevision: drawingRevision,
                             controller: controller,
                             isDarkPaper: false,
                             isInteractive: true,
@@ -104,6 +108,7 @@ public struct MultiPageScratchpadView: View {
     @State private var currentPage: Int = 0
     @State private var pageCount: Int = 1
     @State private var drawing: PKDrawing = PKDrawing()
+    @State private var drawingRevision: Int = 0
     @State private var canvasRef: PKCanvasView?
     @State private var saveTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
@@ -152,6 +157,7 @@ public struct MultiPageScratchpadView: View {
                 ScratchpadPaperBackground(style: controller.paperStyle)
                 PencilCanvasRepresentable(
                     drawing: $drawing,
+                    drawingRevision: drawingRevision,
                     controller: controller,
                     isDarkPaper: colorScheme == .dark,
                     isInteractive: true,
@@ -170,6 +176,7 @@ public struct MultiPageScratchpadView: View {
                     onRedo: { canvasRef?.undoManager?.redo() },
                     onClear: {
                         drawing = PKDrawing()
+                        drawingRevision += 1
                         scheduleSave(drawing: drawing)
                     },
                     showPaperPicker: true
@@ -202,6 +209,7 @@ public struct MultiPageScratchpadView: View {
             pageCount = 1
         }
         drawing = await PencilDraftStore.shared.loadScratchpadPage(scope: scope, questionUUID: questionUUID, pageIndex: 0)
+        drawingRevision += 1
     }
 
     private func switchPage(to next: Int) {
@@ -212,6 +220,7 @@ public struct MultiPageScratchpadView: View {
         Task {
             await PencilDraftStore.shared.saveScratchpadPage(saving, scope: scope, questionUUID: questionUUID, pageIndex: oldPage)
             drawing = await PencilDraftStore.shared.loadScratchpadPage(scope: scope, questionUUID: questionUUID, pageIndex: next)
+            drawingRevision += 1
         }
     }
 
@@ -221,6 +230,7 @@ public struct MultiPageScratchpadView: View {
         pageCount += 1
         currentPage = pageCount - 1
         drawing = PKDrawing()
+        drawingRevision += 1
         Task {
             await PencilDraftStore.shared.saveScratchpadPage(saving, scope: scope, questionUUID: questionUUID, pageIndex: oldPage)
             await persistMeta(style: controller.paperStyle.rawValue)

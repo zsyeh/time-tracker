@@ -934,10 +934,45 @@ public struct ExamPaperSummary: Codable, Identifiable {
     public var displayName: String { title ?? blueprintTitle ?? String(uuid.prefix(8)) }
 }
 
+public struct ExamPaperQuestionPayload: Codable {
+    public let uuid: String
+    public let displayLabel: String?
+    public let sourceLabel: String?
+    public let document: String?
+    public let topic: String?
+    public let questionType: String?
+    public let promptText: String?
+    public let latexText: String?
+    public let contentMode: String?
+    public let isFavorite: Bool?
+    public let stateVersion: Int?
+    public let masteryState: String?
+    public let questionAssets: [QuestionAssetRef]?
+    public let answerAssets: [QuestionAssetRef]?
+    public let answerMarkdown: String?
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, document, topic
+        case displayLabel = "display_label"
+        case sourceLabel = "source_label"
+        case questionType = "question_type"
+        case promptText = "prompt_text"
+        case latexText = "latex_text"
+        case contentMode = "content_mode"
+        case isFavorite = "is_favorite"
+        case stateVersion = "state_version"
+        case masteryState = "mastery_state"
+        case questionAssets = "question_assets"
+        case answerAssets = "answer_assets"
+        case answerMarkdown = "answer_markdown"
+    }
+}
+
 public struct ExamPaperItemPayload: Codable, Identifiable {
     public var id: Int { position }
     public let position: Int
-    public let questionUuid: String
+    public let questionUuid: String?
+    public let question: ExamPaperQuestionPayload?
     public let label: String?
     public let document: String?
     public let topic: String?
@@ -953,7 +988,7 @@ public struct ExamPaperItemPayload: Codable, Identifiable {
     public let answerMarkdown: String?
 
     enum CodingKeys: String, CodingKey {
-        case position, label, document, topic, score, result
+        case position, question, label, document, topic, score, result
         case questionUuid = "question_uuid"
         case selfScore = "self_score"
         case userAnswer = "user_answer"
@@ -964,6 +999,22 @@ public struct ExamPaperItemPayload: Codable, Identifiable {
         case answerAssets = "answer_assets"
         case answerMarkdown = "answer_markdown"
     }
+
+    public var resolvedQuestionUUID: String { question?.uuid ?? questionUuid ?? "" }
+    public var resolvedLabel: String {
+        let base = question?.displayLabel ?? label ?? "Question \(position)"
+        if let src = question?.sourceLabel, !src.isEmpty, src != base {
+            return "\(base) · \(src)"
+        }
+        return base
+    }
+    public var resolvedDocument: String { question?.document ?? document ?? "" }
+    public var resolvedTopic: String { question?.topic ?? topic ?? "" }
+    public var resolvedQuestionAssets: [QuestionAssetRef] { question?.questionAssets ?? questionAssets ?? [] }
+    public var resolvedAnswerAssets: [QuestionAssetRef] { question?.answerAssets ?? answerAssets ?? [] }
+    public var resolvedAnswerMarkdown: String { question?.answerMarkdown ?? answerMarkdown ?? "" }
+    public var resolvedPromptText: String { question?.promptText ?? "" }
+    public var resolvedMasteryState: String { question?.masteryState ?? masteryState ?? result ?? "unattempted" }
 }
 
 public struct LearningShareItem: Codable, Identifiable, Hashable {

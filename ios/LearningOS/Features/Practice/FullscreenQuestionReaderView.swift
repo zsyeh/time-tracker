@@ -18,6 +18,7 @@ public struct FullscreenQuestionReaderView: View {
     public let questionImages: [UIImage]
     public let answerImages: [UIImage]
     @Binding public var overlayDrawing: PKDrawing
+    public var drawingRevision: Int = 0
     @Bindable public var pencilController: PencilToolController
     public let timerEngine: WallTimerEngine
     @Binding public var showAnswer: Bool
@@ -26,6 +27,7 @@ public struct FullscreenQuestionReaderView: View {
     public let onOverlayChanged: (PKDrawing) -> Void
     public let onAction: (FullscreenQuickAction) -> Void
 
+    @State private var localDrawingRevision: Int = 0
     @State private var overlayCanvasRef: PKCanvasView?
     @Environment(\.dismiss) private var dismiss
 
@@ -36,6 +38,7 @@ public struct FullscreenQuestionReaderView: View {
                     AnnotatedQuestionCanvas(
                         images: questionImages,
                         overlayDrawing: $overlayDrawing,
+                        drawingRevision: drawingRevision + localDrawingRevision,
                         controller: pencilController,
                         onOverlayChanged: onOverlayChanged,
                         onCanvasReady: { overlayCanvasRef = $0 }
@@ -112,13 +115,27 @@ public struct FullscreenQuestionReaderView: View {
                         }
                         .buttonStyle(.bordered).controlSize(.small)
 
-                        Button("掌握") { onAction(.mastered) }
-                            .buttonStyle(.borderedProminent).tint(.green).controlSize(.small)
-                            .keyboardShortcut("m", modifiers: [])
+                        Button { onAction(.mastered) } label: {
+                            Text("掌握")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.green, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut("m", modifiers: [])
 
-                        Button("复习") { onAction(.review) }
-                            .buttonStyle(.borderedProminent).tint(.red).controlSize(.small)
-                            .keyboardShortcut("n", modifiers: [])
+                        Button { onAction(.review) } label: {
+                            Text("复习")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.red, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut("n", modifiers: [])
                     }
                 }
             }
@@ -136,6 +153,7 @@ public struct FullscreenQuestionReaderView: View {
                     onRedo: { overlayCanvasRef?.undoManager?.redo() },
                     onClear: {
                         overlayDrawing = PKDrawing()
+                        localDrawingRevision += 1
                         onOverlayChanged(overlayDrawing)
                     }
                 )

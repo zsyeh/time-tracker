@@ -29,8 +29,11 @@ public struct QuestionWorkspaceView: View {
     // Apple Pencil Studio state
     @State private var pencilController = PencilToolController()
     @State private var overlayDrawing = PKDrawing()
+    @State private var overlayDrawingRevision: Int = 0
     @State private var overlayCanvasRef: PKCanvasView?
     @State private var overlaySaveTask: Task<Void, Never>?
+    @State private var showDiagnosisExpanded: Bool = false
+    @State private var isLoadingAnswerImages: Bool = false
 
     // WallTimer v1
     @State private var timerEngine = WallTimerEngine()
@@ -192,6 +195,7 @@ public struct QuestionWorkspaceView: View {
                 questionImages: questionImages,
                 answerImages: answerImages,
                 overlayDrawing: $overlayDrawing,
+                drawingRevision: overlayDrawingRevision,
                 pencilController: pencilController,
                 timerEngine: timerEngine,
                 showAnswer: $showAnswer,
@@ -254,6 +258,12 @@ public struct QuestionWorkspaceView: View {
         .task(id: questionUUID) {
             await loadQuestion()
         }
+        .onChange(of: showAnswer) { _, isShown in
+            if isShown {
+                viewedAnswerBeforeSubmit = true
+                Task { await ensureAnswerAssetsLoaded() }
+            }
+        }
         .onDisappear {
             timerEngine.pauseAndStop()
         }
@@ -271,21 +281,7 @@ public struct QuestionWorkspaceView: View {
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
             }
 
-            Label(timerEngine.formattedDisplay, systemImage: timerEngine.isOver30MinCap ? "exclamationmark.clock" : "stopwatch")
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(timerEngine.isOver30MinCap ? .orange : .primary)
-
-            if case .conflict(let reason, let canReclaim) = timerEngine.phase {
-                Text("冲突: \(reason)").font(.caption2).foregroundStyle(.red)
-                if canReclaim {
-                    Button("接管计时") { timerEngine.reclaimLease() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                }
-                Button("不计用时") { timerEngine.markOmitTiming() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-            }
+            QuestionTimerBadgeView(timerEngine: timerEngine)
 
             Spacer()
 
@@ -369,6 +365,7 @@ public struct QuestionWorkspaceView: View {
                             AnnotatedQuestionCanvas(
                                 images: questionImages,
                                 overlayDrawing: $overlayDrawing,
+                                drawingRevision: overlayDrawingRevision,
                                 controller: pencilController,
                                 onOverlayChanged: { scheduleOverlaySave($0) },
                                 onCanvasReady: { overlayCanvasRef = $0 }
@@ -391,27 +388,46 @@ public struct QuestionWorkspaceView: View {
                             HStack {
                                 Button {
                                     withAnimation { showAnswer.toggle() }
-                                    if showAnswer { viewedAnswerBeforeSubmit = true }
+                                    if showAnswer {
+                                        viewedAnswerBeforeSubmit = true
+                                        Task { await ensureAnswerAssetsLoaded() }
+                                    }
                                 } label: {
-                                    Label(showAnswer ? "隐藏答案解析" : "查看答案解析 (A)", systemImage: showAnswer ? "eye.slash" : "lightbulb")
-                                        .font(.subheadline.weight(.semibold))
+                                    HStack(spacing: 6) {
+                                        Image(systemName: showAnswer ? "eye.slash" : "lightbulb")
+                                        Text(showAnswer ? "隐藏答案" : "查看答案 (A)")
+                                    }
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.plain)
                                 .keyboardShortcut("a", modifiers: [])
 
                                 Spacer()
 
-                                if let stitched = ImageStitcher.stitchVertically(images: questionImages, scaleMultiplier: CGFloat(sessionStore.copyImageScale)) {
-                                    Label("拖入笔记软件", systemImage: "hand.draw")
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                        .draggable(DraggableQuestionImage(image: stitched))
+                                if !questionImages.isEmpty && hSizeClass == .regular {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "hand.draw")
+                                        Text("拖入笔记软件")
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                    .draggable(DraggableQuestionImage(images: questionImages, scaleMultiplier: CGFloat(sessionStore.copyImageScale)))
                                 }
                             }
 
                             if showAnswer {
+                                if isLoadingAnswerImages && answerImages.isEmpty {
+                                    ProgressView("加载答案解析图…")
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 24)
+                                }
                                 ForEach(Array(answerImages.enumerated()), id: \.offset) { _, img in
                                     Image(uiImage: img)
                                         .resizable()
@@ -425,7 +441,7 @@ public struct QuestionWorkspaceView: View {
                                             .frame(minHeight: 200)
                                     }
                                 }
-                                if answerImages.isEmpty && (d.answerMarkdown?.isEmpty ?? true) {
+                                if !isLoadingAnswerImages && answerImages.isEmpty && (d.answerMarkdown?.isEmpty ?? true) {
                                     Text("本题暂无答案解析。").font(.footnote).foregroundStyle(.secondary)
                                 }
                             }
@@ -447,6 +463,7 @@ public struct QuestionWorkspaceView: View {
                         onRedo: { overlayCanvasRef?.undoManager?.redo() },
                         onClear: {
                             overlayDrawing = PKDrawing()
+                            overlayDrawingRevision += 1
                             scheduleOverlaySave(overlayDrawing)
                         }
                     )
@@ -469,24 +486,32 @@ public struct QuestionWorkspaceView: View {
                         Button {
                             triggerAttemptSubmission("review")
                         } label: {
-                            Label("复习", systemImage: "arrow.counterclockwise")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.counterclockwise")
+                                Text("复习")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.red, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .controlSize(.regular)
+                        .buttonStyle(.plain)
 
                         Button {
                             triggerAttemptSubmission("correct")
                         } label: {
-                            Label("掌握", systemImage: "checkmark")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark")
+                                Text("掌握")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.green, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .controlSize(.regular)
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -498,144 +523,262 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
-    // MARK: - Inspector (Diagnosis, Actions, Notes, Tools)
+    // MARK: - Inspector (Clean Apple HIG iPadOS 26 Design)
 
     private var inspectorContent: some View {
-        List {
-            Section("快捷判定") {
-                HStack(spacing: 8) {
-                    Button {
-                        triggerAttemptSubmission("correct")
-                    } label: {
-                        Label("已掌握 (M)", systemImage: "checkmark.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .keyboardShortcut("m", modifiers: [])
-
-                    Button {
-                        triggerAttemptSubmission("review")
-                    } label: {
-                        Label("待复习 (N)", systemImage: "arrow.counterclockwise.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .keyboardShortcut("n", modifiers: [])
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await toggleFavorite() }
-                    } label: {
-                        Label(isFavorite ? "已收藏" : "收藏 (F)", systemImage: isFavorite ? "star.fill" : "star")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(isFavorite ? .yellow : .secondary)
-                    .keyboardShortcut("f", modifiers: [])
-
-                    Button {
-                        Task { await toggleReviewLater() }
-                    } label: {
-                        Label(reviewLater ? "稍后复习" : "标记稍后", systemImage: reviewLater ? "bookmark.fill" : "bookmark")
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button {
-                        Task { await undoLastAttempt() }
-                    } label: {
-                        Label("撤销", systemImage: "arrow.uturn.backward")
-                    }
-                    .buttonStyle(.bordered)
-                    .keyboardShortcut("u", modifiers: [])
-                }
-                .font(.caption)
-            }
-
-            Section("三维诊断（K/M/E 与错误码）") {
-                Picker("知识 K", selection: $knowledgeLevel) {
-                    Text("K0 盲区").tag("K0")
-                    Text("K1 模糊").tag("K1")
-                    Text("K2 清晰").tag("K2")
-                }.pickerStyle(.segmented)
-
-                Picker("方法 M", selection: $methodLevel) {
-                    Text("M0 无思路").tag("M0")
-                    Text("M1 需提示").tag("M1")
-                    Text("M2 独立").tag("M2")
-                }.pickerStyle(.segmented)
-
-                Picker("执行 E", selection: $executionLevel) {
-                    Text("E0 失误").tag("E0")
-                    Text("E1 磕绊").tag("E1")
-                    Text("E2 稳准").tag("E2")
-                }.pickerStyle(.segmented)
-
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84))], spacing: 6) {
-                    ForEach(errorCodeList, id: \.0) { code, label in
-                        let active = selectedErrorCodes.contains(code)
-                        Button {
-                            if active { selectedErrorCodes.remove(code) }
-                            else { selectedErrorCodes.insert(code) }
-                        } label: {
-                            Text("\(code) \(label)")
-                                .font(.caption2.weight(.medium))
+        ScrollView {
+            VStack(spacing: 14) {
+                // 1. Primary Verdict & Quick Actions Card
+                AdaptiveGlassCard(cornerRadius: 16) {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Button {
+                                triggerAttemptSubmission("correct")
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.weight(.bold))
+                                    Text("已掌握")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
-                                .background(active ? Color.red.opacity(0.18) : Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                                .foregroundStyle(active ? .red : .primary)
+                                .padding(.vertical, 11)
+                                .background(Color.green, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut("m", modifiers: [])
+
+                            Button {
+                                triggerAttemptSubmission("review")
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .font(.subheadline.weight(.bold))
+                                    Text("待复习")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.red, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut("n", modifiers: [])
                         }
-                        .buttonStyle(.plain)
+
+                        HStack(spacing: 8) {
+                            compactInspectorTile(
+                                icon: isFavorite ? "star.fill" : "star",
+                                title: isFavorite ? "已收藏" : "收藏",
+                                tint: isFavorite ? .orange : .secondary,
+                                active: isFavorite
+                            ) { Task { await toggleFavorite() } }
+                            .keyboardShortcut("f", modifiers: [])
+
+                            compactInspectorTile(
+                                icon: reviewLater ? "bookmark.fill" : "bookmark",
+                                title: "稍后复习",
+                                tint: reviewLater ? .indigo : .secondary,
+                                active: reviewLater
+                            ) { Task { await toggleReviewLater() } }
+
+                            compactInspectorTile(
+                                icon: "arrow.uturn.backward",
+                                title: "撤销",
+                                tint: .secondary,
+                                active: false
+                            ) { Task { await undoLastAttempt() } }
+                            .keyboardShortcut("u", modifiers: [])
+                        }
                     }
                 }
 
-                Toggle("借助提示", isOn: $usedHint).font(.caption)
-            }
-
-            Section("题目笔记（自动本地草稿 + 云端同步）") {
-                TextEditor(text: $noteDraft)
-                    .frame(minHeight: 130)
-                    .onChange(of: noteDraft) { _, _ in scheduleNoteSave() }
-                Button("立即保存笔记") { Task { await saveStateNow() } }
-                    .font(.caption)
-            }
-
-            if let plan = detail?.reviewPlan {
-                Section("间隔复习计划") {
-                    LabeledContent("状态", value: plan.status ?? "active")
-                    if let cp = plan.checkpoint { LabeledContent("节点", value: cp) }
-                    if let next = plan.nextReviewAt { LabeledContent("下次复习", value: LearningTime.formatTimestamp(next)) }
-                    HStack {
-                        Button("延后 3 天") { Task { await updateReviewPlan(action: "snooze", days: 3) } }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                        Button(plan.status == "paused" ? "恢复" : "暂停") {
-                            Task { await updateReviewPlan(action: plan.status == "paused" ? "resume" : "pause", days: nil) }
+                // 2. Notes Card (always front & center, clean minimalist frame)
+                AdaptiveGlassCard(cornerRadius: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("笔记")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("保存") { Task { await saveStateNow() } }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.tint)
                         }
-                        .buttonStyle(.bordered).controlSize(.mini)
+                        TextEditor(text: $noteDraft)
+                            .font(.subheadline)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 110)
+                            .padding(8)
+                            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onChange(of: noteDraft) { _, _ in scheduleNoteSave() }
                     }
                 }
-            }
 
-            Section("工具与规范域名分享") {
-                Button { copyQuestionImage(includeOverlay: false) } label: {
-                    Label("复制高清题图（\(Int(sessionStore.copyImageScale))×）", systemImage: "photo.on.rectangle")
+                // 3. Collapsible Compact Diagnosis Card (K / M / E + Error Tags)
+                AdaptiveGlassCard(cornerRadius: 16) {
+                    DisclosureGroup(isExpanded: $showDiagnosisExpanded) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            kmeSelectorRow(label: "知识", selection: $knowledgeLevel, options: [("K0", "盲区"), ("K1", "模糊"), ("K2", "清晰")])
+                            kmeSelectorRow(label: "方法", selection: $methodLevel, options: [("M0", "无思路"), ("M1", "需提示"), ("M2", "独立")])
+                            kmeSelectorRow(label: "执行", selection: $executionLevel, options: [("E0", "失误"), ("E1", "磕绊"), ("E2", "稳准")])
+
+                            Divider()
+
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                                ForEach(errorCodeList, id: \.0) { code, label in
+                                    let active = selectedErrorCodes.contains(code)
+                                    Button {
+                                        if active { selectedErrorCodes.remove(code) }
+                                        else { selectedErrorCodes.insert(code) }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(code).font(.caption2.bold().monospaced())
+                                            Text(label).font(.caption2).lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            active ? Color.red.opacity(0.15) : Color(uiColor: .tertiarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        )
+                                        .foregroundStyle(active ? .red : .primary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            Toggle("借助提示完成", isOn: $usedHint)
+                                .font(.caption)
+                                .tint(.accentColor)
+                        }
+                        .padding(.top, 10)
+                    } label: {
+                        HStack {
+                            Text("错因诊断")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(knowledgeLevel)·\(methodLevel)·\(executionLevel)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                Button { copyQuestionImage(includeOverlay: true) } label: {
-                    Label("复制「原题 + 手写批注」合并图", systemImage: "pencil.and.outline")
+
+                // 4. Review Plan (only when active)
+                if let plan = detail?.reviewPlan {
+                    AdaptiveGlassCard(cornerRadius: 16) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("复习计划").font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(plan.checkpoint ?? plan.status ?? "进行中")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let next = plan.nextReviewAt {
+                                Text("下次复习：\(LearningTime.formatTimestamp(next))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                Button("延后 3 天") { Task { await updateReviewPlan(action: "snooze", days: 3) } }
+                                    .buttonStyle(.bordered).controlSize(.small)
+                                Button(plan.status == "paused" ? "恢复计划" : "暂停计划") {
+                                    Task { await updateReviewPlan(action: plan.status == "paused" ? "resume" : "pause", days: nil) }
+                                }
+                                .buttonStyle(.bordered).controlSize(.small)
+                            }
+                        }
+                    }
                 }
-                Button { Task { await shareCanonicalQuestionLink() } } label: {
-                    Label("复制规范域名分享链接", systemImage: "link")
+
+                // 5. Compact 2x2 Utility Actions
+                AdaptiveGlassCard(cornerRadius: 16) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        compactInspectorTile(icon: "photo.on.rectangle", title: "复制 \(Int(sessionStore.copyImageScale))× 题图", tint: .blue, active: false) {
+                            copyQuestionImage(includeOverlay: false)
+                        }
+                        compactInspectorTile(icon: "pencil.and.outline", title: "含批注复制", tint: .indigo, active: false) {
+                            copyQuestionImage(includeOverlay: true)
+                        }
+                        compactInspectorTile(icon: "link", title: "域名分享", tint: .teal, active: false) {
+                            Task { await shareCanonicalQuestionLink() }
+                        }
+                        compactInspectorTile(icon: "square.stack.3d.up", title: "相似题", tint: .purple, active: false) {
+                            Task { await loadSimilarQuestions() }
+                        }
+                    }
+                    Button {
+                        showErratumSheet = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "exclamationmark.bubble")
+                            Text("提交题目勘误")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 8)
+                    }
+                    .buttonStyle(.plain)
                 }
-                Button { Task { await loadSimilarQuestions() } } label: {
-                    Label("查看相似题", systemImage: "square.stack.3d.up")
+            }
+            .padding(14)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private func compactInspectorTile(icon: String, title: String, tint: Color, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(active ? tint : .primary)
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(active ? tint : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(
+                active ? tint.opacity(0.14) : Color(uiColor: .tertiarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func kmeSelectorRow(label: String, selection: Binding<String>, options: [(String, String)]) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 30, alignment: .leading)
+            ForEach(options, id: \.0) { code, desc in
+                let isSelected = selection.wrappedValue == code
+                Button {
+                    selection.wrappedValue = code
+                } label: {
+                    Text("\(code) \(desc)")
+                        .font(.caption2.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                        .foregroundStyle(isSelected ? .white : .primary)
                 }
-                Button { showErratumSheet = true } label: {
-                    Label("提交勘误反馈", systemImage: "exclamationmark.bubble")
-                }
+                .buttonStyle(.plain)
             }
         }
-        .listStyle(.insetGrouped)
     }
 
     // MARK: - Core Data & Offline Lazy Loading
@@ -650,17 +793,18 @@ public struct QuestionWorkspaceView: View {
 
         // 1. Always restore local Apple Pencil overlay drawing immediately!
         overlayDrawing = await PencilDraftStore.shared.loadOverlayDrawing(scope: draftScope, questionUUID: questionUUID)
+        overlayDrawingRevision += 1
 
         // 2. Check strictly lazy opened-question cache first (instant offline reopen!)
         if let cached = await SQLiteStore.shared.loadOpenedQuestion(scope: draftScope, uuid: questionUUID) {
             applyDetail(cached)
-            await loadAssets(for: cached, cacheOnly: false)
+            questionImages = await MediaDiskCache.shared.loadImagesParallel(assets: cached.questionAssets ?? [], workspace: workspace)
         }
 
         // 3. Start wall_v1 timer
         timerEngine.start(questionUUID: questionUUID, workspace: workspace)
 
-        // 4. Refresh from primary HTTPS-IP backend when online
+        // 4. Refresh from primary HTTPS-IP backend when online (parallel question image load; answer assets lazy!)
         do {
             let (rawData, _) = try await APIClient.shared.requestRaw(
                 method: "GET",
@@ -669,10 +813,13 @@ public struct QuestionWorkspaceView: View {
                 workspace: workspace
             )
             if let fresh = try? JSONDecoder().decode(QuestionDetail.self, from: rawData) {
+                let prevAssetIds = detail?.questionAssets?.map(\.id) ?? []
+                let nextAssetIds = fresh.questionAssets?.map(\.id) ?? []
                 applyDetail(fresh)
-                // Save opened question to SQLite lazy cache!
                 await SQLiteStore.shared.saveOpenedQuestion(scope: draftScope, uuid: questionUUID, detailData: rawData)
-                await loadAssets(for: fresh, cacheOnly: false)
+                if questionImages.isEmpty || prevAssetIds != nextAssetIds {
+                    questionImages = await MediaDiskCache.shared.loadImagesParallel(assets: fresh.questionAssets ?? [], workspace: workspace)
+                }
                 if sessionStore.autoCopyMode == "image" {
                     copyQuestionImage(includeOverlay: false)
                 }
@@ -682,6 +829,13 @@ public struct QuestionWorkspaceView: View {
                 showToast("离线且该题尚未打开缓存")
             }
         }
+    }
+
+    private func ensureAnswerAssetsLoaded() async {
+        guard answerImages.isEmpty, let assets = detail?.answerAssets, !assets.isEmpty else { return }
+        isLoadingAnswerImages = true
+        answerImages = await MediaDiskCache.shared.loadImagesParallel(assets: assets, workspace: workspace)
+        isLoadingAnswerImages = false
     }
 
     private func applyDetail(_ d: QuestionDetail) {
@@ -697,28 +851,6 @@ public struct QuestionWorkspaceView: View {
             executionLevel = diag.executionLevel ?? "E1"
             selectedErrorCodes = Set(diag.resolvedErrorCodes)
         }
-    }
-
-    private func loadAssets(for d: QuestionDetail, cacheOnly: Bool) async {
-        var qImgs: [UIImage] = []
-        for asset in d.questionAssets ?? [] {
-            if cacheOnly, let cached = await MediaDiskCache.shared.cachedImage(assetID: asset.id, workspace: workspace) {
-                qImgs.append(cached)
-            } else if let img = try? await MediaDiskCache.shared.loadImage(asset: asset, workspace: workspace) {
-                qImgs.append(img)
-            }
-        }
-        questionImages = qImgs
-
-        var aImgs: [UIImage] = []
-        for asset in d.answerAssets ?? [] {
-            if cacheOnly, let cached = await MediaDiskCache.shared.cachedImage(assetID: asset.id, workspace: workspace) {
-                aImgs.append(cached)
-            } else if let img = try? await MediaDiskCache.shared.loadImage(asset: asset, workspace: workspace) {
-                aImgs.append(img)
-            }
-        }
-        answerImages = aImgs
     }
 
     // MARK: - Mutations
@@ -964,6 +1096,32 @@ public struct QuestionWorkspaceView: View {
         Task {
             try? await Task.sleep(for: .milliseconds(1600))
             withAnimation { if toastMessage == msg { toastMessage = nil } }
+        }
+    }
+}
+
+/// Isolated observer for the 500ms wall-time tick so timer ticks NEVER re-render
+/// the parent QuestionWorkspaceView or PKCanvasView while writing with Apple Pencil!
+private struct QuestionTimerBadgeView: View {
+    let timerEngine: WallTimerEngine
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label(timerEngine.formattedDisplay, systemImage: timerEngine.isOver30MinCap ? "exclamationmark.clock" : "stopwatch")
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(timerEngine.isOver30MinCap ? .orange : .primary)
+
+            if case .conflict(let reason, let canReclaim) = timerEngine.phase {
+                Text("冲突: \(reason)").font(.caption2).foregroundStyle(.red).lineLimit(1)
+                if canReclaim {
+                    Button("接管") { timerEngine.reclaimLease() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+                Button("不计") { timerEngine.markOmitTiming() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            }
         }
     }
 }

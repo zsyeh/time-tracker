@@ -75,6 +75,9 @@ public final class APIClient {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 60
+        config.httpMaximumConnectionsPerHost = 8
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
         config.waitsForConnectivity = false
         config.httpCookieAcceptPolicy = .never
         self.session = session ?? URLSession(configuration: config)
