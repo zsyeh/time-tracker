@@ -201,3 +201,11 @@
 
 - `0fd3e2b`已上线：顶部和章节统一已做、已掌握、未做、待复习的数量/总量与占比，响应式紧凑显示，无新API或迁移。
 - 18相关测试、Drill类型/构建及生产390/820/1180视口通过；原22381ca镜像与用户数据备份保留。[验证及回滚](heatmap-counts-20261126/README.md)。
+
+## 2026-11-29：原生 iPadOS/iOS 工程、双模 iCloud 草稿与移动端兼容后端上线
+
+- 分支 `feat/ios-native-app`（核心后端 `a633005`、原生工程 `1744d14`、双模 iCloud Drive 草稿同步 `4645633`、CI 触发与 iCloud 同步脚本 `7cc19af`）。
+- 47 生产于 12:22:57–12:23:10（13 秒）切换不可变薄叠加镜像 `time-tracker-ha:20261129-ios-mobile-api-7cc19af`，healthy；纯增量迁移 `tracker.0024_mobile_auth`（`MobileAuthToken`、`MobileAuthHandoff`）应用 OK，不修改题库或既有学习数据。
+- 后端验证：Django 62/62 通过（含 4 项移动端认证/工作区头/ETag 304/域名分享/幂等防重新用例与 58 项既有回归）。生产真实 HTTPS-IP（`https://47.95.10.128`）隔离 QA 闭环通过：密码登录签发 Bearer Token、`/api/mobile/bootstrap/` 200、单地址通过 `X-Learning-Workspace` 准确返回 Drill 5847 题与 EI 2830 题、分享域名规范输出 `timer/drill/ei.ehzsy.site`、登出吊销 204，临时 QA 账号已清理；Web `/accounts/login/` 200、匿名 API 保持 403、search-queue 正常 active，磁盘余 11GiB。
+- 原生 IPA：GitHub Actions `macos-latest` Run `46223636268`（7m29s）一次性通过 `XcodeGen`、`xcodebuild test` 与未签名 Release IPA 校验，已上传至 iCloud Drive `Apple:LearningOS-IPA/LearningOS-v1.0.0-unsigned.ipa`（1.57 MiB，含 `.sha256`）。iPadOS/iOS 26 实机安装与 Apple Pencil Pro 压感/轻捏待实机实测。
+- 备份与回滚：已校验用户/学习/Schema 备份位于 `/var/snap/docker/common/time-tracker-ha/backups/ios-mobile-api-20261129`（6.9M，`verify-exit.txt=0`）；旧镜像 `time-tracker-ha:20261126-wall-timer-stale-reset-e3e7630` 保留，可执行回滚脚本 `sh /var/snap/docker/common/time-tracker-ha/releases/ios-mobile-api-7cc19af/rollback.sh`（`sh -n` 通过，只切应用不反向 drop 表）。施工文档：[ios-native-plan-20261129.md](ios-native-plan-20261129.md)。
