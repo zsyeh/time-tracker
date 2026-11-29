@@ -602,7 +602,7 @@ public struct QuestionWorkspaceView: View {
             ))
         }
 
-        Section("翻题自动复制（\(workspace.displayName)）") {
+        Section("翻题自动复制（\(workspace == .ei ? "892 专业课" : "数学 Drill")）") {
             Picker("翻题自动复制", selection: Binding(
                 get: { sessionStore.copyMode(for: workspace) },
                 set: { val in Task { await sessionStore.setCopyMode(val, for: workspace) } }
@@ -614,7 +614,7 @@ public struct QuestionWorkspaceView: View {
             .pickerStyle(.segmented)
         }
 
-        Section("学习计时联动（\(workspace.displayName)）") {
+        Section("学习计时联动（\(workspace == .ei ? "892 专业课" : "数学 Drill")）") {
             Picker("提交时未计时", selection: Binding(
                 get: { sessionStore.studyTimerMode(for: workspace) },
                 set: { val in Task { await sessionStore.setStudyTimerMode(val, for: workspace) } }
@@ -1304,7 +1304,7 @@ public struct QuestionWorkspaceView: View {
 
     private func refreshCollectionPreviewCursor() async {
         guard let source = collectionPreviewSource, !source.isEmpty else { return }
-        var items = collectionPreviewParams.filter { !["source", "limit", "offset", "locate_uuid"].contains($0.name) } + [
+        let items = collectionPreviewParams.filter { !["source", "limit", "offset", "locate_uuid"].contains($0.name) } + [
             URLQueryItem(name: "source", value: source),
             URLQueryItem(name: "locate_uuid", value: questionUUID),
             URLQueryItem(name: "limit", value: "1"),
@@ -1687,15 +1687,25 @@ public struct QuestionWorkspaceView: View {
         if let src = collectionPreviewSource, !src.isEmpty { return src }
         if let fromVal = navigationContextParams.first(where: { $0.name == "from" })?.value {
             if fromVal == "paper" { return "paper" }
-            if fromVal.hasSuffix("selected") || fromVal == "selected-heatmap" || fromVal == "core-heatmap" { return "selected" }
+            if fromVal == "heatmap" || fromVal == "selected-heatmap" || fromVal == "core-heatmap" { return "heatmap" }
+            if fromVal.hasSuffix("-selected") { return "selected" }
             if fromVal == "practice" { return "practice" }
+            if fromVal == "favorites" { return "favorite" }
+            if fromVal == "review-later" { return "review_later" }
+            if fromVal == "diagnostics" { return "diagnostics" }
         }
         return "navigation"
     }
 
     private func resolvedPreviewParams() -> [URLQueryItem] {
+        let src = resolvedPreviewSource()
         if !collectionPreviewParams.isEmpty { return collectionPreviewParams }
-        return navigationContextParams
+        var items = navigationContextParams.filter { $0.name != "from" }
+        if src == "navigation" {
+            items.append(URLQueryItem(name: "navigation_anchor", value: questionUUID))
+            items.append(URLQueryItem(name: "navigation_mode", value: sessionStore.nextQuestionMode))
+        }
+        return items
     }
 
     private func preferredPreviousUUID() -> String? {

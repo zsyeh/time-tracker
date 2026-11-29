@@ -123,6 +123,18 @@ public struct PracticeProgressTrendsView: View {
 
 // MARK: - Heatmap & Selected / Core Heatmap
 
+private struct HeatmapCellDestination: Identifiable, Hashable {
+    let uuid: String
+    let documentId: Int?
+    var id: String { uuid }
+}
+
+private struct HeatmapTopicDestination: Identifiable, Hashable {
+    let documentId: Int?
+    let topicId: Int
+    var id: String { "\(documentId ?? 0)-\(topicId)" }
+}
+
 public struct DrillHeatmapView: View {
     public let workspace: LearningWorkspace
     public let collection: String // "" | "selected" | "core_selected"
@@ -136,6 +148,9 @@ public struct DrillHeatmapView: View {
     @State private var isLoading: Bool = false
     @State private var showLearningShares: Bool = false
     @State private var showPreview: Bool = false
+    @State private var selectedCellNav: HeatmapCellDestination?
+    @State private var selectedTopicNav: HeatmapTopicDestination?
+    @State private var nextUnattemptedTarget: HeatmapCellDestination?
 
     public init(workspace: LearningWorkspace, collection: String = "", sessionStore: AppSessionStore) {
         self.workspace = workspace
@@ -168,19 +183,22 @@ public struct DrillHeatmapView: View {
         return items
     }
 
-    private var nextUnattemptedTarget: (uuid: String, documentId: Int?)? {
-        guard let groups = heatmap?.groups else { return nil }
-        for group in groups {
-            if let cell = (group.questions ?? []).first(where: { ($0.state ?? "unattempted") == "unattempted" }) {
-                return (cell.uuid, group.documentId)
-            }
+    private var previewQueryParams: [URLQueryItem] {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "scope", value: scopeFilter),
+        ]
+        if !collection.isEmpty {
+            items.append(URLQueryItem(name: "collection", value: collection))
         }
-        return nil
+        if collection == "core_selected" && !courseFilter.isEmpty {
+            items.append(URLQueryItem(name: "course", value: courseFilter))
+        }
+        return items
     }
 
     public var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            LazyVStack(spacing: 14) {
                 HStack(spacing: 8) {
                     if collection.isEmpty {
                         Picker("模式", selection: $mode) {
@@ -209,23 +227,25 @@ public struct DrillHeatmapView: View {
                     .pickerStyle(.menu)
                 }
 
-                // Quick State Highlight Bar + "定位下一道未做题 →" (1:1 Web HeatmapView parity)
+                // Quick State Highlight Bar + "全局题单滚动" + "下一未做题" (1:1 Web HeatmapView parity)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        highlightChip("全部", key: "all")
-                        highlightChip("未做", key: "unattempted")
-                        highlightChip("待复习", key: "review")
-                        highlightChip("已掌握", key: "mastered")
-                        highlightChip("逾期", key: "overdue")
+                        Button {
+                            showPreview = true
+                        } label: {
+                            Label("全局题单滚动", systemImage: "rectangle.grid.1x2")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Color.indigo, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled((heatmap?.questionCount ?? 0) == 0)
 
                         if let target = nextUnattemptedTarget {
-                            NavigationLink {
-                                QuestionWorkspaceView(
-                                    workspace: workspace,
-                                    questionUUID: target.uuid,
-                                    sessionStore: sessionStore,
-                                    navigationContextParams: heatmapNavParams(documentId: target.documentId)
-                                )
+                            Button {
+                                selectedCellNav = target
                             } label: {
                                 Label("下一未做题", systemImage: "arrow.right.circle.fill")
                                     .font(.caption.weight(.semibold))
@@ -236,6 +256,12 @@ public struct DrillHeatmapView: View {
                             }
                             .buttonStyle(.plain)
                         }
+
+                        highlightChip("全部", key: "all")
+                        highlightChip("未做", key: "unattempted")
+                        highlightChip("待复习", key: "review")
+                        highlightChip("已掌握", key: "mastered")
+                        highlightChip("逾期", key: "overdue")
                     }
                 }
 
@@ -245,72 +271,16 @@ public struct DrillHeatmapView: View {
                     }
 
                     ForEach(hm.groups) { group in
-                        AdaptiveGlassCard(cornerRadius: 16) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text(group.document).font(.headline)
-                                    Spacer()
-                                    if let gs = group.statistics {
-                                        let tot = max(1, gs.total ?? group.questions?.count ?? 1)
-                                        let done = gs.resolvedAttempted
-                                        Text("已做 \(done)/\(tot) (\(Int(Double(done) * 100 / Double(tot)))%)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-
-                                if let qs = group.questions, !qs.isEmpty {
-                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 28), spacing: 5)], spacing: 5) {
-                                        ForEach(qs) { cell in
-                                            let matchesHighlight = cellMatchesHighlight(cell)
-                                            NavigationLink {
-                                                QuestionWorkspaceView(
-                                                    workspace: workspace,
-                                                    questionUUID: cell.uuid,
-                                                    sessionStore: sessionStore,
-                                                    navigationContextParams: heatmapNavParams(documentId: group.documentId)
-                                                )
-                                            } label: {
-                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                    .fill(cellColor(state: cell.state, overdue: cell.reviewOverdue == true))
-                                                    .opacity(matchesHighlight ? 1.0 : 0.22)
-                                                    .frame(height: 24)
-                                                    .overlay(
-                                                        Text(String((cell.label ?? "").suffix(3)))
-                                                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                                                            .foregroundStyle(.white.opacity(cell.state == "unattempted" ? 0 : 0.9))
-                                                    )
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                } else if let topics = group.topics, !topics.isEmpty {
-                                    ForEach(topics) { t in
-                                        NavigationLink {
-                                            PracticeListView(
-                                                workspace: workspace,
-                                                sessionStore: sessionStore,
-                                                initialDocumentId: group.documentId,
-                                                initialTopicId: t.topicId
-                                            )
-                                        } label: {
-                                            HStack {
-                                                Text(t.title).font(.subheadline).foregroundStyle(.primary).lineLimit(1)
-                                                Spacer()
-                                                Text("\(t.masteredCount ?? 0)/\(t.questionCount ?? 0)")
-                                                    .font(.caption.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                                Image(systemName: "chevron.right")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.tertiary)
-                                            }
-                                            .padding(.vertical, 3)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
+                        HeatmapGroupSectionCard(
+                            group: group,
+                            highlightState: highlightState,
+                            onSelectQuestion: { uuid in
+                                selectedCellNav = HeatmapCellDestination(uuid: uuid, documentId: group.documentId)
+                            },
+                            onSelectTopic: { topicId in
+                                selectedTopicNav = HeatmapTopicDestination(documentId: group.documentId, topicId: topicId)
                             }
-                        }
+                        )
                     }
                 } else if isLoading {
                     ProgressView("正在加载热图…").padding(.top, 48)
@@ -320,12 +290,30 @@ public struct DrillHeatmapView: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(collection == "selected" ? "数学严选热图" : (collection == "core_selected" ? "892 核心严选热图" : "知识热图"))
+        .navigationDestination(item: $selectedCellNav) { dest in
+            QuestionWorkspaceView(
+                workspace: workspace,
+                questionUUID: dest.uuid,
+                sessionStore: sessionStore,
+                navigationContextParams: heatmapNavParams(documentId: dest.documentId),
+                collectionPreviewSource: "heatmap",
+                collectionPreviewParams: previewQueryParams
+            )
+        }
+        .navigationDestination(item: $selectedTopicNav) { dest in
+            PracticeListView(
+                workspace: workspace,
+                sessionStore: sessionStore,
+                initialDocumentId: dest.documentId,
+                initialTopicId: dest.topicId
+            )
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     showPreview = true
                 } label: {
-                    Label("全局预览", systemImage: "rectangle.grid.1x2")
+                    Label("全局滚动", systemImage: "rectangle.grid.1x2")
                 }
 
                 Button {
@@ -349,8 +337,8 @@ public struct DrillHeatmapView: View {
             NavigationStack {
                 CollectionPreviewView(
                     workspace: workspace,
-                    source: collection.isEmpty ? "heatmap" : "selected",
-                    extraParams: heatmapNavParams().filter { $0.name != "from" },
+                    source: "heatmap",
+                    extraParams: previewQueryParams,
                     sessionStore: sessionStore,
                     showCloseButton: true
                 )
@@ -371,16 +359,6 @@ public struct DrillHeatmapView: View {
                 .foregroundStyle(active ? .white : .primary)
         }
         .buttonStyle(.plain)
-    }
-
-    private func cellMatchesHighlight(_ cell: HeatmapQuestionCell) -> Bool {
-        switch highlightState {
-        case "unattempted": return (cell.state ?? "unattempted") == "unattempted"
-        case "review": return cell.state == "review" && cell.reviewOverdue != true
-        case "mastered": return cell.state == "mastered" || cell.state == "correct" || cell.state == "done"
-        case "overdue": return cell.reviewOverdue == true
-        default: return true
-        }
     }
 
     private func heatmapStatsBanner(_ st: HeatmapStats, totalOverride: Int = 0) -> some View {
@@ -408,14 +386,18 @@ public struct DrillHeatmapView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // Exact Web color semantics: overdue = Red, review = Yellow/Amber, mastered = Green, unattempted = Gray
-    private func cellColor(state: String?, overdue: Bool) -> Color {
-        if overdue { return .red }
-        switch state {
-        case "mastered", "correct", "done": return .green
-        case "review": return Color(red: 0.85, green: 0.56, blue: 0.04)
-        default: return Color.primary.opacity(0.10)
+    private func updateNextUnattempted(from hm: DrillHeatmapResponse?) {
+        guard let groups = hm?.groups else {
+            nextUnattemptedTarget = nil
+            return
         }
+        for group in groups {
+            if let cell = (group.questions ?? []).first(where: { ($0.state ?? "unattempted") == "unattempted" }) {
+                nextUnattemptedTarget = HeatmapCellDestination(uuid: cell.uuid, documentId: group.documentId)
+                return
+            }
+        }
+        nextUnattemptedTarget = nil
     }
 
     private func load() async {
@@ -433,10 +415,106 @@ public struct DrillHeatmapView: View {
         let key = "heatmap_\(collection)_\(mode)_\(scopeFilter)_\(courseFilter)"
         if heatmap == nil, let cached = await SQLiteStore.shared.loadCodable(DrillHeatmapResponse.self, scope: scope, key: key) {
             heatmap = cached
+            updateNextUnattempted(from: cached)
         }
         if let fresh = try? await APIClient.shared.request(DrillHeatmapResponse.self, path: "/api/drill/heatmap/", queryItems: q, workspace: workspace) {
             heatmap = fresh
+            updateNextUnattempted(from: fresh)
             await SQLiteStore.shared.saveCodable(fresh, scope: scope, key: key)
+        }
+    }
+}
+
+/// Lightweight, 120fps-friendly heatmap group card: zero per-cell NavigationLink closures,
+/// zero heavy glass shadows, minimal view hierarchy per cell so 2,000+ cells scroll smoothly.
+private struct HeatmapGroupSectionCard: View {
+    let group: HeatmapGroup
+    let highlightState: String
+    let onSelectQuestion: (String) -> Void
+    let onSelectTopic: (Int) -> Void
+
+    private static let cellColumns = [GridItem(.adaptive(minimum: 30, maximum: 44), spacing: 5)]
+    private static let reviewAmber = Color(red: 0.85, green: 0.56, blue: 0.04)
+    private static let unattemptedFill = Color.primary.opacity(0.10)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(group.document)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                if let gs = group.statistics {
+                    let tot = max(1, gs.total ?? group.questions?.count ?? 1)
+                    let done = gs.resolvedAttempted
+                    Text("已做 \(done)/\(tot) (\(Int(Double(done) * 100 / Double(tot)))%)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let qs = group.questions, !qs.isEmpty {
+                LazyVGrid(columns: Self.cellColumns, spacing: 5) {
+                    ForEach(qs) { cell in
+                        let matches = matchesHighlight(cell)
+                        let bg = cellColor(state: cell.state, overdue: cell.reviewOverdue == true)
+                        Button {
+                            onSelectQuestion(cell.uuid)
+                        } label: {
+                            Text(cell.state == "unattempted" || cell.state == nil ? "" : String((cell.label ?? "").suffix(3)))
+                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 24)
+                                .background(bg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .opacity(matches ? 1.0 : 0.20)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else if let topics = group.topics, !topics.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(topics) { t in
+                        Button {
+                            onSelectTopic(t.topicId)
+                        } label: {
+                            HStack {
+                                Text(t.title).font(.subheadline).foregroundStyle(.primary).lineLimit(1)
+                                Spacer()
+                                Text("\(t.masteredCount ?? 0)/\(t.questionCount ?? 0)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func matchesHighlight(_ cell: HeatmapQuestionCell) -> Bool {
+        switch highlightState {
+        case "unattempted": return (cell.state ?? "unattempted") == "unattempted"
+        case "review": return cell.state == "review" && cell.reviewOverdue != true
+        case "mastered": return cell.state == "mastered" || cell.state == "correct" || cell.state == "done"
+        case "overdue": return cell.reviewOverdue == true
+        default: return true
+        }
+    }
+
+    private func cellColor(state: String?, overdue: Bool) -> Color {
+        if overdue { return .red }
+        switch state {
+        case "mastered", "correct", "done": return .green
+        case "review": return Self.reviewAmber
+        default: return Self.unattemptedFill
         }
     }
 }
