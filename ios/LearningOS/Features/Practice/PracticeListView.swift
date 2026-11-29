@@ -67,7 +67,9 @@ public struct PracticeListView: View {
         sessionStore: AppSessionStore,
         initialDocumentId: Int? = nil,
         initialTopicId: Int? = nil,
-        initialStatus: String = "all"
+        initialStatus: String = "all",
+        initialTypeGroup: String = "",
+        initialSourceCategory: String = ""
     ) {
         self.workspace = workspace
         self.sessionStore = sessionStore
@@ -75,6 +77,8 @@ public struct PracticeListView: View {
         f.documentId = initialDocumentId
         f.topicId = initialTopicId
         f.status = initialStatus
+        f.typeGroup = initialTypeGroup
+        f.sourceCategory = initialSourceCategory
         self._filters = State(initialValue: f)
     }
 

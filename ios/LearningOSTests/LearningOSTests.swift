@@ -329,6 +329,80 @@ final class LearningOSTests: XCTestCase {
         XCTAssertEqual(decoded.results.first?.displayLabel, "例 1.1")
     }
 
+    func testDrillHeatmapResponseExactBackendSchemaDecoding() throws {
+        let json = Data("""
+        {
+          "mode": "questions",
+          "question_count": 2,
+          "topic_count": 1,
+          "type_statistics": {
+            "small": {"total": 1, "attempted": 1, "mastered": 1, "review": 0},
+            "large": {"total": 1, "attempted": 0, "mastered": 0, "review": 0}
+          },
+          "statistics": {
+            "attempted_question_count": 1,
+            "mastered_question_count": 1,
+            "review_question_count": 0,
+            "master_rate_percent": 100.0,
+            "average_time_seconds": 142.5
+          },
+          "groups": [
+            {
+              "document_id": 7,
+              "document": "严选题高数",
+              "source_category": "all",
+              "statistics": {
+                "attempted_question_count": 1,
+                "mastered_question_count": 1,
+                "review_question_count": 0,
+                "coverage_percent": 50.0
+              },
+              "questions": [
+                {
+                  "question_type": "single_choice",
+                  "type_group": "small",
+                  "uuid": "q-small-1",
+                  "source_indexed": false,
+                  "order": 1,
+                  "label": "01-001",
+                  "topic": "极限",
+                  "year": 2021,
+                  "variant": "数二",
+                  "attempt_count": 2,
+                  "latest_result": "correct",
+                  "review_overdue": false,
+                  "state": "mastered"
+                },
+                {
+                  "question_type": "solution",
+                  "type_group": "large",
+                  "uuid": "q-large-2",
+                  "source_indexed": false,
+                  "order": 2,
+                  "label": "01-002",
+                  "topic": "微分方程",
+                  "year": 2016,
+                  "variant": "数一",
+                  "attempt_count": 0,
+                  "latest_result": null,
+                  "review_overdue": false,
+                  "state": "unattempted"
+                }
+              ],
+              "topics": []
+            }
+          ]
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(DrillHeatmapResponse.self, from: json)
+        XCTAssertEqual(decoded.questionCount, 2)
+        XCTAssertEqual(decoded.typeStatistics?["small"]?.total, 1)
+        XCTAssertEqual(decoded.typeStatistics?["large"]?.total, 1)
+        XCTAssertEqual(decoded.groups.first?.questions?.first?.typeGroup, "small")
+        XCTAssertEqual(decoded.groups.first?.questions?.last?.typeGroup, "large")
+        XCTAssertEqual(decoded.statistics?.averageTimeSeconds ?? 0, 142.5, accuracy: 0.01)
+    }
+
     func testPencilDraftStorePersistenceAndiCloudTwoWaySync() async {
         let localDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let cloudDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

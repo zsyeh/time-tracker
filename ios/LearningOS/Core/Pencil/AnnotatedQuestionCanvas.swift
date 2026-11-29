@@ -1132,8 +1132,6 @@ public struct MultiPageScratchpadView: View {
                         onClear: { clearCurrentPage() },
                         showPaperPicker: true
                     )
-                    .padding(.bottom, 12)
-                    .padding(.horizontal, 12)
                 }
             }
         }

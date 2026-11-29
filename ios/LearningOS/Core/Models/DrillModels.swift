@@ -636,17 +636,39 @@ public struct PracticePrediction: Codable {
     }
 }
 
+public struct HeatmapTypeBucket: Codable, Hashable {
+    public let total: Int?
+    public let attempted: Int?
+    public let mastered: Int?
+    public let review: Int?
+}
+
+public struct HeatmapCourseOption: Codable, Identifiable, Hashable {
+    public var id: String { key }
+    public let key: String
+    public let title: String
+    public let total: Int?
+    public let visible: Int?
+}
+
 public struct DrillHeatmapResponse: Codable {
-    public let mode: String
+    public let mode: String?
     public let questionCount: Int
     public let topicCount: Int?
+    public let curationTotal: Int?
+    public let qualityNotice: String?
+    public let typeStatistics: [String: HeatmapTypeBucket]?
+    public let courses: [HeatmapCourseOption]?
     public let statistics: HeatmapStats?
     public let groups: [HeatmapGroup]
 
     enum CodingKeys: String, CodingKey {
-        case mode, statistics, groups
+        case mode, statistics, groups, courses
         case questionCount = "question_count"
         case topicCount = "topic_count"
+        case curationTotal = "curation_total"
+        case qualityNotice = "quality_notice"
+        case typeStatistics = "type_statistics"
     }
 }
 
@@ -662,7 +684,7 @@ public struct HeatmapStats: Codable {
     public let reviewQuestionCount: Int?
     public let coveragePercent: Double?
     public let masterRatePercent: Double?
-    public let averageTimeSeconds: Int?
+    public let averageTimeSeconds: Double?
 
     enum CodingKeys: String, CodingKey {
         case total, attempted, mastered, review, unattempted, overdue
@@ -698,35 +720,64 @@ public struct HeatmapGroup: Codable, Identifiable {
 public struct HeatmapQuestionCell: Codable, Identifiable, Hashable {
     public var id: String { uuid }
     public let uuid: String
+    public let order: Int?
     public let label: String?
     public let state: String?
     public let level: Int?
     public let reviewOverdue: Bool?
+    public let questionType: String?
+    public let typeGroup: String?
+    public let topic: String?
+    public let coreTopic: String?
+    public let year: Int?
+    public let variant: String?
+    public let attemptCount: Int?
+    public let sourceIndexed: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case uuid, label, state, level
+        case uuid, order, label, state, level, topic, year, variant
         case reviewOverdue = "review_overdue"
+        case questionType = "question_type"
+        case typeGroup = "type_group"
+        case coreTopic = "core_topic"
+        case attemptCount = "attempt_count"
+        case sourceIndexed = "source_indexed"
     }
 }
 
 public struct HeatmapTopicCell: Codable, Identifiable, Hashable {
-    public var id: Int { topicId }
-    public let topicId: Int
-    public let title: String
+    public var id: String { "\(topicId ?? 0)-\(displayTitle)" }
+    public let topicId: Int?
+    public let title: String?
+    public let topic: String?
+    public let path: String?
     public let questionCount: Int?
     public let attemptedCount: Int?
+    public let attemptedQuestionCount: Int?
     public let masteredCount: Int?
+    public let masteredQuestionCount: Int?
     public let reviewCount: Int?
+    public let reviewQuestionCount: Int?
     public let level: Int?
+    public let intensity: Int?
+    public let state: String?
 
     enum CodingKeys: String, CodingKey {
-        case title, level
+        case title, topic, path, level, intensity, state
         case topicId = "topic_id"
         case questionCount = "question_count"
         case attemptedCount = "attempted_count"
+        case attemptedQuestionCount = "attempted_question_count"
         case masteredCount = "mastered_count"
+        case masteredQuestionCount = "mastered_question_count"
         case reviewCount = "review_count"
+        case reviewQuestionCount = "review_question_count"
     }
+
+    public var displayTitle: String { topic ?? title ?? "未分类" }
+    public var resolvedAttempted: Int { attemptedQuestionCount ?? attemptedCount ?? 0 }
+    public var resolvedMastered: Int { masteredQuestionCount ?? masteredCount ?? 0 }
+    public var resolvedReview: Int { reviewQuestionCount ?? reviewCount ?? 0 }
 }
 
 public struct ActivityHeatmapResponse: Codable {

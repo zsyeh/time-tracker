@@ -47,7 +47,7 @@ public struct FullscreenQuestionReaderView: View {
                             drawingRevision: drawingRevision + localDrawingRevision,
                             controller: pencilController,
                             externalZoomMultiplier: zoomScale,
-                            bottomContentInset: 96,
+                            bottomContentInset: 48,
                             allowDrawing: true,
                             infiniteVerticalWriting: true,
                             writingPaperStyle: pencilController.paperStyle,
@@ -106,63 +106,56 @@ public struct FullscreenQuestionReaderView: View {
             }
             .background(Color(uiColor: .systemBackground))
             .pencilHardwareInteraction(controller: pencilController)
-            .safeAreaInset(edge: .top) {
-                VStack(spacing: 6) {
-                    HStack(spacing: 10) {
-                        Button { dismiss() } label: {
-                            Label("退出", systemImage: "xmark.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .keyboardShortcut("x", modifiers: [])
+            .safeAreaInset(edge: .top, spacing: 0) {
+                // Ultra-slim single-row top bar (~half the original height!)
+                HStack(spacing: 8) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 26, height: 26)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("退出全屏 (X)")
+                    .keyboardShortcut("x", modifiers: [])
 
-                        if let banner = specialPracticeBanner, !banner.isEmpty {
-                            Text(banner)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tint)
-                                .lineLimit(1)
-                        } else {
-                            Text(detail?.titleText ?? "")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                        }
+                    Text((specialPracticeBanner?.isEmpty == false ? specialPracticeBanner : detail?.titleText) ?? "")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .layoutPriority(0)
 
-                        if let state = detail?.latestResult {
-                            QuestionStateBadge(state: state, overdue: detail?.reviewOverdue == true)
-                        }
-
-                        Spacer()
-
-                        FullscreenTimerBadge(timerEngine: timerEngine)
+                    if let state = detail?.latestResult {
+                        QuestionStateBadge(state: state, overdue: detail?.reviewOverdue == true)
                     }
 
+                    Spacer(minLength: 4)
+
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 5) {
                             Button { onAction(.previous) } label: { Image(systemName: "chevron.left") }
-                                .buttonStyle(.bordered).controlSize(.small)
+                                .buttonStyle(.bordered).controlSize(.mini)
                                 .disabled(!canGoPrevious)
                                 .keyboardShortcut(.leftArrow, modifiers: [])
 
                             Button { onAction(.next) } label: { Image(systemName: "chevron.right") }
-                                .buttonStyle(.bordered).controlSize(.small)
+                                .buttonStyle(.bordered).controlSize(.mini)
                                 .disabled(!canGoNext)
                                 .keyboardShortcut(.rightArrow, modifiers: [])
 
                             Button { showAnswer.toggle() } label: {
                                 Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
+                                    .font(.caption2.weight(.semibold))
                             }
-                            .buttonStyle(.bordered).controlSize(.small)
+                            .buttonStyle(.bordered).controlSize(.mini)
                             .keyboardShortcut("a", modifiers: [])
 
-                            // Zoom controls (50% - 250%, matching Web FullscreenReader)
-                            HStack(spacing: 2) {
+                            HStack(spacing: 1) {
                                 Button {
                                     zoomScale = max(0.5, (zoomScale - 0.15).rounded(toPlaces: 2))
                                 } label: {
                                     Image(systemName: "minus.magnifyingglass")
                                 }
-                                .buttonStyle(.bordered).controlSize(.small)
+                                .buttonStyle(.bordered).controlSize(.mini)
                                 .disabled(zoomScale <= 0.51)
 
                                 Button {
@@ -170,16 +163,16 @@ public struct FullscreenQuestionReaderView: View {
                                 } label: {
                                     Text("\(Int((zoomScale * 100).rounded()))%")
                                         .font(.caption2.monospacedDigit().weight(.medium))
-                                        .frame(minWidth: 38)
+                                        .frame(minWidth: 32)
                                 }
-                                .buttonStyle(.bordered).controlSize(.small)
+                                .buttonStyle(.bordered).controlSize(.mini)
 
                                 Button {
                                     zoomScale = min(2.5, (zoomScale + 0.15).rounded(toPlaces: 2))
                                 } label: {
                                     Image(systemName: "plus.magnifyingglass")
                                 }
-                                .buttonStyle(.bordered).controlSize(.small)
+                                .buttonStyle(.bordered).controlSize(.mini)
                                 .disabled(zoomScale >= 2.49)
                             }
 
@@ -187,49 +180,56 @@ public struct FullscreenQuestionReaderView: View {
                                 Image(systemName: isFavorite ? "star.fill" : "star")
                                     .foregroundStyle(isFavorite ? .orange : .primary)
                             }
-                            .buttonStyle(.bordered).controlSize(.small)
+                            .buttonStyle(.bordered).controlSize(.mini)
                             .keyboardShortcut("f", modifiers: [])
 
                             Button { onAction(.undo) } label: {
-                                Label("撤销", systemImage: "arrow.uturn.backward")
+                                Image(systemName: "arrow.uturn.backward")
                             }
-                            .buttonStyle(.bordered).controlSize(.small)
+                            .buttonStyle(.bordered).controlSize(.mini)
+                            .help("撤销判定 (U)")
                             .keyboardShortcut("u", modifiers: [])
 
                             Button { onAction(.copyImage) } label: {
                                 Image(systemName: "doc.on.doc")
                             }
-                            .buttonStyle(.bordered).controlSize(.small)
+                            .buttonStyle(.bordered).controlSize(.mini)
 
                             Button { onAction(.mastered) } label: {
-                                Text("掌握 (M)")
-                                    .font(.caption.weight(.semibold))
+                                Text("掌握")
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
                                     .background(Color.green, in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .keyboardShortcut("m", modifiers: [])
 
                             Button { onAction(.review) } label: {
-                                Text("待复习 (N)")
-                                    .font(.caption.weight(.semibold))
+                                Text("待复习")
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
                                     .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .keyboardShortcut("n", modifiers: [])
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    FullscreenTimerBadge(timerEngine: timerEngine)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
                 .background(.ultraThinMaterial)
+                .overlay(alignment: .bottom) {
+                    Divider()
+                }
             }
-            .safeAreaInset(edge: .bottom) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !showAnswer {
                     StudyPencilToolbar(
                         controller: pencilController,
@@ -244,8 +244,6 @@ public struct FullscreenQuestionReaderView: View {
                         },
                         showPaperPicker: true
                     )
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
                 }
             }
 
@@ -257,7 +255,7 @@ public struct FullscreenQuestionReaderView: View {
                     .padding(.vertical, 9)
                     .background(.ultraThinMaterial, in: Capsule())
                     .shadow(radius: 6)
-                    .padding(.bottom, showAnswer ? 28 : 82)
+                    .padding(.bottom, showAnswer ? 20 : 54)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }

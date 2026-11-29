@@ -624,13 +624,13 @@ public struct QuestionWorkspaceView: View {
 
     @ViewBuilder
     private var mainCanvasSplit: some View {
-        ZStack(alignment: .bottom) {
+        VStack(spacing: 0) {
             questionScrollCanvas
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
 
-            // Single unified GoodNotes-style floating bottom bar
-            VStack(spacing: 8) {
+            // Flush-bottom docked GoodNotes-style pen bar (zero dead gap at bottom!)
+            VStack(spacing: 0) {
                 if hSizeClass == .regular || showCompactPencilBar {
                     StudyPencilToolbar(
                         controller: pencilController,
@@ -645,7 +645,6 @@ public struct QuestionWorkspaceView: View {
                         },
                         showPaperPicker: true
                     )
-                    .padding(.horizontal, 12)
                 }
 
                 if hSizeClass == .compact {
@@ -694,12 +693,11 @@ public struct QuestionWorkspaceView: View {
                         .disabled(isSubmittingAttempt)
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial)
+                    .overlay(alignment: .top) { Divider() }
                 }
             }
-            .padding(.bottom, 10)
         }
     }
 
@@ -792,7 +790,7 @@ public struct QuestionWorkspaceView: View {
                         overlayDrawing: $overlayDrawing,
                         drawingRevision: overlayDrawingRevision,
                         controller: pencilController,
-                        bottomContentInset: showAnswer ? 28 : (hSizeClass == .compact ? 148 : 96),
+                        bottomContentInset: 24,
                         allowDrawing: true,
                         infiniteVerticalWriting: true,
                         writingPaperStyle: pencilController.paperStyle,

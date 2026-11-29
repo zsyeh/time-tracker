@@ -1099,12 +1099,18 @@ public struct StudyPencilToolbar: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
         }
         .fixedSize(horizontal: false, vertical: true)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+        .frame(maxWidth: .infinity)
+        .background {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .overlay(alignment: .top) {
+            Divider()
+        }
     }
 
     private func toolIconButton(
