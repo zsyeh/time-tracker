@@ -20,6 +20,7 @@ public struct LearningOSApp: App {
                 if newPhase == .active && sessionStore.isAuthenticated {
                     Task {
                         await OfflineSyncEngine.shared.flushOutbox()
+                        await iCloudSyncStatusStore.shared.syncNow()
                     }
                 }
             }

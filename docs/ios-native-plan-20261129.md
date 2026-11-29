@@ -224,6 +224,8 @@ learning-os-preview/
      - **模式 A：题目原图叠加批注层**（与缩放画布坐标锁定，可一键隐藏/显示笔迹方便二刷，手写笔写字、单指平移、双指捏合缩放）。
      - **模式 B：独立多页演算草稿纸**（支持空白 / 横线 / 数学方格 / 点阵 4 种纸张模板，iPad 横屏可与题干左右分屏演算，支持导出「原题 + 手写草稿」合并长图）。
      - **常用笔预设快捷浮条**：黑细推导笔、蓝中批注笔、红笔订正、荧光笔、橡皮、套索一键切换。
-     - **全本地按需持久化**：未打开过的题目绝不预加载；一旦打开过某题，其题图、状态、笔记与所有手写 `PKDrawing` 草稿均自动落盘本地 SQLite + 文件系统，离线二次打开秒开且笔迹完整保留。
+     - **全本地按需持久化 + iCloud Drive 双模跨设备同步**：未打开过的题目绝不预加载；一旦打开并书写，题图、状态、笔记与所有手写 `PKDrawing` 草稿及纸张配置（`meta.json`）均落盘本地并自动同步至 iCloud Drive：
+       - **模式 1（原生容器）**：内置 `LearningOS.entitlements`（`iCloud.site.ehzsy.learningos`）与公开 `NSUbiquitousContainers`，付费证书或支持 iCloud 权限签名时直接出现于「文件 App → iCloud Drive → Learning OS → Drafts」。
+       - **模式 2（侧载通用目录绑定）**：针对免费侧载自签会剥离 iCloud entitlement 的限制，在设置页提供系统 `.fileImporter` 绑定任意 iCloud Drive 文件夹（Security-Scoped Bookmark + `NSFileCoordinator` 双向时间戳同步），实现 iPad / iPhone 无门槛跨设备草稿同步；路径键剥离服务器 IP/域名，切换主库地址不丢草稿。
 3. **系统版本与兼容策略**：面向 **iOS / iPadOS 26** 体验优化（含 Liquid Glass 材质与 Pencil Pro 交互的 `#available(iOS 26, *)` 渐进增强），工程最低部署目标兼容 iOS 18.0 以确保 GitHub Actions 任意最新 Xcode Runner 稳定编译打包。
 4. **开发与提交节奏**：在 `/home/eh/learning-os-preview` 新建本地分支 `feat/ios-native-app` 推进；过程中发现后端/现有代码的潜在 Bug 一并修复并补充测试，仅做本地提交，暂不推送远端、不触碰生产服务器。

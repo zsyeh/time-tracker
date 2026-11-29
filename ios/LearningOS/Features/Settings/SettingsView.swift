@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 public struct SettingsView: View {
     @Bindable public var sessionStore: AppSessionStore
@@ -18,6 +19,8 @@ public struct SettingsView: View {
     @State private var maxMediaBudgetMB: Int = 500
     @State private var statusMessage: String?
     @State private var exportedFileURL: URL?
+    @State private var showCloudFolderPicker: Bool = false
+    @State private var iCloudSync = iCloudSyncStatusStore.shared
 
     @State private var newTagName: String = ""
     @State private var newPresetName: String = ""
@@ -43,6 +46,7 @@ public struct SettingsView: View {
             accountSection
             appearanceSection
             practicePreferencesSection
+            iCloudDraftSyncSection
             offlineAndDraftCacheSection
             organizationSection
             securityAndInvitesSection
@@ -58,6 +62,72 @@ public struct SettingsView: View {
             if let url = exportedFileURL {
                 ShareLinkSheet(activityItems: [url])
             }
+        }
+        .fileImporter(
+            isPresented: $showCloudFolderPicker,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let folder = urls.first {
+                    Task {
+                        do {
+                            try await iCloudSync.bindFolder(url: folder)
+                            statusMessage = "已绑定 iCloud Drive 目录：\(folder.lastPathComponent)"
+                        } catch {
+                            statusMessage = "绑定目录失败：\(error.localizedDescription)"
+                        }
+                    }
+                }
+            case .failure(let err):
+                statusMessage = "选择目录失败：\(err.localizedDescription)"
+            }
+        }
+    }
+
+    private var iCloudDraftSyncSection: some View {
+        Section {
+            LabeledContent("存储模式", value: iCloudSync.mode.displayTitle)
+            Toggle("自动同步 Apple Pencil 草稿至 iCloud", isOn: $iCloudSync.isSyncEnabled)
+
+            Button {
+                showCloudFolderPicker = true
+            } label: {
+                Label("选择 / 更换 iCloud Drive 同步目录", systemImage: "icloud.and.arrow.up")
+            }
+
+            Button {
+                Task {
+                    await iCloudSync.syncNow()
+                    await refreshCacheStats()
+                }
+            } label: {
+                HStack {
+                    Label("立即双向同步草稿", systemImage: "arrow.triangle.2.circlepath.icloud")
+                    Spacer()
+                    if iCloudSync.isSyncing {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .disabled(iCloudSync.isSyncing || !iCloudSync.isSyncEnabled)
+
+            if case .userBoundFolder = iCloudSync.mode {
+                Button("解绑自定义 iCloud Drive 目录", role: .destructive) {
+                    Task { await iCloudSync.unbindFolder() }
+                }
+            }
+
+            if let note = iCloudSync.lastSyncNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("iCloud Drive 手写草稿同步")
+        } footer: {
+            Text("若通过付费证书或支持 iCloud 权限的方式签名，会自动启用原生 iCloud Drive「Learning OS」容器；若使用免费侧载自签，可点击上方绑定任意 iCloud Drive 文件夹，照样在 iPad 与 iPhone 间跨设备同步每题笔迹与草稿纸。")
         }
     }
 

@@ -188,7 +188,12 @@ public struct MultiPageScratchpadView: View {
 
     private func loadDraftState() async {
         currentPage = 0
-        if let meta = await SQLiteStore.shared.loadDraftMeta(scope: scope, uuid: questionUUID) {
+        if let cloudMeta = await PencilDraftStore.shared.loadPortableMeta(scope: scope, questionUUID: questionUUID) {
+            pageCount = max(1, cloudMeta.pageCount)
+            if let style = ScratchpadPaperStyle(rawValue: cloudMeta.paperStyle) {
+                controller.paperStyle = style
+            }
+        } else if let meta = await SQLiteStore.shared.loadDraftMeta(scope: scope, uuid: questionUUID) {
             pageCount = max(1, meta.pageCount)
             if let style = ScratchpadPaperStyle(rawValue: meta.paperStyle) {
                 controller.paperStyle = style
@@ -235,14 +240,20 @@ public struct MultiPageScratchpadView: View {
     }
 
     private func persistMeta(style: String) async {
+        let now = Date().timeIntervalSince1970
         let meta = PencilDraftMeta(
             scope: scope,
             questionUUID: questionUUID,
             paperStyle: style,
             pageCount: pageCount,
             showOverlay: controller.showOverlayInk,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: now
         )
         await SQLiteStore.shared.saveDraftMeta(meta)
+        await PencilDraftStore.shared.savePortableMeta(
+            PortableDraftMeta(paperStyle: style, pageCount: pageCount, showOverlay: controller.showOverlayInk, updatedAt: now),
+            scope: scope,
+            questionUUID: questionUUID
+        )
     }
 }

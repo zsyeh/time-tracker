@@ -117,15 +117,43 @@ final class LearningOSTests: XCTestCase {
         XCTAssertFalse(ctrl.showSystemToolPicker)
     }
 
-    func testPencilDraftStorePersistenceAndClear() async {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let store = PencilDraftStore(directoryURL: tmp)
-        defer { try? FileManager.default.removeItem(at: tmp) }
+    func testPencilDraftStorePersistenceAndiCloudTwoWaySync() async {
+        let localDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let cloudDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let store = PencilDraftStore(directoryURL: localDir, cloudDirectoryURL: cloudDir)
+        defer {
+            try? FileManager.default.removeItem(at: localDir)
+            try? FileManager.default.removeItem(at: cloudDir)
+        }
 
-        let empty = await store.loadOverlayDrawing(scope: "s1", questionUUID: "q1")
+        XCTAssertEqual(
+            PencilDraftStore.portableScopeKey(from: "https://47.95.10.128|u1|ei"),
+            "u1_ei"
+        )
+        XCTAssertEqual(
+            PencilDraftStore.portableScopeKey(from: "https://timer.ehzsy.site|u1|ei"),
+            "u1_ei"
+        )
+
+        let empty = await store.loadOverlayDrawing(scope: "https://47.95.10.128|u1|ei", questionUUID: "q1")
         XCTAssertTrue(empty.strokes.isEmpty)
 
-        await store.clearQuestionDrafts(scope: "s1", questionUUID: "q1")
+        // Save metadata locally + cloud mirror, verify round-trip across another store pointing to same cloud folder
+        let meta = PortableDraftMeta(paperStyle: "dot", pageCount: 3, showOverlay: false, updatedAt: 1000)
+        await store.savePortableMeta(meta, scope: "https://47.95.10.128|u1|ei", questionUUID: "q1")
+
+        let secondDeviceLocal = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: secondDeviceLocal) }
+        let secondDeviceStore = PencilDraftStore(directoryURL: secondDeviceLocal, cloudDirectoryURL: cloudDir)
+
+        let syncSummary = await secondDeviceStore.syncAllWithiCloud()
+        XCTAssertEqual(syncSummary.downloadedFiles, 1)
+        let syncedMeta = await secondDeviceStore.loadPortableMeta(scope: "https://ei.ehzsy.site|u1|ei", questionUUID: "q1")
+        XCTAssertEqual(syncedMeta?.paperStyle, "dot")
+        XCTAssertEqual(syncedMeta?.pageCount, 3)
+        XCTAssertEqual(syncedMeta?.showOverlay, false)
+
+        await store.clearQuestionDrafts(scope: "https://47.95.10.128|u1|ei", questionUUID: "q1")
         let bytes = await store.totalDraftBytes()
         XCTAssertEqual(bytes, 0)
     }
