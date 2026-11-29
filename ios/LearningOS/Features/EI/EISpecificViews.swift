@@ -89,9 +89,7 @@ public struct EISelectedCollectionView: View {
                             workspace: .ei,
                             questionUUID: startUUID,
                             sessionStore: sessionStore,
-                            navigationContextParams: collectionNavParams,
-                            collectionPreviewSource: "selected",
-                            collectionPreviewParams: collectionNavParams.filter { $0.name != "from" }
+                            navigationContextParams: collectionNavParams
                         )
                     } label: {
                         HStack {
@@ -129,9 +127,7 @@ public struct EISelectedCollectionView: View {
                                     workspace: .ei,
                                     questionUUID: q.uuid,
                                     sessionStore: sessionStore,
-                                    navigationContextParams: collectionNavParams,
-                                    collectionPreviewSource: "selected",
-                                    collectionPreviewParams: collectionNavParams.filter { $0.name != "from" }
+                                    navigationContextParams: collectionNavParams
                                 )
                             } label: {
                                 HStack {
@@ -154,9 +150,7 @@ public struct EISelectedCollectionView: View {
                                         workspace: .ei,
                                         questionUUID: groupStart.uuid,
                                         sessionStore: sessionStore,
-                                        navigationContextParams: collectionNavParams,
-                                        collectionPreviewSource: "selected",
-                                        collectionPreviewParams: collectionNavParams.filter { $0.name != "from" }
+                                        navigationContextParams: collectionNavParams
                                     )
                                 } label: {
                                     Text("刷这一组 →")

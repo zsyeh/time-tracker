@@ -117,6 +117,48 @@ final class LearningOSTests: XCTestCase {
         XCTAssertFalse(ctrl.showSystemToolPicker)
     }
 
+    func testCollectionPreviewResponseExactBackendSchemaDecoding() throws {
+        let json = Data("""
+        {
+          "count": 120,
+          "offset": 0,
+          "limit": 50,
+          "has_more": true,
+          "collection_version": "abc123",
+          "located": {"entry_id": "question:u-1", "question_uuid": "u-1", "index": 0},
+          "previous_entry": null,
+          "next_entry": {"entry_id": "question:u-2", "question_uuid": "u-2", "index": 1},
+          "results": [
+            {
+              "entry_id": "question:u-1",
+              "index": 0,
+              "question_uuid": "u-1",
+              "label": "例 1.1",
+              "document": "张宇1000题",
+              "topic": "极限",
+              "state": "unattempted",
+              "review_overdue": false,
+              "is_favorite": false,
+              "review_later": false,
+              "preview": {
+                "question_markdown": "",
+                "assets": [
+                  {"id": 99, "url": "/api/drill/assets/99/?v=0123456789abcdef", "width": 800, "height": 400, "position": 0}
+                ],
+                "source_page": false
+              }
+            }
+          ]
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(CollectionPreviewResponse.self, from: json)
+        XCTAssertEqual(decoded.count, 120)
+        XCTAssertEqual(decoded.located?.questionUuid, "u-1")
+        XCTAssertEqual(decoded.nextEntry?.questionUuid, "u-2")
+        XCTAssertEqual(decoded.results.first?.preview?.sourcePage, false)
+        XCTAssertEqual(decoded.results.first?.displayLabel, "例 1.1")
+    }
+
     func testPencilDraftStorePersistenceAndiCloudTwoWaySync() async {
         let localDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let cloudDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

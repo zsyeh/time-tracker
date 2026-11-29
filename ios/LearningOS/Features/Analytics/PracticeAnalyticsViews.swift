@@ -295,9 +295,7 @@ public struct DrillHeatmapView: View {
                 workspace: workspace,
                 questionUUID: dest.uuid,
                 sessionStore: sessionStore,
-                navigationContextParams: heatmapNavParams(documentId: dest.documentId),
-                collectionPreviewSource: "heatmap",
-                collectionPreviewParams: previewQueryParams
+                navigationContextParams: heatmapNavParams(documentId: dest.documentId)
             )
         }
         .navigationDestination(item: $selectedTopicNav) { dest in

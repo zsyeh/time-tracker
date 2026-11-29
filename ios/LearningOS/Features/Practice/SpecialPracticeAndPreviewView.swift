@@ -192,6 +192,7 @@ public struct CollectionPreviewView: View {
     @State private var visibleIndex: Int = 0
     @State private var jumpText: String = ""
     @State private var noticeMessage: String?
+    @State private var errorMessage: String?
     @State private var isLoading: Bool = false
     @State private var isLoadingMore: Bool = false
     @State private var isLoadingPrevious: Bool = false
@@ -275,6 +276,15 @@ public struct CollectionPreviewView: View {
                             ProgressView("加载全局题单…")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 60)
+                        } else if let errorMessage, entries.isEmpty {
+                            VStack(spacing: 12) {
+                                ContentUnavailableView("加载失败", systemImage: "exclamationmark.triangle", description: Text(errorMessage))
+                                Button("重试") {
+                                    Task { await loadChunk(newOffset: 0, mode: .reset, locate: locateUUID) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .padding(.vertical, 36)
                         } else if !isLoading && entries.isEmpty {
                             ContentUnavailableView("当前筛选下没有题目", systemImage: "rectangle.grid.1x2")
                                 .padding(.vertical, 48)
@@ -391,13 +401,12 @@ public struct CollectionPreviewView: View {
             }
         }
 
-        let batchSize = mode == .prepend ? min(50, minLoadedOffset - newOffset) : 50
-        guard batchSize > 0 else { return }
-
+        // Backend /api/drill/collection-preview/ strictly enforces limit == 50!
+        errorMessage = nil
         var items = extraParams.filter { !["source", "limit", "offset", "collection_version", "locate_uuid"].contains($0.name) } + [
             URLQueryItem(name: "source", value: source),
-            URLQueryItem(name: "limit", value: String(batchSize)),
-            URLQueryItem(name: "offset", value: String(newOffset)),
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(max(0, newOffset))),
         ]
         if let locate, !locate.isEmpty {
             items.append(URLQueryItem(name: "locate_uuid", value: locate))
@@ -444,7 +453,9 @@ public struct CollectionPreviewView: View {
         } catch APIError.conflict {
             collectionVersion = nil
             await loadChunk(newOffset: newOffset, mode: .reset, locate: locate)
-        } catch {}
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }
 
@@ -461,7 +472,7 @@ private struct PreviewEntryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("#\(entry.index + 1) · \(entry.label)")
+                Text("#\(entry.index + 1) · \(entry.displayLabel)")
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 if isHighlighted {
@@ -566,7 +577,7 @@ private struct PreviewZoomSheet: View {
                 }
                 .padding(14)
             }
-            .navigationTitle("#\(entry.index + 1) · \(entry.label)")
+            .navigationTitle("#\(entry.index + 1) · \(entry.displayLabel)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

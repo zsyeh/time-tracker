@@ -34,6 +34,7 @@ public struct QuestionWorkspaceView: View {
 
     // Dynamic collection-preview cursor (for Special Practice / Collection Preview walking)
     @State private var previewPositionBanner: String?
+    @State private var previewCursorLoaded: Bool = false
     @State private var previewPreviousUUID: String?
     @State private var previewNextUUID: String?
 
@@ -1304,10 +1305,11 @@ public struct QuestionWorkspaceView: View {
 
     private func refreshCollectionPreviewCursor() async {
         guard let source = collectionPreviewSource, !source.isEmpty else { return }
+        previewCursorLoaded = false
         let items = collectionPreviewParams.filter { !["source", "limit", "offset", "locate_uuid"].contains($0.name) } + [
             URLQueryItem(name: "source", value: source),
             URLQueryItem(name: "locate_uuid", value: questionUUID),
-            URLQueryItem(name: "limit", value: "1"),
+            URLQueryItem(name: "limit", value: "50"),
             URLQueryItem(name: "offset", value: "0"),
         ]
         if let resp = try? await APIClient.shared.request(
@@ -1316,6 +1318,7 @@ public struct QuestionWorkspaceView: View {
             queryItems: items,
             workspace: workspace
         ) {
+            previewCursorLoaded = true
             previewPreviousUUID = resp.previousEntry?.questionUuid
             previewNextUUID = resp.nextEntry?.questionUuid
             if let located = resp.located {
@@ -1709,7 +1712,7 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func preferredPreviousUUID() -> String? {
-        if collectionPreviewSource != nil {
+        if collectionPreviewSource != nil && previewCursorLoaded {
             return previewPreviousUUID
         }
         guard let d = detail else { return nil }
@@ -1722,7 +1725,7 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func preferredNextUUID() -> String? {
-        if collectionPreviewSource != nil {
+        if collectionPreviewSource != nil && previewCursorLoaded {
             return previewNextUUID
         }
         guard let d = detail else { return nil }

@@ -471,15 +471,27 @@ public struct SpecialPracticeItem: Codable, Identifiable, Hashable {
     }
 }
 
+public struct CollectionPreviewNeighbor: Codable, Hashable {
+    public let entryId: String
+    public let questionUuid: String
+    public let index: Int
+
+    enum CodingKeys: String, CodingKey {
+        case index
+        case entryId = "entry_id"
+        case questionUuid = "question_uuid"
+    }
+}
+
 public struct CollectionPreviewResponse: Codable {
     public let count: Int
     public let offset: Int
     public let limit: Int
     public let hasMore: Bool
     public let collectionVersion: String
-    public let located: CollectionPreviewEntry?
-    public let previousEntry: CollectionPreviewEntry?
-    public let nextEntry: CollectionPreviewEntry?
+    public let located: CollectionPreviewNeighbor?
+    public let previousEntry: CollectionPreviewNeighbor?
+    public let nextEntry: CollectionPreviewNeighbor?
     public let notice: String?
     public let results: [CollectionPreviewEntry]
 
@@ -497,7 +509,7 @@ public struct CollectionPreviewEntry: Codable, Identifiable, Hashable {
     public let entryId: String
     public let index: Int
     public let questionUuid: String
-    public let label: String
+    public let label: String?
     public let document: String?
     public let topic: String?
     public let state: String?
@@ -516,12 +528,17 @@ public struct CollectionPreviewEntry: Codable, Identifiable, Hashable {
         case reviewLater = "review_later"
         case noteExcerpt = "note_excerpt"
     }
+
+    public var displayLabel: String {
+        if let label, !label.isEmpty { return label }
+        return String(questionUuid.prefix(8))
+    }
 }
 
 public struct PreviewSnippet: Codable, Hashable {
     public let questionMarkdown: String?
     public let assets: [QuestionAssetRef]?
-    public let sourcePage: Int?
+    public let sourcePage: Bool?
 
     enum CodingKeys: String, CodingKey {
         case assets
