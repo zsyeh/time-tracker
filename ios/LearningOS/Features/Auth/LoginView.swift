@@ -8,9 +8,18 @@ public struct LoginView: View {
     @State private var serverURL: String = APIClient.shared.baseURLString
     @State private var username: String = ""
     @State private var password: String = ""
+    @State private var showPassword: Bool = false
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String?
-    @State private var showServerEditor: Bool = false
+    @State private var showServerSheet: Bool = false
+
+    @FocusState private var focusedField: Field?
+    @Environment(\.colorScheme) private var colorScheme
+
+    private enum Field {
+        case username
+        case password
+    }
 
     private let webAuthPresenter = WebAuthContextProvider()
 
@@ -18,115 +27,334 @@ public struct LoginView: View {
         self.sessionStore = sessionStore
     }
 
+    private var serverHostDisplay: String {
+        if let url = URL(string: serverURL), let host = url.host, !host.isEmpty {
+            return host
+        }
+        return serverURL
+    }
+
     public var body: some View {
-        NavigationStack {
+        ZStack {
+            ambientBackground
+
             GeometryReader { geo in
-                ScrollView {
-                    VStack(spacing: 24) {
-                        Spacer(minLength: geo.size.height > 700 ? 48 : 16)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: max(28, (geo.size.height - 560) / 2))
 
-                        VStack(spacing: 10) {
-                            Image(systemName: "brain.head.profile.fill")
-                                .font(.system(size: 56))
-                                .foregroundStyle(.tint)
-                                .symbolRenderingMode(.hierarchical)
-                            Text("Learning OS")
-                                .font(.largeTitle.bold())
-                            Text("Timer · 数学 Drill · EI 892 专业课")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                        VStack(spacing: 26) {
+                            brandHeader
+                            loginCard
+                            serverFooterPill
                         }
+                        .frame(maxWidth: 420)
+                        .padding(.horizontal, 24)
 
-                        AdaptiveGlassCard(cornerRadius: 22) {
-                            VStack(spacing: 14) {
-                                TextField("用户名", text: $username)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .textContentType(.username)
-                                    .padding(12)
-                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-
-                                SecureField("密码", text: $password)
-                                    .textContentType(.password)
-                                    .padding(12)
-                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                                    .onSubmit { submitPasswordLogin() }
-
-                                if let err = errorMessage ?? sessionStore.authError {
-                                    Label(err, systemImage: "exclamationmark.circle.fill")
-                                        .font(.footnote)
-                                        .foregroundStyle(.red)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-
-                                Button {
-                                    submitPasswordLogin()
-                                } label: {
-                                    HStack {
-                                        if isSubmitting { ProgressView().tint(.white) }
-                                        Text("密码登录")
-                                            .font(.headline)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.large)
-                                .disabled(isSubmitting || username.isEmpty || password.isEmpty)
-
-                                Divider().padding(.vertical, 4)
-
-                                Button {
-                                    startPasskeyWebHandoff()
-                                } label: {
-                                    Label("使用 Passkey / Face ID 网页授权登录", systemImage: "faceid")
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 4)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.large)
-                                .disabled(isSubmitting)
-                            }
-                        }
-                        .frame(maxWidth: 440)
-
-                        DisclosureGroup(isExpanded: $showServerEditor) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("主库 HTTPS-IP 地址（公开分享自动走规范域名）")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                TextField("https://47.95.10.128", text: $serverURL)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .padding(10)
-                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                                Button("恢复默认 https://47.95.10.128") {
-                                    serverURL = ServerConfig.defaultBaseURL
-                                }
-                                .font(.caption)
-                            }
-                            .padding(.top, 8)
-                        } label: {
-                            Label("服务器：\(serverURL)", systemImage: "server.rack")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: 440)
-                        .padding(.horizontal, 8)
-
-                        Spacer(minLength: 24)
+                        Spacer(minLength: 32)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(20)
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+        }
+        .sheet(isPresented: $showServerSheet) {
+            NavigationStack {
+                Form {
+                    Section {
+                        TextField("https://47.95.10.128", text: $serverURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } header: {
+                        Text("主库服务地址（HTTPS）")
+                    } footer: {
+                        Text("数据接口与图片直连主库 HTTPS-IP，公开分享链接会自动转换为规范域名。")
+                    }
+
+                    Section {
+                        Button("恢复默认地址（\(ServerConfig.defaultBaseURL)）") {
+                            serverURL = ServerConfig.defaultBaseURL
+                        }
+                    }
+                }
+                .navigationTitle("服务器设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showServerSheet = false }
+                    }
                 }
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .presentationDetents([.medium])
         }
     }
 
+    // MARK: - Ambient Layered Backdrop
+
+    private var ambientBackground: some View {
+        ZStack {
+            Color(uiColor: .systemGroupedBackground)
+                .ignoresSafeArea()
+
+            RadialGradient(
+                colors: [
+                    Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                    Color.indigo.opacity(colorScheme == .dark ? 0.08 : 0.04),
+                    Color.clear,
+                ],
+                center: .top,
+                startRadius: 20,
+                endRadius: 520
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    // MARK: - Brand Header
+
+    private var brandHeader: some View {
+        VStack(spacing: 14) {
+            Image("BrandAvatar")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 84, height: 84)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.75), lineWidth: 1.5)
+                )
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 18, x: 0, y: 10)
+
+            VStack(spacing: 6) {
+                Text("Learning OS")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .tracking(-0.4)
+
+                HStack(spacing: 6) {
+                    featurePill("专注计时", icon: "stopwatch")
+                    featurePill("数学 Drill", icon: "function")
+                    featurePill("892 专业课", icon: "cpu")
+                }
+            }
+        }
+    }
+
+    private func featurePill(_ title: String, icon: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+            Text(title)
+                .font(.caption2.weight(.medium))
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color(uiColor: .secondarySystemGroupedBackground).opacity(0.9), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+        )
+    }
+
+    // MARK: - Clean Apple-HIG Login Card
+
+    private var loginCard: some View {
+        VStack(spacing: 16) {
+            VStack(spacing: 11) {
+                HStack(spacing: 10) {
+                    Image(systemName: "person")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(focusedField == .username ? Color.accentColor : .secondary)
+                        .frame(width: 20)
+
+                    TextField("用户名", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textContentType(.username)
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .username)
+                        .onSubmit { focusedField = .password }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+                .background(
+                    Color(uiColor: .tertiarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(
+                            focusedField == .username ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.06),
+                            lineWidth: focusedField == .username ? 1.5 : 0.75
+                        )
+                )
+
+                HStack(spacing: 10) {
+                    Image(systemName: "lock")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(focusedField == .password ? Color.accentColor : .secondary)
+                        .frame(width: 20)
+
+                    Group {
+                        if showPassword {
+                            TextField("密码", text: $password)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        } else {
+                            SecureField("密码", text: $password)
+                        }
+                    }
+                    .textContentType(.password)
+                    .submitLabel(.go)
+                    .focused($focusedField, equals: .password)
+                    .onSubmit { submitPasswordLogin() }
+
+                    Button {
+                        showPassword.toggle()
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+                .background(
+                    Color(uiColor: .tertiarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(
+                            focusedField == .password ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.06),
+                            lineWidth: focusedField == .password ? 1.5 : 0.75
+                        )
+                )
+            }
+
+            if let err = errorMessage ?? sessionStore.authError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.footnote)
+                    Text(err)
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            Button {
+                submitPasswordLogin()
+            } label: {
+                HStack(spacing: 8) {
+                    if isSubmitting {
+                        ProgressView()
+                            .tint(.white)
+                            .controlSize(.small)
+                    }
+                    Text(isSubmitting ? "正在登录…" : "登录")
+                        .font(.body.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(
+                    (isSubmitting || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                        ? AnyShapeStyle(Color.accentColor.opacity(0.42))
+                        : AnyShapeStyle(Color.accentColor),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isSubmitting || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+
+            HStack(spacing: 12) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.75)
+                Text("或")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.75)
+            }
+            .padding(.vertical, 2)
+
+            Button {
+                startPasskeyWebHandoff()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "faceid")
+                        .font(.body.weight(.medium))
+                    Text("Passkey / Face ID 快速授权")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(
+                    Color(uiColor: .tertiarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isSubmitting)
+        }
+        .padding(22)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.06), radius: 22, x: 0, y: 12)
+    }
+
+    // MARK: - Subtle Server Pill
+
+    private var serverFooterPill: some View {
+        Button {
+            showServerSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.green.opacity(0.85))
+                    .frame(width: 7, height: 7)
+                Text("主库 \(serverHostDisplay)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 7)
+            .background(Color(uiColor: .secondarySystemGroupedBackground).opacity(0.9), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Auth Actions
+
     private func submitPasswordLogin() {
-        guard !isSubmitting else { return }
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isSubmitting, !trimmedUser.isEmpty, !password.isEmpty else { return }
+        focusedField = nil
         isSubmitting = true
         errorMessage = nil
         Task {
@@ -134,7 +362,7 @@ public struct LoginView: View {
             do {
                 try await sessionStore.loginWithPassword(
                     serverURL: serverURL,
-                    username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+                    username: trimmedUser,
                     password: password
                 )
             } catch {
@@ -151,6 +379,7 @@ public struct LoginView: View {
             errorMessage = "服务器地址格式无效"
             return
         }
+        focusedField = nil
         isSubmitting = true
         errorMessage = nil
         let authSession = ASWebAuthenticationSession(url: url, callbackURLScheme: "learningos") { callbackURL, err in

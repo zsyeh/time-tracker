@@ -23,6 +23,7 @@ public struct QuestionWorkspaceView: View {
     @State private var answerImages: [UIImage] = []
     @State private var isLoading: Bool = false
     @State private var showAnswer: Bool = false
+    @State private var isAnswerPanelExpanded: Bool = false
     @State private var showInspector: Bool = UIDevice.current.userInterfaceIdiom == .pad
     @State private var showCompactInspectorSheet: Bool = false
     @State private var showCompactPencilBar: Bool = UIDevice.current.userInterfaceIdiom == .pad
@@ -170,7 +171,7 @@ public struct QuestionWorkspaceView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 OfflineStatusBanner()
-                headerControlStrip
+                workspaceContextBar
                 mainCanvasSplit
             }
 
@@ -230,6 +231,44 @@ public struct QuestionWorkspaceView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if hSizeClass == .regular {
+                    // Group 1: Navigation (< >) + Page-turn policy popover
+                    HStack(spacing: 4) {
+                        Button { navigatePrevious() } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .disabled(preferredPreviousUUID() == nil)
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                        .help("上一题 (←)")
+
+                        Button {
+                            showPageTurnPopover = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.left.arrow.right.circle")
+                                Text(nextModeShortLabel)
+                                    .font(.caption.weight(.medium))
+                            }
+                        }
+                        .help("翻题与刷题设置")
+                        .popover(isPresented: $showPageTurnPopover) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("翻题与刷题设置")
+                                    .font(.headline)
+                                pageTurnSettingsPopoverBody
+                            }
+                            .padding(16)
+                            .frame(width: 310)
+                        }
+
+                        Button { navigateNext() } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .disabled(preferredNextUUID() == nil)
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                        .help("下一题 (→)")
+                    }
+
+                    // Group 2: View modes (Preview / Fullscreen / Inspector)
                     Button {
                         showScrollPreview = true
                     } label: {
@@ -243,21 +282,27 @@ public struct QuestionWorkspaceView: View {
                     } label: {
                         Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
                     }
+                    .help("全屏专注做题 (P)")
                     .keyboardShortcut("p", modifiers: [])
-
-                    Button {
-                        copyQuestionImage(includeOverlay: false)
-                    } label: {
-                        Label("复制题图", systemImage: "doc.on.doc")
-                    }
 
                     Button {
                         showInspector.toggle()
                     } label: {
-                        Label("检查器", systemImage: "sidebar.right")
+                        Label("侧边栏", systemImage: "sidebar.right")
                     }
+                    .help("展开/收起诊断与笔记侧边栏 (⌘I)")
                     .keyboardShortcut("i", modifiers: .command)
                 } else {
+                    Button { navigatePrevious() } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(preferredPreviousUUID() == nil)
+
+                    Button { navigateNext() } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(preferredNextUUID() == nil)
+
                     Button {
                         showCompactPencilBar.toggle()
                     } label: {
@@ -272,11 +317,14 @@ public struct QuestionWorkspaceView: View {
 
                     Menu {
                         Button { showScrollPreview = true } label: { Label("题单预览 (Q)", systemImage: "rectangle.grid.1x2") }
-                        Button { showPageTurnSettings = true } label: { Label("翻题设置", systemImage: "arrow.left.arrow.right.circle") }
-                        Button { showFullscreen = true } label: { Label("全屏阅读 (P)", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        Button { showPageTurnSettings = true } label: { Label("翻题设置（\(nextModeShortLabel)）", systemImage: "arrow.left.arrow.right.circle") }
+                        Button { showFullscreen = true } label: { Label("全屏专注 (P)", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        Divider()
                         Button { copyQuestionImage(includeOverlay: false) } label: { Label("复制高清题图", systemImage: "doc.on.doc") }
+                        Button { Task { await copyAnnotatedCompositeToClipboard() } } label: { Label("复制含批注图", systemImage: "doc.on.clipboard") }
                         Button { Task { await toggleFavorite() } } label: { Label(isFavorite ? "取消收藏" : "收藏本题", systemImage: isFavorite ? "star.fill" : "star") }
                         Button { Task { await shareCanonicalQuestionLink() } } label: { Label("复制域名分享链接", systemImage: "link") }
+                        Divider()
                         Button { showErratumSheet = true } label: { Label("提交勘误", systemImage: "exclamationmark.bubble") }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -432,79 +480,134 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
-    // MARK: - Top Control Strip
+    // MARK: - Unified Slim Context & Primary Action Bar (replaces 2 separate cluttered top bars)
 
-    private var headerControlStrip: some View {
+    private var workspaceContextBar: some View {
         HStack(spacing: 8) {
-            if let banner = activeBannerText, !banner.isEmpty {
-                Text(banner)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, 9)
+            // Left: Question context (banner, source/topic, exam type, current status)
+            HStack(spacing: 6) {
+                if let banner = activeBannerText, !banner.isEmpty {
+                    Text(banner)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
+
+                if let d = detail {
+                    let docName = d.documentTitle ?? d.document ?? ""
+                    let topicName = d.topicTitle ?? d.topic ?? ""
+                    let subtitle = [docName, topicName].filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    // Inline ExamTypeEditor (matches Web ExamTypeEditor.vue)
+                    Menu {
+                        ForEach(examTypeOptions, id: \.0) { value, title in
+                            Button {
+                                Task { await updateExamType(to: value) }
+                            } label: {
+                                if d.questionType == value {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(examTypeLabel(d.questionType))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .disabled(isUpdatingExamType)
+
+                    QuestionStateBadge(state: d.latestResult ?? "unattempted", overdue: d.reviewOverdue == true)
+                }
+            }
+            .layoutPriority(0)
+
+            Spacer(minLength: 6)
+
+            // Right: Active Question Study Controls (Timer, Ink visibility, Drag, Primary Answer CTA)
+            HStack(spacing: 7) {
+                QuestionTimerBadgeView(timerEngine: timerEngine)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-            }
+                    .background(Color.primary.opacity(0.05), in: Capsule())
 
-            QuestionTimerBadgeView(timerEngine: timerEngine)
-
-            Spacer()
-
-            // Inline Page-Turn Settings Trigger (Web-exact parity)
-            Button {
                 if hSizeClass == .regular {
-                    showPageTurnPopover = true
-                } else {
-                    showPageTurnSettings = true
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.left.arrow.right.circle")
-                    Text(nextModeShortLabel)
-                }
-                .font(.caption.weight(.medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .popover(isPresented: $showPageTurnPopover) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("翻题与刷题设置")
-                        .font(.headline)
-                    pageTurnSettingsPopoverBody
-                }
-                .padding(16)
-                .frame(width: 310)
-            }
+                    Button {
+                        pencilController.showOverlayInk.toggle()
+                    } label: {
+                        Image(systemName: pencilController.showOverlayInk ? "eye" : "eye.slash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(pencilController.showOverlayInk ? .primary : .secondary)
+                            .frame(width: 28, height: 26)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(pencilController.showOverlayInk ? "隐藏手写笔迹" : "显示手写笔迹")
 
-            if hSizeClass == .regular {
-                Button {
-                    pencilController.showOverlayInk.toggle()
-                } label: {
-                    Label(pencilController.showOverlayInk ? "隐藏笔迹" : "显示笔迹", systemImage: pencilController.showOverlayInk ? "eye" : "eye.slash")
-                        .font(.caption.weight(.medium))
+                    if !questionImages.isEmpty {
+                        HStack(spacing: 3) {
+                            Image(systemName: "hand.draw")
+                            Text("拖入笔记")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .draggable(DraggableQuestionImage(images: questionImages, scaleMultiplier: CGFloat(sessionStore.copyImageScale)))
+                    }
+
+                    // Primary Highlight CTA: Show/Hide Answer (A)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.snappy(duration: 0.22)) { showAnswer.toggle() }
+                        if showAnswer {
+                            viewedAnswerBeforeSubmit = true
+                            Task { await ensureAnswerAssetsLoaded() }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showAnswer ? "eye.slash" : "lightbulb.fill")
+                            Text(showAnswer ? "收起答案" : "答案 (A)")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(showAnswer ? Color.primary : Color.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(
+                            showAnswer ? AnyShapeStyle(Color.primary.opacity(0.10)) : AnyShapeStyle(Color.accentColor),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("a", modifiers: [])
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
             }
-
-            Button { navigatePrevious() } label: {
-                Image(systemName: "chevron.left")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .opacity(preferredPreviousUUID() == nil ? 0.45 : 1.0)
-            .keyboardShortcut(.leftArrow, modifiers: [])
-
-            Button { navigateNext() } label: {
-                Image(systemName: "chevron.right")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .opacity(preferredNextUUID() == nil ? 0.45 : 1.0)
-            .keyboardShortcut(.rightArrow, modifiers: [])
+            .layoutPriority(1)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .background(.bar)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
     }
 
     // MARK: - Inline Page-Turn Settings Controls
@@ -720,87 +823,8 @@ public struct QuestionWorkspaceView: View {
     private var questionScrollCanvas: some View {
         VStack(spacing: 0) {
             if let d = detail {
-                // Compact non-scrolling metadata + quick answer & drag strip (always visible!)
-                HStack(spacing: 6) {
-                    Text(d.documentTitle ?? d.document ?? "")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let topic = d.topicTitle ?? d.topic, !topic.isEmpty {
-                        Text("· \(topic)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-
-                    // Inline ExamTypeEditor (matches Web ExamTypeEditor.vue)
-                    Menu {
-                        ForEach(examTypeOptions, id: \.0) { value, title in
-                            Button {
-                                Task { await updateExamType(to: value) }
-                            } label: {
-                                if d.questionType == value {
-                                    Label(title, systemImage: "checkmark")
-                                } else {
-                                    Text(title)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(examTypeLabel(d.questionType))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 8))
-                        }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                    }
-                    .disabled(isUpdatingExamType)
-
-                    QuestionStateBadge(state: d.latestResult ?? "unattempted", overdue: d.reviewOverdue == true)
-
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) { showAnswer.toggle() }
-                        if showAnswer {
-                            viewedAnswerBeforeSubmit = true
-                            Task { await ensureAnswerAssetsLoaded() }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: showAnswer ? "eye.slash" : "lightbulb")
-                            Text(showAnswer ? "隐藏答案" : "答案 (A)")
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.accentColor, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut("a", modifiers: [])
-
-                    if !questionImages.isEmpty && hSizeClass == .regular {
-                        HStack(spacing: 4) {
-                            Image(systemName: "hand.draw")
-                            Text("拖入笔记")
-                        }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                        .draggable(DraggableQuestionImage(images: questionImages, scaleMultiplier: CGFloat(sessionStore.copyImageScale)))
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-
                 if !questionImages.isEmpty {
-                    // Single native UIKit UIScrollView + PKCanvasView with infinite paper background below question
+                    // Single native UIKit zooming PKCanvasView with razor-sharp vector ink + infinite paper below question
                     AnnotatedQuestionCanvas(
                         images: questionImages,
                         overlayDrawing: $overlayDrawing,
@@ -808,6 +832,7 @@ public struct QuestionWorkspaceView: View {
                         controller: pencilController,
                         bottomContentInset: 24,
                         allowDrawing: true,
+                        isActiveSurface: !showFullscreen,
                         infiniteVerticalWriting: true,
                         writingPaperStyle: pencilController.paperStyle,
                         onOverlayChanged: { scheduleOverlaySave($0) },
@@ -815,22 +840,36 @@ public struct QuestionWorkspaceView: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    // Non-destructive Answer Panel below the infinite canvas so revealing answers never overlaps handwriting!
+                    // Non-destructive resizable Answer Panel below the infinite canvas so revealing answers never overlaps handwriting!
                     if showAnswer {
                         Divider()
                         VStack(spacing: 0) {
-                            HStack {
+                            HStack(spacing: 10) {
                                 Label("答案解析", systemImage: "lightbulb.fill")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                Button {
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        isAnswerPanelExpanded.toggle()
+                                    }
+                                } label: {
+                                    Label(
+                                        isAnswerPanelExpanded ? "缩小" : "放大",
+                                        systemImage: isAnswerPanelExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                                    )
+                                    .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
                                 Button("收起") {
-                                    withAnimation(.snappy(duration: 0.2)) { showAnswer = false }
+                                    withAnimation(.snappy(duration: 0.22)) { showAnswer = false }
                                 }
                                 .font(.caption.weight(.semibold))
                             }
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background(.bar)
 
                             if isLoadingAnswerImages && answerImages.isEmpty {
@@ -843,8 +882,9 @@ public struct QuestionWorkspaceView: View {
                                         overlayDrawing: .constant(PKDrawing()),
                                         drawingRevision: 0,
                                         controller: pencilController,
-                                        bottomContentInset: (d.answerMarkdown?.isEmpty ?? true) ? (hSizeClass == .compact ? 148 : 88) : 20,
+                                        bottomContentInset: (d.answerMarkdown?.isEmpty ?? true) ? 24 : 16,
                                         allowDrawing: false,
+                                        isActiveSurface: false,
                                         infiniteVerticalWriting: false,
                                         onOverlayChanged: { _ in }
                                     )
@@ -855,13 +895,11 @@ public struct QuestionWorkspaceView: View {
                                         KaTeXMarkdownView(markdown: md)
                                             .frame(height: 130)
                                             .padding(.horizontal, 12)
-                                            .padding(.bottom, hSizeClass == .compact ? 128 : 74)
                                     }
                                 }
                             } else if let md = d.answerMarkdown, !md.isEmpty {
                                 KaTeXMarkdownView(markdown: md)
                                     .padding(.horizontal, 12)
-                                    .padding(.bottom, hSizeClass == .compact ? 128 : 74)
                             } else {
                                 Text("本题暂无答案解析。")
                                     .font(.footnote)
@@ -869,8 +907,9 @@ public struct QuestionWorkspaceView: View {
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
                         }
-                        .frame(height: hSizeClass == .regular ? 320 : 250)
+                        .frame(height: hSizeClass == .regular ? (isAnswerPanelExpanded ? 460 : 300) : (isAnswerPanelExpanded ? 360 : 230))
                         .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 } else if let text = d.promptText, !text.isEmpty {
                     ScrollView {
@@ -1156,23 +1195,45 @@ public struct QuestionWorkspaceView: View {
                     }
                 }
 
-                // 5. Compact Utility Actions + Reset + Erratum
+                // 5. Export, Similar Questions & Maintenance (Clear Visual Grouping, Zero Nav Duplication)
                 AdaptiveGlassCard(cornerRadius: 16) {
-                    VStack(spacing: 8) {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                            compactInspectorTile(icon: "photo.on.rectangle", title: "复制 \(Int(sessionStore.copyImageScale))× 题图", tint: .blue, active: false) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("导出与延伸")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            compactInspectorTile(icon: "photo.on.rectangle", title: "题图 \(Int(sessionStore.copyImageScale))×", tint: .blue, active: false) {
                                 copyQuestionImage(includeOverlay: false)
                             }
-                            compactInspectorTile(icon: "pencil.and.outline", title: "含批注复制", tint: .indigo, active: false) {
-                                copyQuestionImage(includeOverlay: true)
+                            compactInspectorTile(icon: "pencil.and.outline", title: "含批注图", tint: .indigo, active: false) {
+                                Task { await copyAnnotatedCompositeToClipboard() }
                             }
-                            compactInspectorTile(icon: "link", title: "域名分享", tint: .teal, active: false) {
+                            compactInspectorTile(icon: "link", title: "分享链接", tint: .teal, active: false) {
                                 Task { await shareCanonicalQuestionLink() }
                             }
-                            compactInspectorTile(icon: "square.stack.3d.up", title: "相似题", tint: .purple, active: false) {
-                                Task { await loadSimilarQuestions(kind: similarKind, openSheet: true) }
-                            }
                         }
+
+                        Button {
+                            Task { await loadSimilarQuestions(kind: similarKind, openSheet: true) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "square.stack.3d.up.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.purple)
+                                Text("相似题推荐（真题 / 练习题）")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
 
                         Divider().padding(.vertical, 2)
 
@@ -1429,6 +1490,7 @@ public struct QuestionWorkspaceView: View {
 
     private func triggerAttemptSubmission(_ result: String) {
         guard !isSubmittingAttempt else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let timerMode = sessionStore.studyTimerMode(for: workspace)
         let requiredSubject = workspace == .ei ? "major" : "math"
         let hasMatchingTimer = sessionStore.activeSession?.subject == requiredSubject
@@ -1882,8 +1944,10 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func switchQuestion(to uuid: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         flushOverlaySaveImmediately()
         timerEngine.pauseAndStop()
+        isAnswerPanelExpanded = false
         questionUUID = uuid
     }
 

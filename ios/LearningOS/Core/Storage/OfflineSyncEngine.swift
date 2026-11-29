@@ -134,6 +134,11 @@ public final class OfflineSyncEngine {
         await reloadPending()
     }
 
+    public func clearMutations(onlyConflicts: Bool = false) async {
+        await SQLiteStore.shared.clearMutations(scopePrefix: APIClient.shared.cacheScopePrefix, onlyConflicts: onlyConflicts)
+        await reloadPending()
+    }
+
     public func retryMutation(id: Int64) async {
         await SQLiteStore.shared.updateMutationStatus(id: id, status: "pending", retryCount: 0, lastError: nil)
         await reloadPending()

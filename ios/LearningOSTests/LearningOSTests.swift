@@ -472,4 +472,74 @@ final class LearningOSTests: XCTestCase {
         let bytes = await store.totalDraftBytes()
         XCTAssertEqual(bytes, 0)
     }
+
+    func testLocalCacheManagementGranularStatsAndSafeCleanup() async {
+        let tmpSQLite = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let tmpMedia = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let tmpLocalDrafts = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let tmpCloudDrafts = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tmpSQLite)
+            try? FileManager.default.removeItem(at: tmpMedia)
+            try? FileManager.default.removeItem(at: tmpLocalDrafts)
+            try? FileManager.default.removeItem(at: tmpCloudDrafts)
+        }
+
+        // 1. SQLite granular stats + single question deletion + API-only clear
+        let sql = SQLiteStore(directoryURL: tmpSQLite)
+        let prefix = "https://47.95.10.128|u1"
+        await sql.saveCache(scope: "\(prefix)|drill", key: "heatmap", data: Data("{\"ok\":true}".utf8))
+        await sql.saveOpenedQuestion(
+            scope: "\(prefix)|drill",
+            uuid: "q-a",
+            detailData: Data("{\"uuid\":\"q-a\",\"display_label\":\"01-001\",\"document_title\":\"严选题\"}".utf8)
+        )
+        await sql.saveOpenedQuestion(
+            scope: "\(prefix)|ei",
+            uuid: "q-b",
+            detailData: Data("{\"uuid\":\"q-b\",\"display_label\":\"EI-02\",\"document_title\":\"892真题\"}".utf8)
+        )
+
+        let stats1 = await sql.cacheStats(scopePrefix: prefix)
+        XCTAssertEqual(stats1.apiCacheCount, 1)
+        XCTAssertEqual(stats1.questionCacheCount, 2)
+        XCTAssertGreaterThan(stats1.dbFileBytes, 0)
+
+        let listed = await sql.listCachedQuestions(scopePrefix: prefix, limit: 20)
+        XCTAssertEqual(listed.count, 2)
+        XCTAssertTrue(listed.contains(where: { $0.questionUUID == "q-a" && $0.title == "01-001" }))
+
+        await sql.deleteCachedQuestion(scope: "\(prefix)|drill", uuid: "q-a")
+        await sql.clearAPIResponsesOnly(scopePrefix: prefix)
+        await sql.vacuum()
+
+        let stats2 = await sql.cacheStats(scopePrefix: prefix)
+        XCTAssertEqual(stats2.apiCacheCount, 0)
+        XCTAssertEqual(stats2.questionCacheCount, 1)
+
+        // 2. PencilDraftStore localDraftStats + clearAllLocalDrafts preserves cloud copy
+        let drafts = PencilDraftStore(directoryURL: tmpLocalDrafts, cloudDirectoryURL: tmpCloudDrafts)
+        await drafts.savePortableMeta(PortableDraftMeta(paperStyle: "grid", pageCount: 2, showOverlay: true, updatedAt: 2000), scope: "\(prefix)|drill", questionUUID: "q-draft-1")
+        let draftStats1 = await drafts.localDraftStats()
+        XCTAssertEqual(draftStats1.questionCount, 1)
+        XCTAssertEqual(draftStats1.fileCount, 1)
+        XCTAssertGreaterThan(draftStats1.totalBytes, 0)
+
+        await drafts.clearAllLocalDrafts()
+        let draftStats2 = await drafts.localDraftStats()
+        XCTAssertEqual(draftStats2.questionCount, 0)
+        XCTAssertEqual(draftStats2.totalBytes, 0)
+
+        // Syncing back from cloud restores the cloud copy intact!
+        let restoredSummary = await drafts.syncAllWithiCloud()
+        XCTAssertEqual(restoredSummary.downloadedFiles, 1)
+        let restoredMeta = await drafts.loadPortableMeta(scope: "\(prefix)|drill", questionUUID: "q-draft-1")
+        XCTAssertEqual(restoredMeta?.pageCount, 2)
+
+        // 3. MediaDiskCache stats & workspace clear
+        let media = MediaDiskCache(directoryURL: tmpMedia, maxMegabytes: 200)
+        let emptyMedia = await media.stats()
+        XCTAssertEqual(emptyMedia.totalBytes, 0)
+        XCTAssertEqual(emptyMedia.maxMegabytes, 200)
+    }
 }

@@ -1,6 +1,16 @@
 import Foundation
 import UIKit
 
+public struct MediaCacheStats: Equatable {
+    public let totalBytes: Int64
+    public let fileCount: Int
+    public let drillBytes: Int64
+    public let drillCount: Int
+    public let eiBytes: Int64
+    public let eiCount: Int
+    public let maxMegabytes: Int
+}
+
 /// Strict on-demand media cache: never downloads unopened questions; once opened,
 /// images are cached on disk with ETag conditional validation (`304 Not Modified`)
 /// and bounded by an LRU disk budget.
@@ -147,15 +157,90 @@ public actor MediaDiskCache {
         }
     }
 
-    public func diskUsageBytes() -> Int64 {
+    public func stats() -> MediaCacheStats {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(at: mediaDir, includingPropertiesForKeys: [.fileSizeKey]) else {
-            return 0
+            return MediaCacheStats(
+                totalBytes: 0, fileCount: 0,
+                drillBytes: 0, drillCount: 0,
+                eiBytes: 0, eiCount: 0,
+                maxMegabytes: currentMaxMegabytes()
+            )
         }
-        return urls.reduce(0) { sum, url in
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            return sum + Int64(size)
+        var totalBytes: Int64 = 0
+        var fileCount = 0
+        var drillBytes: Int64 = 0
+        var drillCount = 0
+        var eiBytes: Int64 = 0
+        var eiCount = 0
+
+        for url in urls {
+            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            totalBytes += size
+            let name = url.lastPathComponent
+            let isBin = url.pathExtension == "bin"
+            if isBin { fileCount += 1 }
+            if name.hasPrefix("drill_") {
+                drillBytes += size
+                if isBin { drillCount += 1 }
+            } else if name.hasPrefix("ei_") {
+                eiBytes += size
+                if isBin { eiCount += 1 }
+            }
         }
+        return MediaCacheStats(
+            totalBytes: totalBytes,
+            fileCount: fileCount,
+            drillBytes: drillBytes,
+            drillCount: drillCount,
+            eiBytes: eiBytes,
+            eiCount: eiCount,
+            maxMegabytes: currentMaxMegabytes()
+        )
+    }
+
+    public func diskUsageBytes() -> Int64 {
+        stats().totalBytes
+    }
+
+    public func clearWorkspace(_ workspace: LearningWorkspace) {
+        memoryCache.removeAllObjects()
+        let prefix = "\(workspace.rawValue)_"
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: mediaDir, includingPropertiesForKeys: nil) {
+            for url in urls where url.lastPathComponent.hasPrefix(prefix) {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    @discardableResult
+    public func pruneOlderThan(days: Int) -> Int {
+        let cutoff = Date().addingTimeInterval(-Double(max(1, days)) * 86400)
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: mediaDir,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return 0 }
+
+        var removed = 0
+        for url in urls where url.pathExtension == "bin" {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: url)
+                let tagURL = url.deletingPathExtension().appendingPathExtension("etag")
+                try? fm.removeItem(at: tagURL)
+                removed += 1
+            }
+        }
+        if removed > 0 {
+            memoryCache.removeAllObjects()
+        }
+        return removed
+    }
+
+    public func clearMemoryCache() {
+        memoryCache.removeAllObjects()
     }
 
     public func clearAll() {

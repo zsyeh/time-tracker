@@ -25,6 +25,33 @@ public struct PencilDraftMeta: Codable, Hashable {
     public var updatedAt: Double
 }
 
+public struct SQLiteCacheStats: Equatable {
+    public let dbFileBytes: Int64
+    public let apiCacheCount: Int
+    public let apiCacheBytes: Int64
+    public let questionCacheCount: Int
+    public let questionCacheBytes: Int64
+    public let pendingMutationCount: Int
+    public let conflictMutationCount: Int
+}
+
+public struct CachedQuestionEntry: Identifiable, Hashable {
+    public let scope: String
+    public let questionUUID: String
+    public let title: String
+    public let documentTitle: String
+    public let sizeBytes: Int64
+    public let lastAccessedAt: Date
+
+    public var id: String { "\(scope)|\(questionUUID)" }
+
+    public var workspaceLabel: String {
+        if scope.hasSuffix("|ei") { return "892 专业课" }
+        if scope.hasSuffix("|drill") { return "数学 Drill" }
+        return "题库"
+    }
+}
+
 public actor SQLiteStore {
     public static let shared = SQLiteStore()
 
@@ -213,16 +240,161 @@ public actor SQLiteStore {
     }
 
     public func clearAPICache(scopePrefix: String) {
+        clearAPIResponsesOnly(scopePrefix: scopePrefix)
+        clearOpenedQuestions(scopePrefix: scopePrefix)
+        vacuum()
+    }
+
+    public func clearAPIResponsesOnly(scopePrefix: String) {
         guard let db = ensureOpen() else { return }
-        for table in ["api_cache", "question_cache"] {
-            let sql = "DELETE FROM \(table) WHERE scope LIKE ?;"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                bindText(stmt, 1, "\(scopePrefix)%")
-                sqlite3_step(stmt)
-                sqlite3_finalize(stmt)
-            }
+        let sql = "DELETE FROM api_cache WHERE scope LIKE ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, "\(scopePrefix)%")
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
         }
+    }
+
+    public func clearOpenedQuestions(scopePrefix: String) {
+        guard let db = ensureOpen() else { return }
+        let sql = "DELETE FROM question_cache WHERE scope LIKE ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, "\(scopePrefix)%")
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    public func deleteCachedQuestion(scope: String, uuid: String) {
+        guard let db = ensureOpen() else { return }
+        let sql = "DELETE FROM question_cache WHERE scope = ? AND question_uuid = ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, scope)
+            bindText(stmt, 2, uuid)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    public func clearMutations(scopePrefix: String, onlyConflicts: Bool = false) {
+        guard let db = ensureOpen() else { return }
+        let sql = onlyConflicts
+            ? "DELETE FROM pending_mutations WHERE scope LIKE ? AND status = 'conflict';"
+            : "DELETE FROM pending_mutations WHERE scope LIKE ?;"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, "\(scopePrefix)%")
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    public func vacuum() {
+        guard let db = ensureOpen() else { return }
+        sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;", nil, nil, nil)
+    }
+
+    public func databaseFileBytes() -> Int64 {
+        let fm = FileManager.default
+        let paths = [dbURL.path, dbURL.path + "-wal", dbURL.path + "-shm"]
+        return paths.reduce(Int64(0)) { sum, path in
+            let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+            return sum + size
+        }
+    }
+
+    public func cacheStats(scopePrefix: String) -> SQLiteCacheStats {
+        guard let db = ensureOpen() else {
+            return SQLiteCacheStats(
+                dbFileBytes: databaseFileBytes(),
+                apiCacheCount: 0,
+                apiCacheBytes: 0,
+                questionCacheCount: 0,
+                questionCacheBytes: 0,
+                pendingMutationCount: 0,
+                conflictMutationCount: 0
+            )
+        }
+        let likePattern = "\(scopePrefix)%"
+
+        func queryCountAndBytes(_ sql: String) -> (Int, Int64) {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return (0, 0) }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, likePattern)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return (0, 0) }
+            return (Int(sqlite3_column_int(stmt, 0)), sqlite3_column_int64(stmt, 1))
+        }
+
+        let (apiCount, apiBytes) = queryCountAndBytes(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM api_cache WHERE scope LIKE ?;"
+        )
+        let (qCount, qBytes) = queryCountAndBytes(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(detail_json)), 0) FROM question_cache WHERE scope LIKE ?;"
+        )
+        let (pendingCount, _) = queryCountAndBytes(
+            "SELECT COUNT(*), 0 FROM pending_mutations WHERE scope LIKE ? AND status = 'pending';"
+        )
+        let (conflictCount, _) = queryCountAndBytes(
+            "SELECT COUNT(*), 0 FROM pending_mutations WHERE scope LIKE ? AND status = 'conflict';"
+        )
+
+        return SQLiteCacheStats(
+            dbFileBytes: databaseFileBytes(),
+            apiCacheCount: apiCount,
+            apiCacheBytes: apiBytes,
+            questionCacheCount: qCount,
+            questionCacheBytes: qBytes,
+            pendingMutationCount: pendingCount,
+            conflictMutationCount: conflictCount
+        )
+    }
+
+    public func listCachedQuestions(scopePrefix: String, limit: Int = 200) -> [CachedQuestionEntry] {
+        guard let db = ensureOpen() else { return [] }
+        let sql = """
+        SELECT scope, question_uuid, detail_json, LENGTH(detail_json), last_accessed_at
+        FROM question_cache
+        WHERE scope LIKE ?
+        ORDER BY last_accessed_at DESC
+        LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, "\(scopePrefix)%")
+        sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
+
+        var results: [CachedQuestionEntry] = []
+        let decoder = JSONDecoder()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let scope = colText(stmt, 0) ?? ""
+            let uuid = colText(stmt, 1) ?? ""
+            let sizeBytes = sqlite3_column_int64(stmt, 3)
+            let ts = sqlite3_column_double(stmt, 4)
+
+            var title = uuid
+            var docTitle = ""
+            if let blob = sqlite3_column_blob(stmt, 2) {
+                let count = Int(sqlite3_column_bytes(stmt, 2))
+                if count > 0, let detail = try? decoder.decode(QuestionDetail.self, from: Data(bytes: blob, count: count)) {
+                    title = detail.titleText
+                    docTitle = detail.documentTitle ?? detail.document ?? ""
+                }
+            }
+            results.append(CachedQuestionEntry(
+                scope: scope,
+                questionUUID: uuid,
+                title: title,
+                documentTitle: docTitle,
+                sizeBytes: sizeBytes,
+                lastAccessedAt: Date(timeIntervalSince1970: ts)
+            ))
+        }
+        return results
     }
 
     // MARK: - Offline Outbox Mutations

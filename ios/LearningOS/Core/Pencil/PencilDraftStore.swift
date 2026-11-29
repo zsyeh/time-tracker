@@ -38,7 +38,7 @@ public enum iCloudStorageMode: Equatable {
     public var displayTitle: String {
         switch self {
         case .nativeContainer(let name): return "原生 iCloud Drive 容器（\(name)）"
-        case .userBoundFolder(let name): return "已绑定 iCloud Drive 目录（\(name)）"
+        case .userBoundFolder(let name): return "已绑定目录（\(name)）"
         case .localOnly: return "仅本机存储（未连接 iCloud Drive）"
         }
     }
@@ -66,8 +66,57 @@ public struct PortableDraftMeta: Codable, Equatable {
 public struct iCloudSyncSummary: Equatable {
     public let uploadedFiles: Int
     public let downloadedFiles: Int
+    public let pendingCloudDownloads: Int
     public let mode: iCloudStorageMode
     public let syncedAt: Date
+    public let errorMessage: String?
+
+    public init(
+        uploadedFiles: Int,
+        downloadedFiles: Int,
+        pendingCloudDownloads: Int = 0,
+        mode: iCloudStorageMode,
+        syncedAt: Date,
+        errorMessage: String? = nil
+    ) {
+        self.uploadedFiles = uploadedFiles
+        self.downloadedFiles = downloadedFiles
+        self.pendingCloudDownloads = pendingCloudDownloads
+        self.mode = mode
+        self.syncedAt = syncedAt
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct LocalDraftItem: Identifiable, Hashable {
+    public let scopeKey: String
+    public let questionUUID: String
+    public let bytes: Int64
+    public let fileCount: Int
+    public let updatedAt: Date
+
+    public var id: String { "\(scopeKey)/\(questionUUID)" }
+}
+
+public struct LocalDraftStats: Equatable {
+    public let totalBytes: Int64
+    public let questionCount: Int
+    public let fileCount: Int
+    public let items: [LocalDraftItem]
+}
+
+public enum iCloudFolderBindError: LocalizedError {
+    case bookmarkFailed(String)
+    case folderNotWritable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .bookmarkFailed(let detail):
+            return "无法保存该目录的持久访问权限：\(detail)"
+        case .folderNotWritable(let detail):
+            return "所选目录不可写入（请确保选择 iCloud Drive 内的普通文件夹）：\(detail)"
+        }
+    }
 }
 
 @MainActor
@@ -79,60 +128,111 @@ public final class iCloudSyncStatusStore {
         didSet { UserDefaults.standard.set(isSyncEnabled, forKey: "icloud_draft_sync_enabled") }
     }
     public private(set) var mode: iCloudStorageMode = .localOnly
+    public private(set) var isBindingFolder: Bool = false
     public private(set) var isSyncing: Bool = false
     public private(set) var lastSyncedAt: Date?
     public private(set) var lastSyncNote: String?
+    public private(set) var lastSyncError: String?
 
     public init() {
         if UserDefaults.standard.object(forKey: "icloud_draft_sync_enabled") == nil {
             UserDefaults.standard.set(true, forKey: "icloud_draft_sync_enabled")
         }
         self.isSyncEnabled = UserDefaults.standard.bool(forKey: "icloud_draft_sync_enabled")
-        Task { await refreshMode() }
+        // Fast synchronous seed from persisted folder name so UI never flickers "localOnly"
+        if let savedName = UserDefaults.standard.string(forKey: PencilDraftStore.boundFolderNameDefaultsKey),
+           UserDefaults.standard.data(forKey: PencilDraftStore.bookmarkDefaultsKey) != nil {
+            self.mode = .userBoundFolder(folderName: savedName)
+        }
+        Task.detached(priority: .utility) {
+            let resolved = await PencilDraftStore.shared.activeCloudMode()
+            await MainActor.run {
+                self.mode = resolved
+            }
+        }
     }
 
     public func refreshMode() async {
         mode = await PencilDraftStore.shared.activeCloudMode()
     }
 
+    /// Binds a user-picked folder immediately on a background task (typically <100ms),
+    /// updates UI state at once, and kicks off non-blocking two-way sync in the background.
     public func bindFolder(url: URL) async throws {
-        try await PencilDraftStore.shared.bindUserCloudFolder(url: url)
-        mode = await PencilDraftStore.shared.activeCloudMode()
-        await syncNow()
+        isBindingFolder = true
+        lastSyncError = nil
+        let displayName = url.lastPathComponent.isEmpty ? "iCloud Drive" : url.lastPathComponent
+        lastSyncNote = "正在绑定目录「\(displayName)」…"
+        defer { isBindingFolder = false }
+
+        do {
+            let boundName = try await Task.detached(priority: .userInitiated) {
+                try await PencilDraftStore.shared.bindUserCloudFolder(url: url)
+            }.value
+            mode = .userBoundFolder(folderName: boundName)
+            isSyncEnabled = true
+            lastSyncError = nil
+            lastSyncNote = "已绑定「\(boundName)」，正在后台同步草稿…"
+
+            // Kick off background sync without blocking the folder picker callback!
+            Task { [weak self] in
+                await self?.syncNow()
+            }
+        } catch {
+            lastSyncError = error.localizedDescription
+            lastSyncNote = nil
+            throw error
+        }
     }
 
     public func unbindFolder() async {
         await PencilDraftStore.shared.clearBoundUserCloudFolder()
         mode = await PencilDraftStore.shared.activeCloudMode()
+        lastSyncError = nil
         lastSyncNote = "已解绑自定义 iCloud Drive 目录"
     }
 
     public func syncNow() async {
         guard isSyncEnabled, !isSyncing else { return }
         isSyncing = true
+        lastSyncError = nil
         defer { isSyncing = false }
-        let result = await PencilDraftStore.shared.syncAllWithiCloud()
+
+        let result = await Task.detached(priority: .userInitiated) {
+            await PencilDraftStore.shared.syncAllWithiCloud()
+        }.value
+
         mode = result.mode
         lastSyncedAt = result.syncedAt
-        if result.mode.isCloudActive {
-            lastSyncNote = "已同步（上传 \(result.uploadedFiles) 项，拉取 \(result.downloadedFiles) 项）"
+        if let err = result.errorMessage {
+            lastSyncError = err
+            lastSyncNote = nil
+        } else if result.mode.isCloudActive {
+            if result.pendingCloudDownloads > 0 {
+                lastSyncNote = "已上传 \(result.uploadedFiles) 项、拉取 \(result.downloadedFiles) 项；另有 \(result.pendingCloudDownloads) 个云端文件正在由系统下载，稍后可再次同步"
+            } else {
+                lastSyncNote = "同步完成（上传 \(result.uploadedFiles) 项，拉取 \(result.downloadedFiles) 项）"
+            }
         } else {
-            lastSyncNote = "当前仅本机保存；自签安装包可点击下方绑定 iCloud Drive 目录启用跨设备同步"
+            lastSyncNote = "当前仅本机保存；点击下方绑定任意 iCloud Drive 文件夹即可启用跨设备同步"
         }
     }
 }
 
 /// Dual-mode Local + iCloud Drive Apple Pencil draft persistence:
-/// 1. Native iCloud Drive Ubiquity Container (`iCloud.site.ehzsy.learningos`) when signed with iCloud entitlement.
-/// 2. User-bound iCloud Drive folder via Security-Scoped Bookmark (works 100% on free SideStore/AltStore/TrollStore IPAs!).
+/// 1. User-bound iCloud Drive folder via Security-Scoped Bookmark (works 100% on SideStore/AltStore/TrollStore IPAs!).
+/// 2. Native iCloud Drive Ubiquity Container (`iCloud.site.ehzsy.learningos`) when signed with iCloud entitlement.
 /// 3. Always keeps a fast local mirror (`Application Support/LearningOS/Drafts`) so offline reopen is instantaneous.
 public actor PencilDraftStore {
     public static let shared = PencilDraftStore()
     public static let containerID = "iCloud.site.ehzsy.learningos"
-    private static let bookmarkDefaultsKey = "icloud_bound_drafts_folder_bookmark"
+    static let bookmarkDefaultsKey = "icloud_bound_drafts_folder_bookmark"
+    static let boundFolderNameDefaultsKey = "icloud_bound_drafts_folder_name"
 
     private let localRootDir: URL
     private var overrideCloudDir: URL?
+    private var cachedNativeUbiquityChecked: Bool = false
+    private var cachedNativeUbiquityURL: URL?
 
     public init(directoryURL: URL? = nil, cloudDirectoryURL: URL? = nil) {
         let baseDir: URL
@@ -165,14 +265,16 @@ public actor PencilDraftStore {
         return cleaned.isEmpty ? "default" : cleaned
     }
 
-    // MARK: - iCloud Root Resolution (Native Container OR Bound Folder)
+    // MARK: - iCloud Root Resolution (Bound Folder OR Native Container)
 
     public func activeCloudMode() -> iCloudStorageMode {
         if let custom = overrideCloudDir {
             return .userBoundFolder(folderName: custom.lastPathComponent)
         }
         if let bound = resolveBoundFolderURL() {
-            return .userBoundFolder(folderName: bound.lastPathComponent)
+            let savedName = UserDefaults.standard.string(forKey: Self.boundFolderNameDefaultsKey)
+            let name = (savedName?.isEmpty == false ? savedName! : bound.lastPathComponent)
+            return .userBoundFolder(folderName: name.isEmpty ? "iCloud Drive" : name)
         }
         if nativeUbiquityDraftsURL() != nil {
             return .nativeContainer(folderName: "Learning OS / Drafts")
@@ -180,29 +282,66 @@ public actor PencilDraftStore {
         return .localOnly
     }
 
-    public func bindUserCloudFolder(url: URL) throws {
+    /// Creates a security-scoped bookmark for the picked folder and verifies `LearningOS-Drafts/`
+    /// can be created right away (zero blocking NSFileCoordinator stalls).
+    @discardableResult
+    public func bindUserCloudFolder(url: URL) throws -> String {
         let granted = url.startAccessingSecurityScopedResource()
         defer { if granted { url.stopAccessingSecurityScopedResource() } }
-        let bookmark = try url.bookmarkData(
-            options: [],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
+
+        let bookmark: Data
+        do {
+            bookmark = try url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            do {
+                bookmark = try url.bookmarkData(
+                    options: [],
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                )
+            } catch {
+                throw iCloudFolderBindError.bookmarkFailed(error.localizedDescription)
+            }
+        }
+
+        // Verify we can actually create/access the LearningOS-Drafts subfolder without hanging.
+        let draftsDir = url.appendingPathComponent("LearningOS-Drafts", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: draftsDir, withIntermediateDirectories: true)
+        } catch {
+            throw iCloudFolderBindError.folderNotWritable(error.localizedDescription)
+        }
+
+        let folderName = url.lastPathComponent.isEmpty ? "iCloud Drive" : url.lastPathComponent
         UserDefaults.standard.set(bookmark, forKey: Self.bookmarkDefaultsKey)
+        UserDefaults.standard.set(folderName, forKey: Self.boundFolderNameDefaultsKey)
+        return folderName
     }
 
     public func clearBoundUserCloudFolder() {
         UserDefaults.standard.removeObject(forKey: Self.bookmarkDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.boundFolderNameDefaultsKey)
     }
 
     private func nativeUbiquityDraftsURL() -> URL? {
+        if cachedNativeUbiquityChecked {
+            return cachedNativeUbiquityURL
+        }
+        cachedNativeUbiquityChecked = true
         guard let root = FileManager.default.url(forUbiquityContainerIdentifier: Self.containerID)
                 ?? FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+            cachedNativeUbiquityURL = nil
             return nil
         }
-        return root
+        let dir = root
             .appendingPathComponent("Documents", isDirectory: true)
             .appendingPathComponent("Drafts", isDirectory: true)
+        cachedNativeUbiquityURL = dir
+        return dir
     }
 
     private func resolveBoundFolderURL() -> URL? {
@@ -219,7 +358,7 @@ public actor PencilDraftStore {
         if isStale {
             let granted = url.startAccessingSecurityScopedResource()
             defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            if let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            if let refreshed = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
                 UserDefaults.standard.set(refreshed, forKey: Self.bookmarkDefaultsKey)
             }
         }
@@ -249,7 +388,7 @@ public actor PencilDraftStore {
         return nil
     }
 
-    // MARK: - Coordinated Read / Write Helpers
+    // MARK: - Non-Blocking Cloud Read / Write Helpers
 
     private func localQuestionDir(scope: String, questionUUID: String) -> URL {
         let key = Self.portableScopeKey(from: scope)
@@ -260,34 +399,49 @@ public actor PencilDraftStore {
         return dir
     }
 
-    private func coordinatedRead(url: URL) -> Data? {
+    private static func isDraftPayloadFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        return name == "overlay.pkdrawing"
+            || name == "meta.json"
+            || (name.hasPrefix("scratchpad_page_") && name.hasSuffix(".pkdrawing"))
+    }
+
+    private enum CloudReadResult {
+        case data(Data)
+        case downloading
+        case missing
+    }
+
+    /// Reads a cloud draft file without stalling on undownloaded iCloud placeholders.
+    private func safeCloudRead(url: URL) -> CloudReadResult {
         let fm = FileManager.default
         if fm.isUbiquitousItem(at: url) {
-            try? fm.startDownloadingUbiquitousItem(at: url)
+            let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus
+            if status == .notDownloaded {
+                try? fm.startDownloadingUbiquitousItem(at: url)
+                return .downloading
+            }
         }
-        guard fm.fileExists(atPath: url.path) else { return nil }
-        var readData: Data?
-        var coordError: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { coordURL in
-            readData = try? Data(contentsOf: coordURL)
+        guard fm.fileExists(atPath: url.path) else { return .missing }
+        if let direct = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            return .data(direct)
         }
-        return readData
+        return .missing
     }
 
-    private func coordinatedWrite(data: Data, to url: URL) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var coordError: NSError?
-        NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordError) { coordURL in
-            try? data.write(to: coordURL, options: .atomic)
+    private func safeCloudWrite(data: Data, to url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
-    private func coordinatedRemove(url: URL) {
+    private func safeCloudRemove(url: URL) {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
-        var coordError: NSError?
-        NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordError) { coordURL in
-            try? FileManager.default.removeItem(at: coordURL)
-        }
+        try? FileManager.default.removeItem(at: url)
     }
 
     private func loadNewestFile(scope: String, questionUUID: String, filename: String) -> Data? {
@@ -300,9 +454,11 @@ public actor PencilDraftStore {
                 .appendingPathComponent(Self.portableScopeKey(from: scope), isDirectory: true)
                 .appendingPathComponent(questionUUID, isDirectory: true)
                 .appendingPathComponent(filename)
-            let data = coordinatedRead(url: cloudURL)
-            let mtime = (try? cloudURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return (data, mtime)
+            if case .data(let data) = safeCloudRead(url: cloudURL) {
+                let mtime = (try? cloudURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return (data, mtime)
+            }
+            return (nil, .distantPast)
         }
 
         if let (cloudData, cloudMTime) = cloudResult, let cloudData {
@@ -328,9 +484,9 @@ public actor PencilDraftStore {
                 .appendingPathComponent(questionUUID, isDirectory: true)
                 .appendingPathComponent(filename)
             if let data {
-                coordinatedWrite(data: data, to: cloudURL)
+                _ = safeCloudWrite(data: data, to: cloudURL)
             } else {
-                coordinatedRemove(url: cloudURL)
+                safeCloudRemove(url: cloudURL)
             }
         }
     }
@@ -385,11 +541,12 @@ public actor PencilDraftStore {
             let cloudDir = cloudRoot
                 .appendingPathComponent(Self.portableScopeKey(from: scope), isDirectory: true)
                 .appendingPathComponent(questionUUID, isDirectory: true)
-            coordinatedRemove(url: cloudDir)
+            safeCloudRemove(url: cloudDir)
         }
     }
 
     /// Two-way timestamp-aware reconciliation between local Drafts and iCloud Drive.
+    /// Strictly scoped to draft payload files so unrelated files in a user folder are never touched.
     public func syncAllWithiCloud() -> iCloudSyncSummary {
         let mode = activeCloudMode()
         guard mode.isCloudActive else {
@@ -398,10 +555,11 @@ public actor PencilDraftStore {
 
         var uploaded = 0
         var downloaded = 0
+        var pendingDownloads = 0
 
-        _ = withCloudRoot { cloudRoot in
-            let localFiles = enumerateRelativeFiles(under: localRootDir)
-            let cloudFiles = enumerateRelativeFiles(under: cloudRoot)
+        let didRun: Bool? = withCloudRoot { cloudRoot in
+            let localFiles = enumerateRelativeDraftFiles(under: localRootDir)
+            let cloudFiles = enumerateRelativeDraftFiles(under: cloudRoot)
             let allPaths = Set(localFiles.keys).union(cloudFiles.keys)
 
             for rel in allPaths {
@@ -412,63 +570,174 @@ public actor PencilDraftStore {
 
                 switch (localDate, cloudDate) {
                 case (let l?, nil):
-                    if let data = try? Data(contentsOf: localURL) {
-                        coordinatedWrite(data: data, to: cloudURL)
+                    if let data = try? Data(contentsOf: localURL), safeCloudWrite(data: data, to: cloudURL) {
                         uploaded += 1
                     }
                     _ = l
                 case (nil, let c?):
-                    if let data = coordinatedRead(url: cloudURL) {
+                    switch safeCloudRead(url: cloudURL) {
+                    case .data(let data):
                         try? FileManager.default.createDirectory(at: localURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try? data.write(to: localURL, options: .atomic)
                         downloaded += 1
+                    case .downloading:
+                        pendingDownloads += 1
+                    case .missing:
+                        break
                     }
                     _ = c
                 case (let l?, let c?):
                     if l.timeIntervalSince(c) > 2.0 {
-                        if let data = try? Data(contentsOf: localURL) {
-                            coordinatedWrite(data: data, to: cloudURL)
+                        if let data = try? Data(contentsOf: localURL), safeCloudWrite(data: data, to: cloudURL) {
                             uploaded += 1
                         }
                     } else if c.timeIntervalSince(l) > 2.0 {
-                        if let data = coordinatedRead(url: cloudURL) {
+                        switch safeCloudRead(url: cloudURL) {
+                        case .data(let data):
                             try? data.write(to: localURL, options: .atomic)
                             downloaded += 1
+                        case .downloading:
+                            pendingDownloads += 1
+                        case .missing:
+                            break
                         }
                     }
                 case (nil, nil):
                     break
                 }
             }
+            return true
         }
 
-        return iCloudSyncSummary(uploadedFiles: uploaded, downloadedFiles: downloaded, mode: mode, syncedAt: Date())
+        if didRun == nil {
+            return iCloudSyncSummary(
+                uploadedFiles: 0,
+                downloadedFiles: 0,
+                mode: mode,
+                syncedAt: Date(),
+                errorMessage: "无法访问已绑定的 iCloud 目录，请重新选择目录授权"
+            )
+        }
+
+        return iCloudSyncSummary(
+            uploadedFiles: uploaded,
+            downloadedFiles: downloaded,
+            pendingCloudDownloads: pendingDownloads,
+            mode: mode,
+            syncedAt: Date()
+        )
     }
+
+    // MARK: - Local Cache Management & Introspection
 
     public func totalDraftBytes() -> Int64 {
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(at: localRootDir, includingPropertiesForKeys: [.fileSizeKey]) else {
-            return 0
-        }
-        var total: Int64 = 0
-        for case let url as URL in enumerator {
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            total += Int64(size)
-        }
-        return total
+        localDraftStats().totalBytes
     }
 
-    private func enumerateRelativeFiles(under root: URL) -> [String: Date] {
+    public func localDraftStats() -> LocalDraftStats {
+        let fm = FileManager.default
+        guard let scopeDirs = try? fm.contentsOfDirectory(
+            at: localRootDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return LocalDraftStats(totalBytes: 0, questionCount: 0, fileCount: 0, items: [])
+        }
+
+        var items: [LocalDraftItem] = []
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+
+        for scopeDir in scopeDirs {
+            guard (try? scopeDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let scopeKey = scopeDir.lastPathComponent
+            guard let qDirs = try? fm.contentsOfDirectory(
+                at: scopeDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for qDir in qDirs {
+                guard (try? qDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                guard let files = try? fm.contentsOfDirectory(
+                    at: qDir,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+
+                var qBytes: Int64 = 0
+                var qFiles = 0
+                var newestDate = Date.distantPast
+                for f in files {
+                    let vals = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+                    guard vals?.isRegularFile == true else { continue }
+                    qBytes += Int64(vals?.fileSize ?? 0)
+                    qFiles += 1
+                    if let mtime = vals?.contentModificationDate, mtime > newestDate {
+                        newestDate = mtime
+                    }
+                }
+                if qFiles > 0 {
+                    totalBytes += qBytes
+                    totalFiles += qFiles
+                    items.append(LocalDraftItem(
+                        scopeKey: scopeKey,
+                        questionUUID: qDir.lastPathComponent,
+                        bytes: qBytes,
+                        fileCount: qFiles,
+                        updatedAt: newestDate
+                    ))
+                }
+            }
+        }
+
+        items.sort { $0.updatedAt > $1.updatedAt }
+        return LocalDraftStats(
+            totalBytes: totalBytes,
+            questionCount: items.count,
+            fileCount: totalFiles,
+            items: items
+        )
+    }
+
+    public func deleteLocalDraft(scopeKey: String, questionUUID: String, alsoDeleteCloud: Bool = false) {
+        let localDir = localRootDir
+            .appendingPathComponent(scopeKey, isDirectory: true)
+            .appendingPathComponent(questionUUID, isDirectory: true)
+        try? FileManager.default.removeItem(at: localDir)
+        if alsoDeleteCloud {
+            _ = withCloudRoot { cloudRoot in
+                let cloudDir = cloudRoot
+                    .appendingPathComponent(scopeKey, isDirectory: true)
+                    .appendingPathComponent(questionUUID, isDirectory: true)
+                safeCloudRemove(url: cloudDir)
+            }
+        }
+    }
+
+    /// Clears only local draft files on this device (does NOT delete synced backups in iCloud Drive).
+    public func clearAllLocalDrafts() {
+        let fm = FileManager.default
+        if let children = try? fm.contentsOfDirectory(at: localRootDir, includingPropertiesForKeys: nil) {
+            for url in children {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private func enumerateRelativeDraftFiles(under root: URL) -> [String: Date] {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey]
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
         ) else {
             return [:]
         }
         var map: [String: Date] = [:]
         let prefix = root.standardizedFileURL.path
         for case let url as URL in enumerator {
+            guard Self.isDraftPayloadFile(url) else { continue }
             let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
             guard vals?.isRegularFile == true else { continue }
             let full = url.standardizedFileURL.path

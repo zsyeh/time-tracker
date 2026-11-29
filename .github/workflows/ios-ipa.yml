@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag / version suffix for the IPA filename"
         required: false
-        default: "v1.0.11"
+        default: "v1.0.12"
   push:
     branches:
       - "feat/ios-native-app"

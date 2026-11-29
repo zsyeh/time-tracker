@@ -166,18 +166,6 @@ public struct TimerTodayView: View {
                     }
                 }
                 Spacer()
-                if let room = ov.privateDisplay?.studyRoomCode, !room.isEmpty {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text("自习室")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(room)
-                            .font(.headline.monospaced())
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-                }
             }
         }
     }

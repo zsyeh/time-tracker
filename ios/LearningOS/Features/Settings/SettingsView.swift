@@ -13,11 +13,12 @@ public struct SettingsView: View {
     @State private var encryption: DataEncryptionResponse?
     @State private var runtimeSettings: RuntimeSettingsResponse?
 
+    @State private var totalLocalCacheBytes: Int64 = 0
     @State private var mediaCacheMB: Double = 0
     @State private var draftCacheMB: Double = 0
     @State private var cachedQuestionCount: Int = 0
-    @State private var maxMediaBudgetMB: Int = 500
     @State private var statusMessage: String?
+    @State private var errorMessage: String?
     @State private var exportedFileURL: URL?
     @State private var showCloudFolderPicker: Bool = false
     @State private var iCloudSync = iCloudSyncStatusStore.shared
@@ -35,6 +36,14 @@ public struct SettingsView: View {
 
     public var body: some View {
         Form {
+            if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .font(.footnote)
+                }
+            }
+
             if let statusMessage {
                 Section {
                     Label(statusMessage, systemImage: "checkmark.circle.fill")
@@ -63,26 +72,26 @@ public struct SettingsView: View {
                 ShareLinkSheet(activityItems: [url])
             }
         }
-        .fileImporter(
-            isPresented: $showCloudFolderPicker,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let folder = urls.first {
-                    Task {
-                        do {
-                            try await iCloudSync.bindFolder(url: folder)
-                            statusMessage = "已绑定 iCloud Drive 目录：\(folder.lastPathComponent)"
-                        } catch {
-                            statusMessage = "绑定目录失败：\(error.localizedDescription)"
-                        }
+        .sheet(isPresented: $showCloudFolderPicker) {
+            FolderPickerSheet { folder in
+                showCloudFolderPicker = false
+                errorMessage = nil
+                statusMessage = "正在绑定目录「\(folder.lastPathComponent)」…"
+                Task {
+                    do {
+                        try await iCloudSync.bindFolder(url: folder)
+                        errorMessage = nil
+                        statusMessage = "已绑定 iCloud Drive 目录：\(folder.lastPathComponent)"
+                        await refreshCacheStats()
+                    } catch {
+                        statusMessage = nil
+                        errorMessage = "绑定目录失败：\(error.localizedDescription)"
                     }
                 }
-            case .failure(let err):
-                statusMessage = "选择目录失败：\(err.localizedDescription)"
+            } onCancel: {
+                showCloudFolderPicker = false
             }
+            .ignoresSafeArea()
         }
     }
 
@@ -108,8 +117,18 @@ public struct SettingsView: View {
             Button {
                 showCloudFolderPicker = true
             } label: {
-                Label("选择 / 更换 iCloud Drive 同步目录", systemImage: "icloud.and.arrow.up")
+                HStack {
+                    Label(
+                        iCloudSync.isBindingFolder ? "正在绑定所选目录…" : "选择 / 更换 iCloud Drive 同步目录",
+                        systemImage: "icloud.and.arrow.up"
+                    )
+                    Spacer()
+                    if iCloudSync.isBindingFolder {
+                        ProgressView().controlSize(.small)
+                    }
+                }
             }
+            .disabled(iCloudSync.isBindingFolder)
 
             Button {
                 Task {
@@ -125,7 +144,7 @@ public struct SettingsView: View {
                     }
                 }
             }
-            .disabled(iCloudSync.isSyncing || !iCloudSync.isSyncEnabled)
+            .disabled(iCloudSync.isSyncing || iCloudSync.isBindingFolder || !iCloudSync.isSyncEnabled)
 
             if case .userBoundFolder = iCloudSync.mode {
                 Button("解绑自定义 iCloud Drive 目录", role: .destructive) {
@@ -133,7 +152,11 @@ public struct SettingsView: View {
                 }
             }
 
-            if let note = iCloudSync.lastSyncNote {
+            if let err = iCloudSync.lastSyncError {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if let note = iCloudSync.lastSyncNote {
                 Text(note)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -270,47 +293,32 @@ public struct SettingsView: View {
     }
 
     private var offlineAndDraftCacheSection: some View {
-        Section("离线缓存、Apple Pencil 草稿与同步队列") {
-            LabeledContent("已缓存打开过的题目", value: "\(cachedQuestionCount) 题")
-            LabeledContent("题图按需磁盘缓存", value: String(format: "%.1f MB", mediaCacheMB))
-            LabeledContent("本地 Apple Pencil 手写草稿", value: String(format: "%.1f MB", draftCacheMB))
-            LabeledContent("待同步离线操作", value: "\(OfflineSyncEngine.shared.pendingCount) 条")
+        Section("本地缓存管理与离线队列") {
+            NavigationLink {
+                LocalCacheManagementView()
+                    .onDisappear {
+                        Task { await refreshCacheStats() }
+                    }
+            } label: {
+                HStack {
+                    Label("本地缓存与存储管理", systemImage: "internaldrive")
+                    Spacer()
+                    Text(LocalCacheManagementView.formatBytes(totalLocalCacheBytes))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
 
-            Picker("题图磁盘缓存上限", selection: $maxMediaBudgetMB) {
-                Text("200 MB").tag(200)
-                Text("500 MB").tag(500)
-                Text("1 GB").tag(1024)
-                Text("2 GB").tag(2048)
-            }
-            .onChange(of: maxMediaBudgetMB) { _, newVal in
-                Task { await MediaDiskCache.shared.setMaxMegabytes(newVal) }
-            }
+            LabeledContent("已缓存题目 / 题图", value: "\(cachedQuestionCount) 题 · \(String(format: "%.1f MB", mediaCacheMB))")
+            LabeledContent("本地 Apple Pencil 草稿", value: String(format: "%.1f MB", draftCacheMB))
+            LabeledContent("待同步离线操作", value: "\(OfflineSyncEngine.shared.pendingCount) 条")
 
             if OfflineSyncEngine.shared.pendingCount > 0 || OfflineSyncEngine.shared.conflictCount > 0 {
                 Button("立即同步离线队列") {
-                    Task { await OfflineSyncEngine.shared.flushOutbox() }
-                }
-                ForEach(OfflineSyncEngine.shared.pendingMutations) { m in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(m.summary).font(.subheadline)
-                            Text("\(m.status) · \(m.lastError ?? m.path)").font(.caption2).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("重传") { Task { await OfflineSyncEngine.shared.retryMutation(id: m.id) } }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                        Button("丢弃", role: .destructive) { Task { await OfflineSyncEngine.shared.discardMutation(id: m.id) } }
-                            .buttonStyle(.bordered).controlSize(.mini)
+                    Task {
+                        await OfflineSyncEngine.shared.flushOutbox()
+                        await refreshCacheStats()
                     }
-                }
-            }
-
-            Button("清理题图与接口缓存（保留 Apple Pencil 草稿）", role: .destructive) {
-                Task {
-                    await MediaDiskCache.shared.clearAll()
-                    await SQLiteStore.shared.clearAPICache(scopePrefix: APIClient.shared.cacheScopePrefix)
-                    await refreshCacheStats()
-                    statusMessage = "已清理题图与接口缓存，本地手写草稿完好保留。"
                 }
             }
         }
@@ -438,7 +446,6 @@ public struct SettingsView: View {
             if let vals = runtimeSettings?.values {
                 LabeledContent("考试日期", value: vals["exam_date"] ?? "--")
                 LabeledContent("倒计时标题", value: vals["countdown_label"] ?? "--")
-                LabeledContent("自习室口令", value: vals["study_room_code"] ?? "--")
             }
         }
     }
@@ -447,7 +454,6 @@ public struct SettingsView: View {
 
     private func loadAll() async {
         await refreshCacheStats()
-        maxMediaBudgetMB = await MediaDiskCache.shared.currentMaxMegabytes()
         if let devResp = try? await APIClient.shared.request([String: [MobileDeviceSession]].self, path: "/api/mobile/auth/sessions/") {
             deviceSessions = devResp["results"] ?? []
         }
@@ -462,8 +468,11 @@ public struct SettingsView: View {
     private func refreshCacheStats() async {
         let mediaBytes = await MediaDiskCache.shared.diskUsageBytes()
         let draftBytes = await PencilDraftStore.shared.totalDraftBytes()
+        let dbBytes = await SQLiteStore.shared.databaseFileBytes()
+        let tempBytes = await LocalCacheManagementView.computeSystemTempAndURLCacheBytes()
         mediaCacheMB = Double(mediaBytes) / (1024 * 1024)
         draftCacheMB = Double(draftBytes) / (1024 * 1024)
+        totalLocalCacheBytes = mediaBytes + draftBytes + dbBytes + tempBytes
         cachedQuestionCount = await SQLiteStore.shared.cachedQuestionCount(scopePrefix: APIClient.shared.cacheScopePrefix)
     }
 
@@ -562,4 +571,52 @@ public struct ShareLinkSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
     }
     public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Native UIKit folder picker (`UIDocumentPickerViewController`) replacing SwiftUI `.fileImporter`,
+/// eliminating the iPadOS 18+/26 bug where tapping "Open" on an iCloud Drive folder hangs or drops callbacks.
+public struct FolderPickerSheet: UIViewControllerRepresentable {
+    public let onPick: (URL) -> Void
+    public let onCancel: () -> Void
+
+    public init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void = {}) {
+        self.onPick = onPick
+        self.onCancel = onCancel
+    }
+
+    public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    public func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    public final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        let onCancel: () -> Void
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
+            onPick(url)
+        }
+
+        public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
+    }
 }

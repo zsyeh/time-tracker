@@ -135,6 +135,7 @@ public struct FullscreenQuestionReaderView: View {
                             minimumZoomMultiplier: 0.4,
                             bottomContentInset: 48,
                             allowDrawing: true,
+                            isActiveSurface: !showAnswer,
                             infiniteVerticalWriting: true,
                             writingPaperStyle: pencilController.paperStyle,
                             onZoomMultiplierChanged: { newMult in
@@ -168,6 +169,7 @@ public struct FullscreenQuestionReaderView: View {
                                 externalZoomMultiplier: zoomScale,
                                 bottomContentInset: 48,
                                 allowDrawing: false,
+                                isActiveSurface: false,
                                 onOverlayChanged: { _ in }
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)

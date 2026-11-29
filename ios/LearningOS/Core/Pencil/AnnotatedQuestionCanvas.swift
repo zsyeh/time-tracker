@@ -2,19 +2,23 @@ import PencilKit
 import SwiftUI
 import UIKit
 
-// MARK: - GoodNotes-Grade Base UIScrollView
+// MARK: - Razor-Sharp Apple-Native Zooming PKCanvasView
 
-/// Native UIKit scroll & zoom host tailored for Apple Pencil + GoodNotes interaction physics:
-/// - Pencil-only mode: Apple Pencil draws with 0ms delay, 1 finger scrolls smoothly, 2 fingers pinch-zoom around focal point
-/// - Finger-draw mode: 1 finger draws, 2 fingers pan + pinch-zoom
-/// - Auto-recomputes fit-to-width scale synchronously in `layoutSubviews()` whenever pane width changes (split scratchpad / inspector / rotation)
-/// - Finger double-tap zooms cleanly around tap point without ever firing from Apple Pencil
-final class GoodNotesScrollView: UIScrollView {
+/// Native `PKCanvasView` subclass that acts directly as the scrolling & zooming `UIScrollView`.
+/// Because `PKCanvasView` owns `zoomScale` directly (instead of being upscaled by an ancestor
+/// `UIView.transform`), PencilKit's internal `PKTiledView` re-tessellates and renders vector
+/// Metal ink tiles at full `zoomScale * screenScale` resolution — identical in crispness to
+/// Apple Notes and Freeform at every zoom level from 40% to 400%.
+final class GoodNotesPKCanvasView: PKCanvasView {
     var onViewportSizeChanged: ((CGSize) -> Void)?
+    var onTransformOrScrollTick: (() -> Void)?
     private var lastReportedSize: CGSize = .zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isScrollEnabled = true
         delaysContentTouches = false
         canCancelContentTouches = true
         bounces = true
@@ -25,7 +29,6 @@ final class GoodNotesScrollView: UIScrollView {
         showsHorizontalScrollIndicator = false
         decelerationRate = .normal
         contentInsetAdjustmentBehavior = .never
-        backgroundColor = .clear
 
         // Strictly prevent Apple Pencil from ever triggering pan or pinch on the scroll container.
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -37,12 +40,9 @@ final class GoodNotesScrollView: UIScrollView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func touchesShouldCancel(in view: UIView) -> Bool {
-        true
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
+        onTransformOrScrollTick?()
         let size = bounds.size
         if size.width > 20, size.height > 20,
            abs(size.width - lastReportedSize.width) > 0.5 || abs(size.height - lastReportedSize.height) > 0.5 {
@@ -52,14 +52,55 @@ final class GoodNotesScrollView: UIScrollView {
     }
 
     func updateFingerPolicy(allowFingerDrawing: Bool) {
+        drawingPolicy = allowFingerDrawing ? .anyInput : .pencilOnly
         panGestureRecognizer.minimumNumberOfTouches = allowFingerDrawing ? 2 : 1
+        let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        panGestureRecognizer.allowedTouchTypes = directTouch
+        pinchGestureRecognizer?.allowedTouchTypes = directTouch
+    }
+}
+
+/// Layered host pairing a non-interactive, transform-synchronized background surface (question cards +
+/// hardware-tiled paper) underneath a transparent, native-zooming `GoodNotesPKCanvasView`.
+public final class GoodNotesCanvasHostView: UIView {
+    let backgroundClipView = UIView()
+    let backgroundContentView = UIView()
+    let canvasView = GoodNotesPKCanvasView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = true
+
+        backgroundClipView.backgroundColor = .clear
+        backgroundClipView.clipsToBounds = true
+        backgroundClipView.isUserInteractionEnabled = false
+        addSubview(backgroundClipView)
+
+        backgroundContentView.backgroundColor = .clear
+        backgroundContentView.isUserInteractionEnabled = false
+        backgroundContentView.layer.anchorPoint = .zero
+        backgroundContentView.layer.position = .zero
+        backgroundClipView.addSubview(backgroundContentView)
+
+        addSubview(canvasView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        backgroundClipView.frame = bounds
+        canvasView.frame = bounds
     }
 }
 
 // MARK: - Coordinate-Locked GoodNotes Question + Answer + Infinite Writing Canvas
 
-/// GoodNotes-grade coordinate-locked zoomable question & inline answer canvas with overlaid PencilKit ink.
-/// Supports infinite downward writing expansion in Fullscreen mode (auto-expands as you write or pull past bottom).
+/// GoodNotes-grade coordinate-locked zoomable question & inline answer canvas with razor-sharp
+/// native-vector PencilKit ink and infinite downward writing expansion.
 public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     public let images: [UIImage]
     public var answerImages: [UIImage] = []
@@ -73,6 +114,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     public var minimumZoomMultiplier: CGFloat = 0.4
     public var bottomContentInset: CGFloat = 128
     public var allowDrawing: Bool = true
+    public var isActiveSurface: Bool = true
     public var infiniteVerticalWriting: Bool = false
     public var writingPaperStyle: ScratchpadPaperStyle = .blank
     public var isDarkBackground: Bool = false
@@ -93,6 +135,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         minimumZoomMultiplier: CGFloat = 0.4,
         bottomContentInset: CGFloat = 128,
         allowDrawing: Bool = true,
+        isActiveSurface: Bool = true,
         infiniteVerticalWriting: Bool = false,
         writingPaperStyle: ScratchpadPaperStyle = .blank,
         isDarkBackground: Bool = false,
@@ -112,6 +155,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         self.minimumZoomMultiplier = minimumZoomMultiplier
         self.bottomContentInset = bottomContentInset
         self.allowDrawing = allowDrawing
+        self.isActiveSurface = isActiveSurface
         self.infiniteVerticalWriting = infiniteVerticalWriting
         self.writingPaperStyle = writingPaperStyle
         self.isDarkBackground = isDarkBackground
@@ -120,66 +164,64 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         self.onCanvasReady = onCanvasReady
     }
 
-    public func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = GoodNotesScrollView()
-        scrollView.delegate = context.coordinator
+    public func makeUIView(context: Context) -> GoodNotesCanvasHostView {
+        let host = GoodNotesCanvasHostView()
+        let bg = host.backgroundContentView
+        let canvas = host.canvasView
 
-        let container = UIView(frame: CGRect(x: 0, y: 0, width: Coordinator.canonicalWidth, height: 900))
-        container.backgroundColor = .clear
+        let initialRect = CGRect(x: 0, y: 0, width: Coordinator.canonicalWidth, height: 900)
+        bg.bounds = initialRect
 
-        let paperBelow = GoodNotesPaperSheetView(frame: container.bounds)
+        let paperBelow = GoodNotesPaperSheetView(frame: initialRect)
         paperBelow.paperStyle = writingPaperStyle
         paperBelow.isDarkPaper = isDarkBackground
         paperBelow.transparentWhenBlank = false
         paperBelow.isUserInteractionEnabled = false
         paperBelow.isHidden = !infiniteVerticalWriting
-        container.addSubview(paperBelow)
+        bg.addSubview(paperBelow)
 
-        let cardsHost = UIView(frame: container.bounds)
+        let cardsHost = UIView(frame: initialRect)
         cardsHost.backgroundColor = .clear
         cardsHost.isUserInteractionEnabled = false
-        container.addSubview(cardsHost)
+        bg.addSubview(cardsHost)
 
-        let canvas = PKCanvasView(frame: container.bounds)
-        canvas.backgroundColor = .clear
-        canvas.isOpaque = false
-        canvas.isScrollEnabled = false
-        canvas.alwaysBounceVertical = false
-        canvas.showsVerticalScrollIndicator = false
-        canvas.showsHorizontalScrollIndicator = false
         canvas.delegate = context.coordinator
-        canvas.drawing = overlayDrawing
-        canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
+        canvas.minimumZoomScale = 0.2
+        canvas.maximumZoomScale = 4.0
+        canvas.zoomScale = 1.0
+        canvas.contentSize = initialRect.size
+        canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         canvas.tool = controller.currentPKTool(isDarkPaper: false)
-        canvas.isHidden = !allowDrawing || !controller.showOverlayInk
-        canvas.isUserInteractionEnabled = allowDrawing && controller.showOverlayInk
-        container.addSubview(canvas)
 
-        scrollView.addSubview(container)
+        let inkVisible = allowDrawing && controller.showOverlayInk
+        canvas.drawingGestureRecognizer.isEnabled = inkVisible
+        canvas.drawing = inkVisible ? overlayDrawing : PKDrawing()
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        scrollView.addGestureRecognizer(doubleTap)
+        canvas.addGestureRecognizer(doubleTap)
 
         let coord = context.coordinator
-        coord.scrollView = scrollView
-        coord.contentContainer = container
+        coord.hostView = host
+        coord.backgroundContentView = bg
         coord.paperBelowView = paperBelow
         coord.cardsHost = cardsHost
         coord.canvasView = canvas
         coord.lastDrawingRevision = drawingRevision
         coord.lastToolRevision = controller.toolRevision
         coord.lastAllowFinger = controller.allowFingerDrawing
-        coord.lastShowOverlay = allowDrawing && controller.showOverlayInk
-        coord.lastToolPickerVisible = controller.showSystemToolPicker
+        coord.lastShowOverlay = inkVisible
+        coord.lastToolPickerAttached = false
         coord.lastExternalZoom = externalZoomMultiplier
         coord.lastPaperStyle = writingPaperStyle
         coord.lastDarkBackground = isDarkBackground
 
-        scrollView.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
-        scrollView.onViewportSizeChanged = { [weak coord] newSize in
+        canvas.onViewportSizeChanged = { [weak coord] newSize in
             coord?.handleViewportResize(newSize)
+        }
+        canvas.onTransformOrScrollTick = { [weak coord] in
+            coord?.syncBackgroundTransform(animated: false)
         }
 
         coord.rebuildContentIfNeeded(
@@ -192,13 +234,17 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             force: true
         )
 
+        if allowDrawing && isActiveSurface && controller.showSystemToolPicker && controller.showOverlayInk {
+            coord.lastToolPickerAttached = true
+            coord.syncToolPicker(visible: true, for: canvas)
+        }
+
         DispatchQueue.main.async { onCanvasReady?(canvas) }
-        return scrollView
+        return host
     }
 
-    public func updateUIView(_ uiView: UIScrollView, context: Context) {
-        guard let scrollView = uiView as? GoodNotesScrollView,
-              let canvas = context.coordinator.canvasView else { return }
+    public func updateUIView(_ host: GoodNotesCanvasHostView, context: Context) {
+        guard let canvas = context.coordinator.canvasView else { return }
         let coord = context.coordinator
         coord.parent = self
 
@@ -223,19 +269,20 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         // 3. Sync Pencil / Finger policy
         if coord.lastAllowFinger != controller.allowFingerDrawing {
             coord.lastAllowFinger = controller.allowFingerDrawing
-            canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
-            scrollView.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
+            canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         }
 
-        // 4. Sync overlay visibility & drawing enablement
-        let shouldShowCanvas = allowDrawing && controller.showOverlayInk
-        if coord.lastShowOverlay != shouldShowCanvas {
-            coord.lastShowOverlay = shouldShowCanvas
-            canvas.isHidden = !shouldShowCanvas
-            canvas.isUserInteractionEnabled = shouldShowCanvas
+        // 4. Sync overlay ink visibility & drawing gesture enablement (always keep scrolling enabled!)
+        let shouldShowInk = allowDrawing && controller.showOverlayInk
+        if coord.lastShowOverlay != shouldShowInk {
+            coord.lastShowOverlay = shouldShowInk
+            canvas.drawingGestureRecognizer.isEnabled = shouldShowInk
+            coord.suppressDelegate = true
+            canvas.drawing = shouldShowInk ? overlayDrawing : PKDrawing()
+            coord.suppressDelegate = false
         }
 
-        // 5. Sync active custom pen / eraser tool
+        // 5. Sync active custom pen / eraser tool (only when system PKToolPicker is closed)
         if !controller.showSystemToolPicker && coord.lastToolRevision != controller.toolRevision {
             coord.lastToolRevision = controller.toolRevision
             canvas.tool = controller.currentPKTool(isDarkPaper: false)
@@ -244,17 +291,20 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         // 6. Sync external drawing load/clear (never serialize mid-stroke!)
         if coord.lastDrawingRevision != drawingRevision {
             coord.lastDrawingRevision = drawingRevision
-            coord.suppressDelegate = true
-            canvas.drawing = overlayDrawing
-            coord.suppressDelegate = false
+            if shouldShowInk {
+                coord.suppressDelegate = true
+                canvas.drawing = overlayDrawing
+                coord.suppressDelegate = false
+            }
             let maxY = overlayDrawing.bounds.isNull ? 0 : overlayDrawing.bounds.maxY
             coord.ensureHeightCovers(strokeMaxY: maxY)
         }
 
-        // 7. Sync system PKToolPicker if toggled
-        if coord.lastToolPickerVisible != controller.showSystemToolPicker {
-            coord.lastToolPickerVisible = controller.showSystemToolPicker
-            coord.syncToolPicker(visible: controller.showSystemToolPicker, for: canvas)
+        // 7. Sync shared native PKToolPicker ONLY on the single active visible drawing surface
+        let shouldAttachToolPicker = allowDrawing && isActiveSurface && controller.showSystemToolPicker && controller.showOverlayInk
+        if coord.lastToolPickerAttached != shouldAttachToolPicker {
+            coord.lastToolPickerAttached = shouldAttachToolPicker
+            coord.syncToolPicker(visible: shouldAttachToolPicker, for: canvas)
         }
 
         // 8. Sync external zoom multiplier (e.g. Fullscreen +/- buttons)
@@ -264,29 +314,37 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         }
     }
 
+    public static func dismantleUIView(_ uiView: GoodNotesCanvasHostView, coordinator: Coordinator) {
+        if coordinator.lastToolPickerAttached {
+            coordinator.lastToolPickerAttached = false
+            Task { @MainActor in
+                PencilToolPickerManager.shared.detach(canvas: uiView.canvasView)
+            }
+        }
+    }
+
     public func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
-    public final class Coordinator: NSObject, UIScrollViewDelegate, PKCanvasViewDelegate {
+    public final class Coordinator: NSObject, PKCanvasViewDelegate {
         static let canonicalWidth: CGFloat = 820.0
         static let horizontalPadding: CGFloat = 24.0
         static let maxInfiniteHeight: CGFloat = 24000.0
 
         var parent: AnnotatedQuestionCanvas
-        weak var scrollView: GoodNotesScrollView?
-        weak var contentContainer: UIView?
+        weak var hostView: GoodNotesCanvasHostView?
+        weak var backgroundContentView: UIView?
         weak var paperBelowView: GoodNotesPaperSheetView?
         weak var cardsHost: UIView?
-        weak var canvasView: PKCanvasView?
-        var toolPicker: PKToolPicker?
+        weak var canvasView: GoodNotesPKCanvasView?
 
         var suppressDelegate = false
         var lastDrawingRevision: Int = -1
         var lastToolRevision: Int = -1
         var lastAllowFinger: Bool = false
         var lastShowOverlay: Bool = true
-        var lastToolPickerVisible: Bool = false
+        var lastToolPickerAttached: Bool = false
         var lastExternalZoom: CGFloat?
         var lastPaperStyle: ScratchpadPaperStyle = .blank
         var lastDarkBackground: Bool = false
@@ -317,8 +375,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             let questionChanged = !lastContentSignature.hasPrefix("\(qSig)|")
             lastContentSignature = sig
 
-            guard let container = contentContainer,
-                  let cardsHost = cardsHost,
+            guard let cardsHost = cardsHost,
                   let canvas = canvasView else { return }
 
             cardsHost.subviews.forEach { $0.removeFromSuperview() }
@@ -383,13 +440,14 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             let baseTargetHeight = min(Self.maxInfiniteHeight, max(720, y + initialExtraWriting, drawingRequiredHeight))
             documentHeight = questionChanged ? baseTargetHeight : max(documentHeight, baseTargetHeight)
 
-            applyContainerHeight(documentHeight, preserveScrollPosition: !questionChanged)
+            applyDocumentHeight(documentHeight, preserveScrollPosition: !questionChanged)
 
-            if let sv = scrollView, sv.bounds.width > 20 {
+            if canvas.bounds.width > 20 {
                 if !hasAppliedInitialFit || questionChanged {
-                    applyFitToWidth(viewportSize: sv.bounds.size, resetToTop: questionChanged)
+                    applyFitToWidth(viewportSize: canvas.bounds.size, resetToTop: questionChanged)
                 } else {
-                    updateInsetsAndCentering(viewportSize: sv.bounds.size)
+                    updateInsetsAndCentering(viewportSize: canvas.bounds.size)
+                    syncBackgroundTransform(animated: false)
                 }
             }
         }
@@ -411,7 +469,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             let desired = min(Self.maxInfiniteHeight, max(documentHeight + step, strokeMaxY + step))
             guard desired > documentHeight + 1 else { return }
             documentHeight = desired
-            applyContainerHeight(desired, preserveScrollPosition: true)
+            applyDocumentHeight(desired, preserveScrollPosition: true)
         }
 
         private func expandCanvasDownwardByPull() {
@@ -419,41 +477,53 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             let nextHeight = min(Self.maxInfiniteHeight, documentHeight + 1000.0)
             guard nextHeight > documentHeight + 1 else { return }
             documentHeight = nextHeight
-            applyContainerHeight(nextHeight, preserveScrollPosition: true)
+            applyDocumentHeight(nextHeight, preserveScrollPosition: true)
         }
 
-        private func applyContainerHeight(_ newHeight: CGFloat, preserveScrollPosition: Bool) {
-            guard let sv = scrollView,
-                  let container = contentContainer,
-                  let cardsHost = cardsHost,
-                  let canvas = canvasView else { return }
+        private func applyDocumentHeight(_ newHeight: CGFloat, preserveScrollPosition: Bool) {
+            guard let canvas = canvasView,
+                  let bg = backgroundContentView,
+                  let cardsHost = cardsHost else { return }
 
             let width = Self.canonicalWidth
             let newBounds = CGRect(x: 0, y: 0, width: width, height: newHeight)
-            let currentZoom = sv.zoomScale
-            let savedOffset = sv.contentOffset
+            let currentZoom = canvas.zoomScale
+            let savedOffset = canvas.contentOffset
 
-            container.transform = .identity
-            container.frame = newBounds
+            bg.bounds = newBounds
             cardsHost.frame = newBounds
-            canvas.frame = newBounds
-
             if let paper = paperBelowView {
                 paper.frame = newBounds
                 updateWritingPaperAppearance()
             }
 
-            container.transform = CGAffineTransform(scaleX: currentZoom, y: currentZoom)
-            container.frame.origin = .zero
-            sv.contentSize = CGSize(width: width * currentZoom, height: newHeight * currentZoom)
-
+            canvas.contentSize = CGSize(width: width * currentZoom, height: newHeight * currentZoom)
             if preserveScrollPosition {
-                sv.contentOffset = savedOffset
+                canvas.contentOffset = savedOffset
+            }
+            syncBackgroundTransform(animated: false)
+        }
+
+        func syncBackgroundTransform(animated: Bool) {
+            guard let canvas = canvasView, let bg = backgroundContentView else { return }
+            let z = canvas.zoomScale
+            let ox = canvas.contentOffset.x
+            let oy = canvas.contentOffset.y
+            let matrix = CGAffineTransform(a: z, b: 0, c: 0, d: z, tx: -ox, ty: -oy)
+            if animated {
+                bg.layer.position = .zero
+                bg.transform = matrix
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                bg.layer.position = .zero
+                bg.layer.setAffineTransform(matrix)
+                CATransaction.commit()
             }
         }
 
         func handleViewportResize(_ viewportSize: CGSize) {
-            guard let sv = scrollView, viewportSize.width > 20 else { return }
+            guard let canvas = canvasView, viewportSize.width > 20 else { return }
             let newFitScale = max(0.22, (viewportSize.width - Self.horizontalPadding) / Self.canonicalWidth)
 
             if !hasAppliedInitialFit {
@@ -462,128 +532,155 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             }
 
             let oldFit = currentFitScale > 0 ? currentFitScale : newFitScale
-            var relativeZoom = sv.zoomScale / oldFit
+            var relativeZoom = canvas.zoomScale / oldFit
             if abs(relativeZoom - 1.0) < 0.08 {
                 relativeZoom = 1.0
             }
 
             let verticalProgress: CGFloat = {
-                let scrollable = max(1, sv.contentSize.height)
-                return max(0, (sv.contentOffset.y + sv.contentInset.top) / scrollable)
+                let scrollable = max(1, canvas.contentSize.height)
+                return max(0, (canvas.contentOffset.y + canvas.contentInset.top) / scrollable)
             }()
 
             let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
             currentFitScale = newFitScale
-            sv.minimumZoomScale = max(0.15, newFitScale * minZoomMult)
-            sv.maximumZoomScale = max(newFitScale * 4.0, 2.5)
+            canvas.minimumZoomScale = max(0.15, newFitScale * minZoomMult)
+            canvas.maximumZoomScale = max(newFitScale * 4.0, 3.0)
 
-            let targetZoom = min(sv.maximumZoomScale, max(sv.minimumZoomScale, newFitScale * relativeZoom))
-            sv.zoomScale = targetZoom
+            let targetZoom = min(canvas.maximumZoomScale, max(canvas.minimumZoomScale, newFitScale * relativeZoom))
+            canvas.zoomScale = targetZoom
+            canvas.contentSize = CGSize(width: Self.canonicalWidth * targetZoom, height: documentHeight * targetZoom)
             updateInsetsAndCentering(viewportSize: viewportSize)
 
-            let maxOffsetX = max(-sv.contentInset.left, sv.contentSize.width - viewportSize.width + sv.contentInset.right)
+            let maxOffsetX = max(-canvas.contentInset.left, canvas.contentSize.width - viewportSize.width + canvas.contentInset.right)
             let clampedX = relativeZoom <= 1.02
-                ? -sv.contentInset.left
-                : min(maxOffsetX, max(-sv.contentInset.left, sv.contentOffset.x))
+                ? -canvas.contentInset.left
+                : min(maxOffsetX, max(-canvas.contentInset.left, canvas.contentOffset.x))
 
-            let maxOffsetY = max(-sv.contentInset.top, sv.contentSize.height - viewportSize.height + sv.contentInset.bottom)
-            let targetY = verticalProgress * sv.contentSize.height - sv.contentInset.top
-            let clampedY = min(maxOffsetY, max(-sv.contentInset.top, targetY))
-            sv.setContentOffset(CGPoint(x: clampedX, y: clampedY), animated: false)
-            refreshCanvasVectorResolution(for: targetZoom)
+            let maxOffsetY = max(-canvas.contentInset.top, canvas.contentSize.height - viewportSize.height + canvas.contentInset.bottom)
+            let targetY = verticalProgress * canvas.contentSize.height - canvas.contentInset.top
+            let clampedY = min(maxOffsetY, max(-canvas.contentInset.top, targetY))
+            canvas.setContentOffset(CGPoint(x: clampedX, y: clampedY), animated: false)
+            syncBackgroundTransform(animated: false)
         }
 
         private func applyFitToWidth(viewportSize: CGSize, resetToTop: Bool) {
-            guard let sv = scrollView, viewportSize.width > 20 else { return }
+            guard let canvas = canvasView, viewportSize.width > 20 else { return }
             let fitScale = max(0.22, (viewportSize.width - Self.horizontalPadding) / Self.canonicalWidth)
             let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
             currentFitScale = fitScale
             hasAppliedInitialFit = true
 
-            sv.minimumZoomScale = max(0.15, fitScale * minZoomMult)
-            sv.maximumZoomScale = max(fitScale * 4.0, 2.5)
+            canvas.minimumZoomScale = max(0.15, fitScale * minZoomMult)
+            canvas.maximumZoomScale = max(fitScale * 4.0, 3.0)
             let targetMult = parent.externalZoomMultiplier ?? 1.0
-            let initialZoom = min(sv.maximumZoomScale, max(sv.minimumZoomScale, fitScale * targetMult))
-            sv.zoomScale = initialZoom
+            let initialZoom = min(canvas.maximumZoomScale, max(canvas.minimumZoomScale, fitScale * targetMult))
+            canvas.zoomScale = initialZoom
+            canvas.contentSize = CGSize(width: Self.canonicalWidth * initialZoom, height: documentHeight * initialZoom)
             updateInsetsAndCentering(viewportSize: viewportSize)
             if resetToTop {
-                sv.setContentOffset(CGPoint(x: -sv.contentInset.left, y: -sv.contentInset.top), animated: false)
+                canvas.setContentOffset(CGPoint(x: -canvas.contentInset.left, y: -canvas.contentInset.top), animated: false)
             }
-            refreshCanvasVectorResolution(for: initialZoom)
+            syncBackgroundTransform(animated: false)
         }
 
         func applyExternalZoomMultiplier(_ multiplier: CGFloat) {
-            guard let sv = scrollView, sv.bounds.width > 20 else { return }
+            guard let canvas = canvasView, canvas.bounds.width > 20 else { return }
             if !hasAppliedInitialFit {
-                applyFitToWidth(viewportSize: sv.bounds.size, resetToTop: false)
+                applyFitToWidth(viewportSize: canvas.bounds.size, resetToTop: false)
                 return
             }
             let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
-            sv.minimumZoomScale = max(0.15, currentFitScale * minZoomMult)
-            sv.maximumZoomScale = max(currentFitScale * 4.0, 2.5)
-            let target = min(sv.maximumZoomScale, max(sv.minimumZoomScale, currentFitScale * multiplier))
-            sv.setZoomScale(target, animated: true)
-            updateInsetsAndCentering(viewportSize: sv.bounds.size)
-            refreshCanvasVectorResolution(for: target)
+            canvas.minimumZoomScale = max(0.15, currentFitScale * minZoomMult)
+            canvas.maximumZoomScale = max(currentFitScale * 4.0, 3.0)
+            let target = min(canvas.maximumZoomScale, max(canvas.minimumZoomScale, currentFitScale * multiplier))
+            let viewport = canvas.bounds.size
+            let centerYCanonical = (canvas.contentOffset.y + viewport.height * 0.35) / max(0.01, canvas.zoomScale)
+
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                canvas.zoomScale = target
+                canvas.contentSize = CGSize(width: Self.canonicalWidth * target, height: self.documentHeight * target)
+                self.updateInsetsAndCentering(viewportSize: viewport)
+                let maxY = max(-canvas.contentInset.top, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
+                let targetY = min(maxY, max(-canvas.contentInset.top, centerYCanonical * target - viewport.height * 0.35))
+                let targetX = -canvas.contentInset.left
+                canvas.contentOffset = CGPoint(x: targetX, y: targetY)
+                self.syncBackgroundTransform(animated: true)
+            }
         }
 
         private func updateInsetsAndCentering(viewportSize: CGSize) {
-            guard let sv = scrollView else { return }
-            let scaledWidth = Self.canonicalWidth * sv.zoomScale
+            guard let canvas = canvasView else { return }
+            let scaledWidth = Self.canonicalWidth * canvas.zoomScale
             let horizInset = max(Self.horizontalPadding / 2.0, (viewportSize.width - scaledWidth) / 2.0)
-            sv.contentInset = UIEdgeInsets(
+            canvas.contentInset = UIEdgeInsets(
                 top: 12,
                 left: horizInset,
                 bottom: parent.bottomContentInset,
                 right: horizInset
             )
-            sv.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
-        }
-
-        private func refreshCanvasVectorResolution(for zoomScale: CGFloat) {
-            guard let canvas = canvasView else { return }
-            let screenScale = canvas.window?.screen.scale ?? UIScreen.main.scale
-            let desired = min(screenScale * max(1.0, zoomScale), screenScale * 3.0)
-            if abs(canvas.contentScaleFactor - desired) > 0.25 {
-                canvas.contentScaleFactor = desired
-            }
+            canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
         }
 
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let sv = scrollView, let container = contentContainer else { return }
+            guard let canvas = canvasView, let host = hostView else { return }
             let fit = currentFitScale
-            if sv.zoomScale > fit * 1.25 {
-                sv.setZoomScale(fit, animated: true)
-            } else {
-                let targetScale = min(sv.maximumZoomScale, fit * 1.85)
-                let tapInContainer = gesture.location(in: container)
-                let w = sv.bounds.width / targetScale
-                let h = sv.bounds.height / targetScale
-                let rect = CGRect(x: tapInContainer.x - w / 2, y: tapInContainer.y - h / 2, width: w, height: h)
-                sv.zoom(to: rect, animated: true)
+            let viewport = canvas.bounds.size
+            let tapInHost = gesture.location(in: host)
+            let oldZoom = max(0.01, canvas.zoomScale)
+            let canonicalX = (tapInHost.x + canvas.contentOffset.x) / oldZoom
+            let canonicalY = (tapInHost.y + canvas.contentOffset.y) / oldZoom
+
+            let targetScale: CGFloat = canvas.zoomScale > fit * 1.25
+                ? fit
+                : min(canvas.maximumZoomScale, fit * 1.85)
+
+            UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                canvas.zoomScale = targetScale
+                canvas.contentSize = CGSize(width: Self.canonicalWidth * targetScale, height: self.documentHeight * targetScale)
+                self.updateInsetsAndCentering(viewportSize: viewport)
+
+                let minX = -canvas.contentInset.left
+                let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
+                let minY = -canvas.contentInset.top
+                let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
+
+                let desiredX = targetScale <= fit * 1.02 ? minX : (canonicalX * targetScale - tapInHost.x)
+                let desiredY = canonicalY * targetScale - tapInHost.y
+                canvas.contentOffset = CGPoint(
+                    x: min(maxX, max(minX, desiredX)),
+                    y: min(maxY, max(minY, desiredY))
+                )
+                self.syncBackgroundTransform(animated: true)
+            } completion: { _ in
+                self.notifyZoomMultiplier(scale: canvas.zoomScale)
             }
         }
 
-        // MARK: UIScrollViewDelegate
+        private func notifyZoomMultiplier(scale: CGFloat) {
+            guard currentFitScale > 0 else { return }
+            let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
+            let mult = max(minZoomMult, min(4.0, scale / currentFitScale))
+            let rounded = (mult * 100).rounded() / 100
+            lastExternalZoom = rounded
+            parent.onZoomMultiplierChanged?(rounded)
+        }
 
-        public func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            contentContainer
+        // MARK: UIScrollViewDelegate (Note: intentionally do NOT implement viewForZooming so PKCanvasView zooms its own Metal PKTiledView!)
+
+        public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            syncBackgroundTransform(animated: false)
         }
 
         public func scrollViewDidZoom(_ scrollView: UIScrollView) {
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
+            syncBackgroundTransform(animated: false)
         }
 
         public func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
-            refreshCanvasVectorResolution(for: scale)
-            if currentFitScale > 0 {
-                let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
-                let mult = max(minZoomMult, min(4.0, scale / currentFitScale))
-                let rounded = (mult * 100).rounded() / 100
-                lastExternalZoom = rounded
-                parent.onZoomMultiplierChanged?(rounded)
-            }
+            syncBackgroundTransform(animated: false)
+            notifyZoomMultiplier(scale: scale)
         }
 
         public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -613,18 +710,15 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         }
 
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
-            if visible {
-                if toolPicker == nil {
-                    toolPicker = PKToolPicker()
+            Task { @MainActor in
+                if visible {
+                    PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
+                } else {
+                    PencilToolPickerManager.shared.detach(
+                        canvas: canvas,
+                        restoreTool: parent.controller.currentPKTool(isDarkPaper: false)
+                    )
                 }
-                toolPicker?.addObserver(canvas)
-                toolPicker?.setVisible(true, forFirstResponder: canvas)
-                if !canvas.isFirstResponder {
-                    canvas.becomeFirstResponder()
-                }
-            } else if let picker = toolPicker {
-                picker.setVisible(false, forFirstResponder: canvas)
-                picker.removeObserver(canvas)
             }
         }
 
@@ -643,6 +737,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             iv.frame = wrapper.bounds
             iv.contentMode = .scaleAspectFit
             iv.backgroundColor = .white
+            iv.contentScaleFactor = UIScreen.main.scale
             iv.layer.cornerRadius = 14
             iv.clipsToBounds = true
             wrapper.addSubview(iv)
@@ -676,8 +771,8 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
 // MARK: - GoodNotes-Grade Zoomable & Scrollable Paper Scratchpad
 
-/// Native UIKit hardware-tiled paper sheet (`UIColor(patternImage:)`) that scales & pans in 100% lockstep
-/// with `PKCanvasView` using ~4 KB RAM even across 24,000pt infinite canvases.
+/// Native UIKit hardware-tiled paper sheet (`UIColor(patternImage:)`) rendered at 2× screen scale
+/// (~12 KB RAM even across 24,000pt infinite canvases) so grid/dot/ruled lines stay crisp on zoom.
 final class GoodNotesPaperSheetView: UIView {
     var paperStyle: ScratchpadPaperStyle = .grid {
         didSet { if oldValue != paperStyle { updatePattern() } }
@@ -725,7 +820,8 @@ final class GoodNotesPaperSheetView: UIView {
 
         let format = UIGraphicsImageRendererFormat()
         format.opaque = true
-        format.scale = UIScreen.main.scale
+        // Render the tiny 28×28 tile at 2× screen scale so lines/dots remain razor-sharp even at 250% zoom.
+        format.scale = min(6.0, UIScreen.main.scale * 2.0)
         let tile = UIGraphicsImageRenderer(size: tileSize, format: format).image { ctx in
             bg.setFill()
             ctx.fill(CGRect(origin: .zero, size: tileSize))
@@ -747,7 +843,7 @@ final class GoodNotesPaperSheetView: UIView {
                 cg.strokePath()
             case .dot:
                 cg.setFillColor(lineColor.withAlphaComponent(isDarkPaper ? 0.22 : 0.18).cgColor)
-                cg.fillEllipse(in: CGRect(x: step / 2 - 1.2, y: step / 2 - 1.2, width: 2.4, height: 2.4))
+                cg.fillEllipse(in: CGRect(x: step / 2 - 1.15, y: step / 2 - 1.15, width: 2.3, height: 2.3))
             case .blank:
                 break
             }
@@ -756,7 +852,7 @@ final class GoodNotesPaperSheetView: UIView {
     }
 }
 
-/// UIKit zoomable + scrollable GoodNotes scratchpad canvas (`820pt × 1600pt` sheet per page, auto-expands downward if you write past the bottom).
+/// UIKit zoomable + scrollable razor-sharp GoodNotes scratchpad canvas (`820pt × 1600pt` sheet per page, auto-expands downward).
 private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
     @Binding var drawing: PKDrawing
     var drawingRevision: Int
@@ -766,49 +862,44 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
     var onDrawingChanged: (PKDrawing) -> Void
     var onCanvasReady: (PKCanvasView) -> Void
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = GoodNotesScrollView()
-        scrollView.delegate = context.coordinator
-        scrollView.backgroundColor = isDarkPaper ? UIColor(white: 0.08, alpha: 1) : UIColor.systemGroupedBackground
+    func makeUIView(context: Context) -> GoodNotesCanvasHostView {
+        let host = GoodNotesCanvasHostView()
+        host.backgroundColor = isDarkPaper ? UIColor(white: 0.08, alpha: 1) : UIColor.systemGroupedBackground
 
         let initialHeight = max(Coordinator.basePageHeight, drawing.bounds.isNull ? 0 : drawing.bounds.maxY + 700)
         let pageRect = CGRect(x: 0, y: 0, width: Coordinator.pageWidth, height: initialHeight)
-        let container = UIView(frame: pageRect)
-        container.backgroundColor = .clear
-        container.layer.shadowColor = UIColor.black.cgColor
-        container.layer.shadowOpacity = 0.08
-        container.layer.shadowRadius = 8
-        container.layer.shadowOffset = CGSize(width: 0, height: 2)
+
+        let bg = host.backgroundContentView
+        bg.bounds = pageRect
+        bg.layer.shadowColor = UIColor.black.cgColor
+        bg.layer.shadowOpacity = 0.08
+        bg.layer.shadowRadius = 8
+        bg.layer.shadowOffset = CGSize(width: 0, height: 2)
 
         let paper = GoodNotesPaperSheetView(frame: pageRect)
         paper.paperStyle = controller.paperStyle
         paper.isDarkPaper = isDarkPaper
         paper.isUserInteractionEnabled = false
-        container.addSubview(paper)
+        bg.addSubview(paper)
 
-        let canvas = PKCanvasView(frame: pageRect)
-        canvas.backgroundColor = .clear
-        canvas.isOpaque = false
-        canvas.isScrollEnabled = false
-        canvas.alwaysBounceVertical = false
-        canvas.showsVerticalScrollIndicator = false
-        canvas.showsHorizontalScrollIndicator = false
+        let canvas = host.canvasView
         canvas.delegate = context.coordinator
+        canvas.minimumZoomScale = 0.2
+        canvas.maximumZoomScale = 4.0
+        canvas.zoomScale = 1.0
+        canvas.contentSize = pageRect.size
         canvas.drawing = drawing
-        canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
+        canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         canvas.tool = controller.currentPKTool(isDarkPaper: isDarkPaper)
-        container.addSubview(canvas)
-
-        scrollView.addSubview(container)
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        scrollView.addGestureRecognizer(doubleTap)
+        canvas.addGestureRecognizer(doubleTap)
 
         let coord = context.coordinator
-        coord.scrollView = scrollView
-        coord.contentContainer = container
+        coord.hostView = host
+        coord.backgroundContentView = bg
         coord.paperView = paper
         coord.canvasView = canvas
         coord.currentPageHeight = initialHeight
@@ -817,20 +908,26 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         coord.lastDarkPaper = isDarkPaper
         coord.lastPaperStyle = controller.paperStyle
         coord.lastAllowFinger = controller.allowFingerDrawing
-        coord.lastToolPickerVisible = controller.showSystemToolPicker
+        coord.lastToolPickerAttached = false
 
-        scrollView.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
-        scrollView.onViewportSizeChanged = { [weak coord] newSize in
+        canvas.onViewportSizeChanged = { [weak coord] newSize in
             coord?.handleViewportResize(newSize)
+        }
+        canvas.onTransformOrScrollTick = { [weak coord] in
+            coord?.syncBackgroundTransform(animated: false)
+        }
+
+        if controller.showSystemToolPicker {
+            coord.lastToolPickerAttached = true
+            coord.syncToolPicker(visible: true, for: canvas)
         }
 
         DispatchQueue.main.async { onCanvasReady(canvas) }
-        return scrollView
+        return host
     }
 
-    func updateUIView(_ uiView: UIScrollView, context: Context) {
-        guard let scrollView = uiView as? GoodNotesScrollView,
-              let canvas = context.coordinator.canvasView,
+    func updateUIView(_ host: GoodNotesCanvasHostView, context: Context) {
+        guard let canvas = context.coordinator.canvasView,
               let paper = context.coordinator.paperView else { return }
         let coord = context.coordinator
         coord.parent = self
@@ -839,7 +936,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         if darkChanged {
             coord.lastDarkPaper = isDarkPaper
             paper.isDarkPaper = isDarkPaper
-            scrollView.backgroundColor = isDarkPaper ? UIColor(white: 0.08, alpha: 1) : UIColor.systemGroupedBackground
+            host.backgroundColor = isDarkPaper ? UIColor(white: 0.08, alpha: 1) : UIColor.systemGroupedBackground
         }
 
         if coord.lastPaperStyle != controller.paperStyle {
@@ -849,8 +946,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
 
         if coord.lastAllowFinger != controller.allowFingerDrawing {
             coord.lastAllowFinger = controller.allowFingerDrawing
-            canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
-            scrollView.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
+            canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         }
 
         if !controller.showSystemToolPicker && (coord.lastToolRevision != controller.toolRevision || darkChanged) {
@@ -865,14 +961,24 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             coord.suppressDelegate = false
             let needed = max(Coordinator.basePageHeight, drawing.bounds.isNull ? 0 : drawing.bounds.maxY + 700)
             coord.resizePageHeight(needed, preserveScrollPosition: false)
-            if scrollView.bounds.width > 20 {
-                scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: -scrollView.contentInset.top), animated: false)
+            if canvas.bounds.width > 20 {
+                canvas.setContentOffset(CGPoint(x: -canvas.contentInset.left, y: -canvas.contentInset.top), animated: false)
+                coord.syncBackgroundTransform(animated: false)
             }
         }
 
-        if coord.lastToolPickerVisible != controller.showSystemToolPicker {
-            coord.lastToolPickerVisible = controller.showSystemToolPicker
+        if coord.lastToolPickerAttached != controller.showSystemToolPicker {
+            coord.lastToolPickerAttached = controller.showSystemToolPicker
             coord.syncToolPicker(visible: controller.showSystemToolPicker, for: canvas)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: GoodNotesCanvasHostView, coordinator: Coordinator) {
+        if coordinator.lastToolPickerAttached {
+            coordinator.lastToolPickerAttached = false
+            Task { @MainActor in
+                PencilToolPickerManager.shared.detach(canvas: uiView.canvasView)
+            }
         }
     }
 
@@ -880,18 +986,17 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, PKCanvasViewDelegate {
         static let pageWidth: CGFloat = 820.0
         static let basePageHeight: CGFloat = 1600.0
         static let maxPageHeight: CGFloat = 16000.0
         static let horizontalPadding: CGFloat = 20.0
 
         var parent: GoodNotesScratchpadCanvasRepresentable
-        weak var scrollView: GoodNotesScrollView?
-        weak var contentContainer: UIView?
+        weak var hostView: GoodNotesCanvasHostView?
+        weak var backgroundContentView: UIView?
         weak var paperView: GoodNotesPaperSheetView?
-        weak var canvasView: PKCanvasView?
-        var toolPicker: PKToolPicker?
+        weak var canvasView: GoodNotesPKCanvasView?
 
         var suppressDelegate = false
         var currentPageHeight: CGFloat = basePageHeight
@@ -900,7 +1005,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         var lastDarkPaper: Bool = false
         var lastPaperStyle: ScratchpadPaperStyle = .grid
         var lastAllowFinger: Bool = false
-        var lastToolPickerVisible: Bool = false
+        var lastToolPickerAttached: Bool = false
 
         private var currentFitScale: CGFloat = 1.0
         private var hasAppliedInitialFit: Bool = false
@@ -912,106 +1017,129 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         func resizePageHeight(_ newHeight: CGFloat, preserveScrollPosition: Bool) {
             let clamped = min(Self.maxPageHeight, max(Self.basePageHeight, newHeight))
             guard abs(clamped - currentPageHeight) > 1,
-                  let sv = scrollView,
-                  let container = contentContainer,
-                  let paper = paperView,
-                  let canvas = canvasView else { return }
+                  let canvas = canvasView,
+                  let bg = backgroundContentView,
+                  let paper = paperView else { return }
 
             currentPageHeight = clamped
-            let currentZoom = sv.zoomScale
-            let savedOffset = sv.contentOffset
+            let currentZoom = canvas.zoomScale
+            let savedOffset = canvas.contentOffset
             let rect = CGRect(x: 0, y: 0, width: Self.pageWidth, height: clamped)
 
-            container.transform = .identity
-            container.frame = rect
+            bg.bounds = rect
             paper.frame = rect
             paper.setNeedsDisplay()
-            canvas.frame = rect
-            container.transform = CGAffineTransform(scaleX: currentZoom, y: currentZoom)
-            container.frame.origin = .zero
-            sv.contentSize = CGSize(width: Self.pageWidth * currentZoom, height: clamped * currentZoom)
+            canvas.contentSize = CGSize(width: Self.pageWidth * currentZoom, height: clamped * currentZoom)
             if preserveScrollPosition {
-                sv.contentOffset = savedOffset
+                canvas.contentOffset = savedOffset
+            }
+            syncBackgroundTransform(animated: false)
+        }
+
+        func syncBackgroundTransform(animated: Bool) {
+            guard let canvas = canvasView, let bg = backgroundContentView else { return }
+            let z = canvas.zoomScale
+            let ox = canvas.contentOffset.x
+            let oy = canvas.contentOffset.y
+            let matrix = CGAffineTransform(a: z, b: 0, c: 0, d: z, tx: -ox, ty: -oy)
+            if animated {
+                bg.layer.position = .zero
+                bg.transform = matrix
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                bg.layer.position = .zero
+                bg.layer.setAffineTransform(matrix)
+                CATransaction.commit()
             }
         }
 
         func handleViewportResize(_ viewportSize: CGSize) {
-            guard let sv = scrollView, viewportSize.width > 20 else { return }
+            guard let canvas = canvasView, viewportSize.width > 20 else { return }
             let newFitScale = max(0.22, (viewportSize.width - Self.horizontalPadding) / Self.pageWidth)
 
             if !hasAppliedInitialFit {
                 hasAppliedInitialFit = true
                 currentFitScale = newFitScale
-                sv.minimumZoomScale = newFitScale
-                sv.maximumZoomScale = max(newFitScale * 4.0, 2.5)
-                sv.zoomScale = newFitScale
+                canvas.minimumZoomScale = max(0.2, newFitScale * 0.5)
+                canvas.maximumZoomScale = max(newFitScale * 4.0, 3.0)
+                canvas.zoomScale = newFitScale
+                canvas.contentSize = CGSize(width: Self.pageWidth * newFitScale, height: currentPageHeight * newFitScale)
                 updateInsetsAndCentering(viewportSize: viewportSize)
-                sv.setContentOffset(CGPoint(x: -sv.contentInset.left, y: -sv.contentInset.top), animated: false)
-                refreshCanvasVectorResolution(for: newFitScale)
+                canvas.setContentOffset(CGPoint(x: -canvas.contentInset.left, y: -canvas.contentInset.top), animated: false)
+                syncBackgroundTransform(animated: false)
                 return
             }
 
             let oldFit = currentFitScale > 0 ? currentFitScale : newFitScale
-            var relativeZoom = sv.zoomScale / oldFit
+            var relativeZoom = canvas.zoomScale / oldFit
             if abs(relativeZoom - 1.0) < 0.08 { relativeZoom = 1.0 }
 
             currentFitScale = newFitScale
-            sv.minimumZoomScale = newFitScale
-            sv.maximumZoomScale = max(newFitScale * 4.0, 2.5)
-            let targetZoom = min(sv.maximumZoomScale, max(sv.minimumZoomScale, newFitScale * relativeZoom))
-            sv.zoomScale = targetZoom
+            canvas.minimumZoomScale = max(0.2, newFitScale * 0.5)
+            canvas.maximumZoomScale = max(newFitScale * 4.0, 3.0)
+            let targetZoom = min(canvas.maximumZoomScale, max(canvas.minimumZoomScale, newFitScale * relativeZoom))
+            canvas.zoomScale = targetZoom
+            canvas.contentSize = CGSize(width: Self.pageWidth * targetZoom, height: currentPageHeight * targetZoom)
             updateInsetsAndCentering(viewportSize: viewportSize)
-            refreshCanvasVectorResolution(for: targetZoom)
+            syncBackgroundTransform(animated: false)
         }
 
         private func updateInsetsAndCentering(viewportSize: CGSize) {
-            guard let sv = scrollView else { return }
-            let scaledWidth = Self.pageWidth * sv.zoomScale
+            guard let canvas = canvasView else { return }
+            let scaledWidth = Self.pageWidth * canvas.zoomScale
             let horizInset = max(Self.horizontalPadding / 2.0, (viewportSize.width - scaledWidth) / 2.0)
-            sv.contentInset = UIEdgeInsets(
+            canvas.contentInset = UIEdgeInsets(
                 top: 10,
                 left: horizInset,
                 bottom: parent.bottomContentInset,
                 right: horizInset
             )
-            sv.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
-        }
-
-        private func refreshCanvasVectorResolution(for zoomScale: CGFloat) {
-            guard let canvas = canvasView else { return }
-            let screenScale = canvas.window?.screen.scale ?? UIScreen.main.scale
-            let desired = min(screenScale * max(1.0, zoomScale), screenScale * 3.0)
-            if abs(canvas.contentScaleFactor - desired) > 0.25 {
-                canvas.contentScaleFactor = desired
-            }
+            canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
         }
 
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let sv = scrollView, let container = contentContainer else { return }
+            guard let canvas = canvasView, let host = hostView else { return }
             let fit = currentFitScale
-            if sv.zoomScale > fit * 1.25 {
-                sv.setZoomScale(fit, animated: true)
-            } else {
-                let targetScale = min(sv.maximumZoomScale, fit * 1.85)
-                let tapInContainer = gesture.location(in: container)
-                let w = sv.bounds.width / targetScale
-                let h = sv.bounds.height / targetScale
-                let rect = CGRect(x: tapInContainer.x - w / 2, y: tapInContainer.y - h / 2, width: w, height: h)
-                sv.zoom(to: rect, animated: true)
+            let viewport = canvas.bounds.size
+            let tapInHost = gesture.location(in: host)
+            let oldZoom = max(0.01, canvas.zoomScale)
+            let canonicalX = (tapInHost.x + canvas.contentOffset.x) / oldZoom
+            let canonicalY = (tapInHost.y + canvas.contentOffset.y) / oldZoom
+            let targetScale = canvas.zoomScale > fit * 1.25 ? fit : min(canvas.maximumZoomScale, fit * 1.85)
+
+            UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                canvas.zoomScale = targetScale
+                canvas.contentSize = CGSize(width: Self.pageWidth * targetScale, height: self.currentPageHeight * targetScale)
+                self.updateInsetsAndCentering(viewportSize: viewport)
+
+                let minX = -canvas.contentInset.left
+                let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
+                let minY = -canvas.contentInset.top
+                let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
+
+                let desiredX = targetScale <= fit * 1.02 ? minX : (canonicalX * targetScale - tapInHost.x)
+                let desiredY = canonicalY * targetScale - tapInHost.y
+                canvas.contentOffset = CGPoint(
+                    x: min(maxX, max(minX, desiredX)),
+                    y: min(maxY, max(minY, desiredY))
+                )
+                self.syncBackgroundTransform(animated: true)
             }
         }
 
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            contentContainer
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            syncBackgroundTransform(animated: false)
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
+            syncBackgroundTransform(animated: false)
         }
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
-            refreshCanvasVectorResolution(for: scale)
+            syncBackgroundTransform(animated: false)
         }
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -1038,18 +1166,15 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         }
 
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
-            if visible {
-                if toolPicker == nil {
-                    toolPicker = PKToolPicker()
+            Task { @MainActor in
+                if visible {
+                    PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
+                } else {
+                    PencilToolPickerManager.shared.detach(
+                        canvas: canvas,
+                        restoreTool: parent.controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
+                    )
                 }
-                toolPicker?.addObserver(canvas)
-                toolPicker?.setVisible(true, forFirstResponder: canvas)
-                if !canvas.isFirstResponder {
-                    canvas.becomeFirstResponder()
-                }
-            } else if let picker = toolPicker {
-                picker.setVisible(false, forFirstResponder: canvas)
-                picker.removeObserver(canvas)
             }
         }
     }

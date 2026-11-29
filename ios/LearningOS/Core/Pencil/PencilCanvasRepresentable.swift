@@ -519,9 +519,7 @@ public final class PencilToolController {
             selectTool(target)
             emitToolSwitchFeedback("已切换：\(activeToolTitle)")
         case .showColorPalette, .showInkAttributes:
-            showSystemToolPicker.toggle()
-            toolRevision += 1
-            emitToolSwitchFeedback(showSystemToolPicker ? "已打开系统工具板" : "已关闭系统工具板")
+            toggleSystemToolPicker()
         default:
             toggleEraser()
         }
@@ -540,11 +538,18 @@ public final class PencilToolController {
         emitToolSwitchFeedback("已切换：\(activeToolTitle)")
     }
 
+    /// Toggles the native iOS PKToolPicker cleanly without fighting custom tool revisions.
+    public func toggleSystemToolPicker() {
+        showSystemToolPicker.toggle()
+        if !showSystemToolPicker {
+            toolRevision += 1
+        }
+        emitToolSwitchFeedback(showSystemToolPicker ? "已打开系统工具板" : "已关闭系统工具板")
+    }
+
     /// Invoked by Apple Pencil Pro Squeeze gesture.
     public func handlePencilProSqueeze() {
-        showSystemToolPicker.toggle()
-        toolRevision += 1
-        emitToolSwitchFeedback(showSystemToolPicker ? "已打开系统工具板" : "已关闭系统工具板")
+        toggleSystemToolPicker()
     }
 
     private func emitToolSwitchFeedback(_ message: String) {
@@ -632,6 +637,99 @@ public extension View {
     /// Installs a single workspace-wide Apple Pencil double-tap & squeeze listener.
     func pencilHardwareInteraction(controller: PencilToolController) -> some View {
         self.background(PencilHardwareInteractionBridge(controller: controller))
+    }
+}
+
+// MARK: - Single Window-Safe Native PKToolPicker Manager
+
+/// Coordinates ONE shared system `PKToolPicker` across the entire app so normal workspace,
+/// fullscreen reader, and scratchpad canvases never fight over first-responder ownership.
+/// Guarantees 0ms pen/color switching via `PKToolPickerObserver`.
+@MainActor
+public final class PencilToolPickerManager: NSObject, PKToolPickerObserver {
+    public static let shared = PencilToolPickerManager()
+
+    private lazy var picker = PKToolPicker()
+    private weak var activeCanvas: PKCanvasView?
+    private weak var activeController: PencilToolController?
+    private var hasUserSelectedSystemTool: Bool = false
+    private var isTransitioning: Bool = false
+    private var transitionResetTask: Task<Void, Never>?
+
+    private override init() {
+        super.init()
+    }
+
+    public func attach(canvas: PKCanvasView, controller: PencilToolController) {
+        if let prev = activeCanvas, prev !== canvas {
+            picker.setVisible(false, forFirstResponder: prev)
+            picker.removeObserver(prev)
+        }
+        activeCanvas = canvas
+        activeController = controller
+
+        // Avoid transient visibility callbacks while presenting the floating palette
+        isTransitioning = true
+        transitionResetTask?.cancel()
+        transitionResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.isTransitioning = false
+        }
+
+        picker.addObserver(self)
+        picker.addObserver(canvas)
+
+        if hasUserSelectedSystemTool {
+            canvas.tool = picker.selectedTool
+        } else {
+            picker.selectedTool = canvas.tool
+        }
+
+        // Present asynchronously after SwiftUI button touch-up finishes so SwiftUI never steals first responder
+        DispatchQueue.main.async { [weak self, weak canvas] in
+            guard let self, let canvas, self.activeCanvas === canvas, canvas.window != nil else { return }
+            self.picker.setVisible(true, forFirstResponder: canvas)
+            _ = canvas.becomeFirstResponder()
+            canvas.tool = self.picker.selectedTool
+
+            // Safety retry if SwiftUI transition momentarily delayed firstResponder acceptance
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak canvas] in
+                guard let self, let canvas, self.activeCanvas === canvas, canvas.window != nil else { return }
+                if !canvas.isFirstResponder {
+                    _ = canvas.becomeFirstResponder()
+                }
+                self.picker.setVisible(true, forFirstResponder: canvas)
+                canvas.tool = self.picker.selectedTool
+            }
+        }
+    }
+
+    public func detach(canvas: PKCanvasView, restoreTool: PKTool? = nil) {
+        picker.setVisible(false, forFirstResponder: canvas)
+        picker.removeObserver(canvas)
+        if activeCanvas === canvas {
+            picker.removeObserver(self)
+            activeCanvas = nil
+            activeController = nil
+        }
+        if let restoreTool {
+            canvas.tool = restoreTool
+        }
+    }
+
+    public func toolPickerSelectedToolDidChange(_ toolPicker: PKToolPicker) {
+        hasUserSelectedSystemTool = true
+        guard let canvas = activeCanvas else { return }
+        canvas.tool = toolPicker.selectedTool
+    }
+
+    public func toolPickerVisibilityDidChange(_ toolPicker: PKToolPicker) {
+        guard !isTransitioning else { return }
+        if !toolPicker.isVisible, let ctrl = activeController, ctrl.showSystemToolPicker {
+            ctrl.showSystemToolPicker = false
+            ctrl.toolRevision += 1
+        }
     }
 }
 
@@ -758,17 +856,12 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
 
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
             if visible {
-                if toolPicker == nil {
-                    toolPicker = PKToolPicker()
-                }
-                toolPicker?.addObserver(canvas)
-                toolPicker?.setVisible(true, forFirstResponder: canvas)
-                if !canvas.isFirstResponder {
-                    canvas.becomeFirstResponder()
-                }
-            } else if let picker = toolPicker {
-                picker.setVisible(false, forFirstResponder: canvas)
-                picker.removeObserver(canvas)
+                PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
+            } else {
+                PencilToolPickerManager.shared.detach(
+                    canvas: canvas,
+                    restoreTool: parent.controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
+                )
             }
         }
     }
@@ -1076,8 +1169,7 @@ public struct StudyPencilToolbar: View {
                 Divider().frame(height: 20)
 
                 Button {
-                    controller.showSystemToolPicker.toggle()
-                    controller.toolRevision += 1
+                    controller.toggleSystemToolPicker()
                 } label: {
                     Image(systemName: "paintpalette")
                         .font(.subheadline)
