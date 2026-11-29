@@ -176,6 +176,18 @@ final class LearningOSTests: XCTestCase {
         reloaded.deletePreset(id: custom.id)
         XCTAssertEqual(reloaded.presets.count, 4)
 
+        // Fullscreen top bar config defaults include copyAnnotated and persist customization
+        let defaultTopBar = FullscreenTopBarConfigStore.loadEnabled(defaults: defaults)
+        XCTAssertTrue(defaultTopBar.contains(.copyAnnotated))
+        XCTAssertTrue(defaultTopBar.contains(.answer))
+        var customized = defaultTopBar
+        customized.insert(.copyCleanImage)
+        customized.remove(.zoom)
+        FullscreenTopBarConfigStore.saveEnabled(customized, defaults: defaults)
+        let reloadedTopBar = FullscreenTopBarConfigStore.loadEnabled(defaults: defaults)
+        XCTAssertTrue(reloadedTopBar.contains(.copyCleanImage))
+        XCTAssertFalse(reloadedTopBar.contains(.zoom))
+
         ctrl.handlePencilProSqueeze()
         XCTAssertTrue(ctrl.showSystemToolPicker)
         ctrl.handlePencilProSqueeze()

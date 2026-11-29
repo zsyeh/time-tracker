@@ -308,6 +308,7 @@ public struct QuestionWorkspaceView: View {
                     case .undo: Task { await undoLastAttempt() }
                     case .toggleFavorite: Task { await toggleFavorite() }
                     case .copyImage: copyQuestionImage(includeOverlay: false)
+                    case .copyAnnotatedImage: Task { await copyAnnotatedCompositeToClipboard() }
                     case .exportDraft: Task { await exportHandwrittenDraft() }
                     case .previous: navigatePrevious()
                     case .next: navigateNext()
@@ -416,7 +417,16 @@ public struct QuestionWorkspaceView: View {
                 Task { await ensureAnswerAssetsLoaded() }
             }
         }
+        .onChange(of: showFullscreen) { wasOpen, isOpen in
+            // Always synchronize PKCanvasView strokes between Fullscreen and Normal Workspace
+            // so handwriting drawn in Fullscreen appears immediately upon exit and persists cleanly.
+            overlayDrawingRevision += 1
+            if wasOpen && !isOpen {
+                flushOverlaySaveImmediately()
+            }
+        }
         .onDisappear {
+            flushOverlaySaveImmediately()
             timerEngine.pauseAndStop()
         }
     }
@@ -1642,6 +1652,39 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
+    private func flushOverlaySaveImmediately() {
+        overlaySaveTask?.cancel()
+        let drawing = overlayDrawing
+        let uuid = questionUUID
+        let scope = draftScope
+        Task {
+            await PencilDraftStore.shared.saveOverlayDrawing(drawing, scope: scope, questionUUID: uuid)
+        }
+    }
+
+    private func copyAnnotatedCompositeToClipboard() async {
+        let images = questionImages
+        let drawing = overlayDrawing
+        guard !images.isEmpty || !drawing.strokes.isEmpty else {
+            showToast("暂无可复制的题图与批注")
+            return
+        }
+        let rendered: UIImage? = await Task.detached(priority: .userInitiated) {
+            ImageStitcher.renderHandwrittenDraftImage(
+                questionImages: images,
+                drawing: drawing,
+                includeQuestionImages: true
+            )
+        }.value
+        guard let img = rendered else {
+            showToast("批注图渲染失败，请重试")
+            return
+        }
+        ImageStitcher.copyToPasteboard(image: img)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已复制原题 + 批注图到剪贴板")
+    }
+
     private func copyQuestionImage(includeOverlay: Bool) {
         guard let base = ImageStitcher.stitchVertically(
             images: questionImages,
@@ -1837,6 +1880,7 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func switchQuestion(to uuid: String) {
+        flushOverlaySaveImmediately()
         timerEngine.pauseAndStop()
         questionUUID = uuid
     }

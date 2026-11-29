@@ -8,9 +8,67 @@ public enum FullscreenQuickAction {
     case undo
     case toggleFavorite
     case copyImage
+    case copyAnnotatedImage
     case exportDraft
     case previous
     case next
+}
+
+public enum FullscreenTopBarButton: String, CaseIterable, Codable, Identifiable {
+    case prevNext
+    case answer
+    case zoom
+    case copyAnnotated
+    case copyCleanImage
+    case exportDraft
+    case favorite
+    case undoVerdict
+    case verdictButtons
+    case timer
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .prevNext: return "上 / 下一题 (< >)"
+        case .answer: return "答案 / 原题切换 (A)"
+        case .zoom: return "缩放控制 (- 100% +)"
+        case .copyAnnotated: return "复制含批注（默认）"
+        case .copyCleanImage: return "复制纯题图"
+        case .exportDraft: return "导出草稿（剪贴板/图库）"
+        case .favorite: return "收藏本题 (F)"
+        case .undoVerdict: return "撤销判定 (U)"
+        case .verdictButtons: return "掌握 / 待复习 (M / N)"
+        case .timer: return "本轮计时显示"
+        }
+    }
+
+    public static let defaultEnabled: [FullscreenTopBarButton] = [
+        .prevNext,
+        .answer,
+        .zoom,
+        .copyAnnotated,
+        .favorite,
+        .undoVerdict,
+        .verdictButtons,
+        .timer,
+    ]
+}
+
+public enum FullscreenTopBarConfigStore {
+    private static let key = "learningos.fullscreen.top_bar_buttons.v1"
+
+    public static func loadEnabled(defaults: UserDefaults = .standard) -> Set<FullscreenTopBarButton> {
+        guard let raw = defaults.stringArray(forKey: key) else {
+            return Set(FullscreenTopBarButton.defaultEnabled)
+        }
+        return Set(raw.compactMap(FullscreenTopBarButton.init(rawValue:)))
+    }
+
+    public static func saveEnabled(_ enabled: Set<FullscreenTopBarButton>, defaults: UserDefaults = .standard) {
+        let ordered = FullscreenTopBarButton.allCases.filter { enabled.contains($0) }.map(\.rawValue)
+        defaults.set(ordered, forKey: key)
+    }
 }
 
 public struct FullscreenQuestionReaderView: View {
@@ -35,7 +93,13 @@ public struct FullscreenQuestionReaderView: View {
     @State private var localDrawingRevision: Int = 0
     @State private var overlayCanvasRef: PKCanvasView?
     @State private var zoomScale: CGFloat = 1.0
+    @State private var enabledButtons: Set<FullscreenTopBarButton> = FullscreenTopBarConfigStore.loadEnabled()
+    @State private var showCustomizePopover: Bool = false
     @Environment(\.dismiss) private var dismiss
+
+    private func isEnabled(_ button: FullscreenTopBarButton) -> Bool {
+        enabledButtons.contains(button)
+    }
 
     public var body: some View {
         ZStack(alignment: .bottom) {
@@ -108,8 +172,8 @@ public struct FullscreenQuestionReaderView: View {
             .background(Color(uiColor: .systemBackground))
             .pencilHardwareInteraction(controller: pencilController)
             .safeAreaInset(edge: .top, spacing: 0) {
-                // Ultra-slim single-row top bar (~half the original height!)
-                HStack(spacing: 8) {
+                // Ultra-slim customizable single-row top bar (~half original height)
+                HStack(spacing: 7) {
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
@@ -133,95 +197,173 @@ public struct FullscreenQuestionReaderView: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
-                            Button { onAction(.previous) } label: { Image(systemName: "chevron.left") }
-                                .buttonStyle(.bordered).controlSize(.mini)
-                                .disabled(!canGoPrevious)
-                                .keyboardShortcut(.leftArrow, modifiers: [])
+                            if isEnabled(.prevNext) {
+                                Button { onAction(.previous) } label: { Image(systemName: "chevron.left") }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                    .disabled(!canGoPrevious)
+                                    .keyboardShortcut(.leftArrow, modifiers: [])
 
-                            Button { onAction(.next) } label: { Image(systemName: "chevron.right") }
-                                .buttonStyle(.bordered).controlSize(.mini)
-                                .disabled(!canGoNext)
-                                .keyboardShortcut(.rightArrow, modifiers: [])
-
-                            Button { showAnswer.toggle() } label: {
-                                Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
-                                    .font(.caption2.weight(.semibold))
+                                Button { onAction(.next) } label: { Image(systemName: "chevron.right") }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                    .disabled(!canGoNext)
+                                    .keyboardShortcut(.rightArrow, modifiers: [])
                             }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                            .keyboardShortcut("a", modifiers: [])
 
-                            HStack(spacing: 1) {
-                                Button {
-                                    zoomScale = max(0.5, (zoomScale - 0.15).rounded(toPlaces: 2))
-                                } label: {
-                                    Image(systemName: "minus.magnifyingglass")
+                            if isEnabled(.answer) {
+                                Button { showAnswer.toggle() } label: {
+                                    Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
+                                        .font(.caption2.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
-                                .disabled(zoomScale <= 0.51)
+                                .keyboardShortcut("a", modifiers: [])
+                            }
 
-                                Button {
-                                    zoomScale = 1.0
-                                } label: {
-                                    Text("\(Int((zoomScale * 100).rounded()))%")
-                                        .font(.caption2.monospacedDigit().weight(.medium))
-                                        .frame(minWidth: 32)
+                            if isEnabled(.zoom) {
+                                HStack(spacing: 1) {
+                                    Button {
+                                        zoomScale = max(0.5, (zoomScale - 0.15).rounded(toPlaces: 2))
+                                    } label: {
+                                        Image(systemName: "minus.magnifyingglass")
+                                    }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                    .disabled(zoomScale <= 0.51)
+
+                                    Button {
+                                        zoomScale = 1.0
+                                    } label: {
+                                        Text("\(Int((zoomScale * 100).rounded()))%")
+                                            .font(.caption2.monospacedDigit().weight(.medium))
+                                            .frame(minWidth: 32)
+                                    }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+
+                                    Button {
+                                        zoomScale = min(2.5, (zoomScale + 0.15).rounded(toPlaces: 2))
+                                    } label: {
+                                        Image(systemName: "plus.magnifyingglass")
+                                    }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                    .disabled(zoomScale >= 2.49)
+                                }
+                            }
+
+                            if isEnabled(.copyAnnotated) {
+                                Button { onAction(.copyAnnotatedImage) } label: {
+                                    Label("复制含批注", systemImage: "doc.on.clipboard")
+                                        .font(.caption2.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
+                                .help("复制原题 + 手写批注高清图到剪贴板")
+                            }
 
-                                Button {
-                                    zoomScale = min(2.5, (zoomScale + 0.15).rounded(toPlaces: 2))
-                                } label: {
-                                    Image(systemName: "plus.magnifyingglass")
+                            if isEnabled(.copyCleanImage) {
+                                Button { onAction(.copyImage) } label: {
+                                    Label("复制题图", systemImage: "doc.on.doc")
+                                        .font(.caption2.weight(.medium))
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
-                                .disabled(zoomScale >= 2.49)
+                                .help("仅复制原题高清图")
                             }
 
-                            Button { onAction(.toggleFavorite) } label: {
-                                Image(systemName: isFavorite ? "star.fill" : "star")
-                                    .foregroundStyle(isFavorite ? .orange : .primary)
+                            if isEnabled(.exportDraft) {
+                                Button { onAction(.exportDraft) } label: {
+                                    Label(pencilController.draftExportDestination.shortLabel, systemImage: pencilController.draftExportDestination.systemImage)
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered).controlSize(.mini)
                             }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                            .keyboardShortcut("f", modifiers: [])
 
-                            Button { onAction(.undo) } label: {
-                                Image(systemName: "arrow.uturn.backward")
+                            if isEnabled(.favorite) {
+                                Button { onAction(.toggleFavorite) } label: {
+                                    Image(systemName: isFavorite ? "star.fill" : "star")
+                                        .foregroundStyle(isFavorite ? .orange : .primary)
+                                }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                                .keyboardShortcut("f", modifiers: [])
                             }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                            .help("撤销判定 (U)")
-                            .keyboardShortcut("u", modifiers: [])
 
-                            Button { onAction(.copyImage) } label: {
-                                Image(systemName: "doc.on.doc")
+                            if isEnabled(.undoVerdict) {
+                                Button { onAction(.undo) } label: {
+                                    Image(systemName: "arrow.uturn.backward")
+                                }
+                                .buttonStyle(.bordered).controlSize(.mini)
+                                .help("撤销判定 (U)")
+                                .keyboardShortcut("u", modifiers: [])
                             }
-                            .buttonStyle(.bordered).controlSize(.mini)
 
-                            Button { onAction(.mastered) } label: {
-                                Text("掌握")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Color.green, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .keyboardShortcut("m", modifiers: [])
+                            if isEnabled(.verdictButtons) {
+                                Button { onAction(.mastered) } label: {
+                                    Text("掌握")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.green, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .keyboardShortcut("m", modifiers: [])
 
-                            Button { onAction(.review) } label: {
-                                Text("待复习")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: Capsule())
+                                Button { onAction(.review) } label: {
+                                    Text("待复习")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .keyboardShortcut("n", modifiers: [])
                             }
-                            .buttonStyle(.plain)
-                            .keyboardShortcut("n", modifiers: [])
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
 
-                    FullscreenTimerBadge(timerEngine: timerEngine)
+                    if isEnabled(.timer) {
+                        FullscreenTimerBadge(timerEngine: timerEngine)
+                    }
+
+                    Button {
+                        showCustomizePopover = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .background(Color.primary.opacity(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("自定义全屏顶栏按钮")
+                    .popover(isPresented: $showCustomizePopover) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("自定义全屏顶栏按钮")
+                                    .font(.subheadline.weight(.bold))
+                                Spacer()
+                                Button("恢复默认") {
+                                    enabledButtons = Set(FullscreenTopBarButton.defaultEnabled)
+                                    FullscreenTopBarConfigStore.saveEnabled(enabledButtons)
+                                }
+                                .font(.caption)
+                            }
+                            Divider()
+                            ForEach(FullscreenTopBarButton.allCases) { item in
+                                Toggle(item.title, isOn: Binding(
+                                    get: { enabledButtons.contains(item) },
+                                    set: { on in
+                                        if on {
+                                            enabledButtons.insert(item)
+                                        } else {
+                                            enabledButtons.remove(item)
+                                        }
+                                        FullscreenTopBarConfigStore.saveEnabled(enabledButtons)
+                                    }
+                                ))
+                                .font(.caption)
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: 260)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
