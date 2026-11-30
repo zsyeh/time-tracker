@@ -112,14 +112,16 @@ public struct FullscreenQuestionReaderView: View {
     @State private var showCustomizePopover: Bool = false
     @Environment(\.dismiss) private var dismiss
 
-    private func flushLiveDrawingIfNeeded() {
-        guard !showAnswer, let live = overlayCanvasRef?.drawing, live != overlayDrawing else { return }
+    private func flushLiveDrawingIfNeeded(forceEvenWhenShowingAnswer: Bool = false) {
+        guard (forceEvenWhenShowingAnswer || !showAnswer),
+              let live = overlayCanvasRef?.drawing,
+              live != overlayDrawing else { return }
         overlayDrawing = live
         onOverlayChanged(live)
     }
 
     private func dispatchAction(_ action: FullscreenQuickAction) {
-        flushLiveDrawingIfNeeded()
+        flushLiveDrawingIfNeeded(forceEvenWhenShowingAnswer: true)
         onAction(action)
     }
 
@@ -138,8 +140,11 @@ public struct FullscreenQuestionReaderView: View {
 
     public var body: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                if !showAnswer {
+            ZStack {
+                // Keep the question AnnotatedQuestionCanvas mounted across "答案 / 原题" toggles
+                // so toggling answers NEVER destroys PKCanvasView, loses strokes, resets scroll/zoom,
+                // or clears Undo/Redo history.
+                Group {
                     if !questionImages.isEmpty {
                         AnnotatedQuestionCanvas(
                             images: questionImages,
@@ -171,54 +176,64 @@ public struct FullscreenQuestionReaderView: View {
                         ProgressView("加载题目…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                } else {
-                    if isLoadingAnswerImages && answerImages.isEmpty {
-                        ProgressView("加载答案解析图…")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if !answerImages.isEmpty {
-                        VStack(spacing: 0) {
-                            AnnotatedQuestionCanvas(
-                                images: answerImages,
-                                overlayDrawing: .constant(PKDrawing()),
-                                drawingRevision: 0,
-                                controller: pencilController,
-                                externalZoomMultiplier: zoomScale,
-                                externalZoomCommandRevision: externalZoomCommandRevision,
-                                bottomContentInset: 48,
-                                allowDrawing: false,
-                                isActiveSurface: false,
-                                onOverlayChanged: { _ in }
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .opacity(showAnswer ? 0 : 1)
+                .allowsHitTesting(!showAnswer)
 
-                            if let md = detail?.answerMarkdown, !md.isEmpty {
-                                Divider()
-                                KaTeXMarkdownView(markdown: md)
-                                    .frame(height: 220)
-                                    .padding(.horizontal, 16)
+                if showAnswer {
+                    Group {
+                        if isLoadingAnswerImages && answerImages.isEmpty {
+                            ProgressView("加载答案解析图…")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if !answerImages.isEmpty {
+                            VStack(spacing: 0) {
+                                AnnotatedQuestionCanvas(
+                                    images: answerImages,
+                                    overlayDrawing: .constant(PKDrawing()),
+                                    drawingRevision: 0,
+                                    controller: pencilController,
+                                    externalZoomMultiplier: zoomScale,
+                                    externalZoomCommandRevision: externalZoomCommandRevision,
+                                    bottomContentInset: 48,
+                                    allowDrawing: false,
+                                    isActiveSurface: false,
+                                    onOverlayChanged: { _ in }
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                                if let md = detail?.answerMarkdown, !md.isEmpty {
+                                    Divider()
+                                    KaTeXMarkdownView(markdown: md)
+                                        .frame(height: 220)
+                                        .padding(.horizontal, 16)
+                                }
                             }
+                        } else if let md = detail?.answerMarkdown, !md.isEmpty {
+                            ScrollView {
+                                KaTeXMarkdownView(markdown: md)
+                                    .frame(minHeight: 320)
+                                    .padding(16)
+                            }
+                        } else {
+                            Text("本题暂无答案解析。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                    } else if let md = detail?.answerMarkdown, !md.isEmpty {
-                        ScrollView {
-                            KaTeXMarkdownView(markdown: md)
-                                .frame(minHeight: 320)
-                                .padding(16)
-                        }
-                    } else {
-                        Text("本题暂无答案解析。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .background(Color(uiColor: .systemBackground))
                 }
             }
             .background(Color(uiColor: .systemBackground))
+            .onDisappear {
+                flushLiveDrawingIfNeeded(forceEvenWhenShowingAnswer: true)
+            }
             .pencilHardwareInteraction(controller: pencilController)
             .safeAreaInset(edge: .top, spacing: 0) {
                 // Ultra-slim customizable single-row top bar (~half original height)
                 HStack(spacing: 7) {
                     Button {
-                        flushLiveDrawingIfNeeded()
+                        flushLiveDrawingIfNeeded(forceEvenWhenShowingAnswer: true)
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")

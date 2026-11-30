@@ -467,11 +467,17 @@ public struct QuestionWorkspaceView: View {
             }
         }
         .onChange(of: showFullscreen) { wasOpen, isOpen in
-            // Always synchronize PKCanvasView strokes between Fullscreen and Normal Workspace
-            // so handwriting drawn in Fullscreen appears immediately upon exit and persists cleanly.
-            overlayDrawingRevision += 1
-            if wasOpen && !isOpen {
-                flushOverlaySaveImmediately()
+            if !wasOpen && isOpen {
+                // Entering Fullscreen: flush any pending workspace strokes into overlayDrawing first.
+                if let live = overlayCanvasRef?.drawing, live != overlayDrawing {
+                    overlayDrawing = live
+                }
+                overlayDrawingRevision += 1
+            } else if wasOpen && !isOpen {
+                // Exiting Fullscreen: overlayDrawing holds the authoritative latest strokes from Fullscreen.
+                // NEVER read from the stale background workspace overlayCanvasRef here!
+                overlayDrawingRevision += 1
+                flushOverlaySaveImmediately(useLiveWorkspaceCanvas: false)
             }
         }
         .onDisappear {
@@ -1724,9 +1730,9 @@ public struct QuestionWorkspaceView: View {
         return overlayDrawing
     }
 
-    private func flushOverlaySaveImmediately() {
+    private func flushOverlaySaveImmediately(useLiveWorkspaceCanvas: Bool = true) {
         overlaySaveTask?.cancel()
-        let drawing = resolvedLiveOverlayDrawing()
+        let drawing = useLiveWorkspaceCanvas ? resolvedLiveOverlayDrawing() : overlayDrawing
         let uuid = questionUUID
         let scope = draftScope
         Task {
