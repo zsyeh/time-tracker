@@ -616,7 +616,7 @@ final class LearningOSTests: XCTestCase {
         func dumpHierarchy(_ view: UIView, indent: String = "") -> String {
             var lines: [String] = []
             let cls = NSStringFromClass(type(of: view))
-            let p0 = view.convert(.zero, to: host)
+            let p0 = view.convert(CGPoint.zero, to: host)
             let pX = view.convert(CGPoint(x: 100, y: 0), to: host)
             lines.append("\(indent)\(cls) frame=\(NSCoder.string(for: view.frame)) bounds=\(NSCoder.string(for: view.bounds)) p0=\(NSCoder.string(for: p0)) sx=\(String(format: "%.3f", (pX.x - p0.x)/100))")
             for sub in view.subviews where !NSStringFromClass(type(of: sub)).contains("ScrollIndicator") {

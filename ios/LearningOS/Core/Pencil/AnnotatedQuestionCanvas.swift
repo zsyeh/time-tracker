@@ -76,7 +76,7 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             let className = NSStringFromClass(type(of: v))
             if className.contains("ScrollIndicator") { continue }
 
-            let p0 = v.convert(.zero, to: host)
+            let p0 = v.convert(CGPoint.zero, to: host)
             let pX = v.convert(CGPoint(x: 100, y: 0), to: host)
             let sx = (pX.x - p0.x) / 100.0
             if abs(z - 1.0) > 0.02, abs(sx - z) < max(0.03, z * 0.04) {
@@ -99,7 +99,7 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     func drawingToHostTransform(in host: UIView) -> CGAffineTransform {
         let z = max(0.01, zoomScale)
         if let dv = resolveDrawingSpaceView(in: host) {
-            let p0 = dv.convert(.zero, to: host)
+            let p0 = dv.convert(CGPoint.zero, to: host)
             let pX = dv.convert(CGPoint(x: 100, y: 0), to: host)
             let pY = dv.convert(CGPoint(x: 0, y: 100), to: host)
             let sx = (pX.x - p0.x) / 100.0
