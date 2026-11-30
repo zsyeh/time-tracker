@@ -1716,9 +1716,17 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
+    private func resolvedLiveOverlayDrawing() -> PKDrawing {
+        if !showFullscreen, let live = overlayCanvasRef?.drawing, live != overlayDrawing {
+            overlayDrawing = live
+            return live
+        }
+        return overlayDrawing
+    }
+
     private func flushOverlaySaveImmediately() {
         overlaySaveTask?.cancel()
-        let drawing = overlayDrawing
+        let drawing = resolvedLiveOverlayDrawing()
         let uuid = questionUUID
         let scope = draftScope
         Task {
@@ -1728,7 +1736,7 @@ public struct QuestionWorkspaceView: View {
 
     private func copyAnnotatedCompositeToClipboard() async {
         let images = questionImages
-        let drawing = overlayDrawing
+        let drawing = resolvedLiveOverlayDrawing()
         guard !images.isEmpty || !drawing.strokes.isEmpty else {
             showToast("暂无可复制的题图与批注")
             return
@@ -1760,7 +1768,7 @@ public struct QuestionWorkspaceView: View {
         let finalImg: UIImage
         if includeOverlay {
             let canvasSize = overlayCanvasRef?.bounds.size ?? base.size
-            finalImg = ImageStitcher.compositeWithDrawing(baseImage: base, overlayDrawing: overlayDrawing, canvasSize: canvasSize)
+            finalImg = ImageStitcher.compositeWithDrawing(baseImage: base, overlayDrawing: resolvedLiveOverlayDrawing(), canvasSize: canvasSize)
         } else {
             finalImg = base
         }
@@ -1770,7 +1778,7 @@ public struct QuestionWorkspaceView: View {
 
     private func exportHandwrittenDraft() async {
         let images = questionImages
-        let drawing = overlayDrawing
+        let drawing = resolvedLiveOverlayDrawing()
         let includeQuestion = pencilController.draftExportIncludeQuestion
         let destination = pencilController.draftExportDestination
 

@@ -112,6 +112,17 @@ public struct FullscreenQuestionReaderView: View {
     @State private var showCustomizePopover: Bool = false
     @Environment(\.dismiss) private var dismiss
 
+    private func flushLiveDrawingIfNeeded() {
+        guard !showAnswer, let live = overlayCanvasRef?.drawing, live != overlayDrawing else { return }
+        overlayDrawing = live
+        onOverlayChanged(live)
+    }
+
+    private func dispatchAction(_ action: FullscreenQuickAction) {
+        flushLiveDrawingIfNeeded()
+        onAction(action)
+    }
+
     private func isEnabled(_ button: FullscreenTopBarButton) -> Bool {
         enabledButtons.contains(button)
     }
@@ -206,7 +217,10 @@ public struct FullscreenQuestionReaderView: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 // Ultra-slim customizable single-row top bar (~half original height)
                 HStack(spacing: 7) {
-                    Button { dismiss() } label: {
+                    Button {
+                        flushLiveDrawingIfNeeded()
+                        dismiss()
+                    } label: {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
                             .frame(width: 26, height: 26)
@@ -230,19 +244,22 @@ public struct FullscreenQuestionReaderView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
                             if isEnabled(.prevNext) {
-                                Button { onAction(.previous) } label: { Image(systemName: "chevron.left") }
+                                Button { dispatchAction(.previous) } label: { Image(systemName: "chevron.left") }
                                     .buttonStyle(.bordered).controlSize(.mini)
                                     .disabled(!canGoPrevious)
                                     .keyboardShortcut(.leftArrow, modifiers: [])
 
-                                Button { onAction(.next) } label: { Image(systemName: "chevron.right") }
+                                Button { dispatchAction(.next) } label: { Image(systemName: "chevron.right") }
                                     .buttonStyle(.bordered).controlSize(.mini)
                                     .disabled(!canGoNext)
                                     .keyboardShortcut(.rightArrow, modifiers: [])
                             }
 
                             if isEnabled(.answer) {
-                                Button { showAnswer.toggle() } label: {
+                                Button {
+                                    flushLiveDrawingIfNeeded()
+                                    showAnswer.toggle()
+                                } label: {
                                     Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
                                         .font(.caption2.weight(.semibold))
                                 }
@@ -281,7 +298,7 @@ public struct FullscreenQuestionReaderView: View {
                             }
 
                             if isEnabled(.copyAnnotated) {
-                                Button { onAction(.copyAnnotatedImage) } label: {
+                                Button { dispatchAction(.copyAnnotatedImage) } label: {
                                     Label("复制含批注", systemImage: "doc.on.clipboard")
                                         .font(.caption2.weight(.semibold))
                                 }
@@ -290,7 +307,7 @@ public struct FullscreenQuestionReaderView: View {
                             }
 
                             if isEnabled(.copyCleanImage) {
-                                Button { onAction(.copyImage) } label: {
+                                Button { dispatchAction(.copyImage) } label: {
                                     Label("复制题图", systemImage: "doc.on.doc")
                                         .font(.caption2.weight(.medium))
                                 }
@@ -299,7 +316,7 @@ public struct FullscreenQuestionReaderView: View {
                             }
 
                             if isEnabled(.exportDraft) {
-                                Button { onAction(.exportDraft) } label: {
+                                Button { dispatchAction(.exportDraft) } label: {
                                     Label(pencilController.draftExportDestination.shortLabel, systemImage: pencilController.draftExportDestination.systemImage)
                                         .font(.caption2.weight(.semibold))
                                 }
@@ -307,7 +324,7 @@ public struct FullscreenQuestionReaderView: View {
                             }
 
                             if isEnabled(.favorite) {
-                                Button { onAction(.toggleFavorite) } label: {
+                                Button { dispatchAction(.toggleFavorite) } label: {
                                     Image(systemName: isFavorite ? "star.fill" : "star")
                                         .foregroundStyle(isFavorite ? .orange : .primary)
                                 }
@@ -316,7 +333,7 @@ public struct FullscreenQuestionReaderView: View {
                             }
 
                             if isEnabled(.undoVerdict) {
-                                Button { onAction(.undo) } label: {
+                                Button { dispatchAction(.undo) } label: {
                                     Image(systemName: "arrow.uturn.backward")
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
@@ -325,7 +342,7 @@ public struct FullscreenQuestionReaderView: View {
                             }
 
                             if isEnabled(.verdictButtons) {
-                                Button { onAction(.mastered) } label: {
+                                Button { dispatchAction(.mastered) } label: {
                                     Text("掌握")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(.white)
@@ -336,7 +353,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .buttonStyle(.plain)
                                 .keyboardShortcut("m", modifiers: [])
 
-                                Button { onAction(.review) } label: {
+                                Button { dispatchAction(.review) } label: {
                                     Text("待复习")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(.white)
@@ -418,7 +435,7 @@ public struct FullscreenQuestionReaderView: View {
                             localDrawingRevision += 1
                             onOverlayChanged(overlayDrawing)
                         },
-                        onExportDraft: { onAction(.exportDraft) },
+                        onExportDraft: { dispatchAction(.exportDraft) },
                         showPaperPicker: true
                     )
                 }

@@ -755,4 +755,56 @@ final class LearningOSTests: XCTestCase {
             }
         }
     }
+
+    func testCrispDefaultPenPresetAndLegacyMonolineMigration() throws {
+        // 1. Fresh install defaults to crisp .pen (1.8pt), not soft corner-rounding .monoline (2.2pt)
+        let suiteName = "learningos.test.crisp_pen.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fresh = PencilPresetStore.loadPresets(defaults: defaults)
+        XCTAssertEqual(fresh.first?.id, "preset-black-fine")
+        XCTAssertEqual(fresh.first?.inkKind, .pen)
+        XCTAssertEqual(fresh.first?.width ?? 0, 1.8, accuracy: 0.001)
+
+        // 2. Legacy untouched default black monoline preset migrates once to crisp .pen (1.8pt)
+        let legacyPresets = [
+            CustomPenPreset(
+                id: "preset-black-fine",
+                name: "黑细推导",
+                inkKind: .monoline,
+                colorHex: "#111111",
+                width: 2.2,
+                opacity: 1.0,
+                adaptsToDarkPaper: true
+            ),
+            CustomPenPreset(
+                id: "preset-custom-monoline",
+                name: "我的单线笔",
+                inkKind: .monoline,
+                colorHex: "#007AFF",
+                width: 3.0,
+                opacity: 1.0,
+                adaptsToDarkPaper: false
+            ),
+        ]
+        PencilPresetStore.savePresets(legacyPresets, defaults: defaults)
+        let migrated = PencilPresetStore.loadPresets(defaults: defaults)
+        XCTAssertEqual(migrated[0].inkKind, .pen, "Untouched legacy black monoline preset should migrate to crisp .pen")
+        XCTAssertEqual(migrated[0].width, 1.8, accuracy: 0.001)
+        XCTAssertEqual(migrated[1].inkKind, .monoline, "User-customized monoline presets must be preserved")
+        XCTAssertEqual(migrated[1].width, 3.0, accuracy: 0.001)
+
+        // 3. After migration, if the user explicitly switches back to .monoline, it is NOT overwritten again
+        var userChoice = migrated
+        userChoice[0].inkKind = .monoline
+        userChoice[0].width = 2.2
+        PencilPresetStore.savePresets(userChoice, defaults: defaults)
+        let reloaded = PencilPresetStore.loadPresets(defaults: defaults)
+        XCTAssertEqual(reloaded[0].inkKind, .monoline)
+        XCTAssertEqual(reloaded[0].width, 2.2, accuracy: 0.001)
+    }
 }

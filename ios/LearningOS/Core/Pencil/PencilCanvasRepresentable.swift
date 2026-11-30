@@ -6,8 +6,8 @@ import UIKit
 // MARK: - Pen Ink Types & Custom Presets
 
 public enum PenInkKind: String, CaseIterable, Codable, Identifiable {
-    case monoline
     case pen
+    case monoline
     case fountainPen
     case marker
     case pencil
@@ -16,18 +16,28 @@ public enum PenInkKind: String, CaseIterable, Codable, Identifiable {
 
     public var title: String {
         switch self {
-        case .monoline: return "细线"
-        case .pen: return "钢笔"
-        case .fountainPen: return "压感"
+        case .pen: return "中性笔"
+        case .monoline: return "单线笔"
+        case .fountainPen: return "钢笔"
         case .marker: return "荧光"
         case .pencil: return "铅笔"
         }
     }
 
+    public var feelDescription: String {
+        switch self {
+        case .pen: return "中性笔：硬朗跟手、转折利落，适合日常公式推导"
+        case .monoline: return "单线笔：等宽圆头，系统会自动做平滑圆角"
+        case .fountainPen: return "钢笔：随压感与倾角产生笔锋粗细变化"
+        case .marker: return "荧光笔：半透明高亮标注"
+        case .pencil: return "铅笔：模拟石墨颗粒与侧锋阴影"
+        }
+    }
+
     public var systemImage: String {
         switch self {
-        case .monoline: return "pencil.tip"
-        case .pen: return "pencil.and.outline"
+        case .pen: return "pencil.tip"
+        case .monoline: return "pencil.and.outline"
         case .fountainPen: return "scribble"
         case .marker: return "highlighter"
         case .pencil: return "pencil"
@@ -41,21 +51,21 @@ public enum PenInkKind: String, CaseIterable, Codable, Identifiable {
     public var widthRange: ClosedRange<Double> {
         switch self {
         case .marker: return 6.0...36.0
-        default: return 0.8...16.0
+        default: return 0.6...16.0
         }
     }
 
     public var quickWidthStops: [Double] {
         switch self {
         case .marker: return [10.0, 16.0, 22.0, 28.0, 34.0]
-        default: return [1.2, 2.2, 3.4, 5.0, 8.0]
+        default: return [1.0, 1.8, 2.6, 3.8, 6.0]
         }
     }
 
     public var pkInkType: PKInkingTool.InkType {
         switch self {
-        case .monoline: return .monoline
         case .pen: return .pen
+        case .monoline: return .monoline
         case .fountainPen:
             if #available(iOS 17.0, *) {
                 return .fountainPen
@@ -99,9 +109,9 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
         CustomPenPreset(
             id: "preset-black-fine",
             name: "黑细推导",
-            inkKind: .monoline,
+            inkKind: .pen,
             colorHex: "#111111",
-            width: 2.2,
+            width: 1.8,
             opacity: 1.0,
             adaptsToDarkPaper: true
         ),
@@ -110,7 +120,7 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
             name: "蓝笔批注",
             inkKind: .pen,
             colorHex: "#007AFF",
-            width: 3.2,
+            width: 2.4,
             opacity: 1.0,
             adaptsToDarkPaper: false
         ),
@@ -119,7 +129,7 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
             name: "红笔订正",
             inkKind: .pen,
             colorHex: "#FF3B30",
-            width: 3.8,
+            width: 2.8,
             opacity: 1.0,
             adaptsToDarkPaper: false
         ),
@@ -255,6 +265,7 @@ public enum ActivePencilTool: Equatable, Hashable, Codable {
 
 public enum PencilPresetStore {
     private static let presetsKey = "learningos.pencil.custom_presets.v1"
+    private static let crispPenMigrationKey = "learningos.pencil.migrated_crisp_pen_v1"
     private static let activePresetKey = "learningos.pencil.active_preset_id.v1"
     private static let bitmapEraserWidthKey = "learningos.pencil.bitmap_eraser_width.v1"
     private static let paperStyleKey = "learningos.pencil.paper_style.v1"
@@ -263,9 +274,24 @@ public enum PencilPresetStore {
 
     public static func loadPresets(defaults: UserDefaults = .standard) -> [CustomPenPreset] {
         guard let data = defaults.data(forKey: presetsKey),
-              let decoded = try? JSONDecoder().decode([CustomPenPreset].self, from: data),
+              var decoded = try? JSONDecoder().decode([CustomPenPreset].self, from: data),
               !decoded.isEmpty else {
             return CustomPenPreset.defaultPresets
+        }
+        // One-time migration: switch the legacy untouched default black pen from Apple's
+        // soft, corner-rounding `.monoline` (2.2pt) to crisp, responsive `.pen` (1.8pt).
+        if !defaults.bool(forKey: crispPenMigrationKey) {
+            defaults.set(true, forKey: crispPenMigrationKey)
+            if let idx = decoded.firstIndex(where: {
+                $0.id == "preset-black-fine"
+                    && $0.inkKind == .monoline
+                    && $0.name == "黑细推导"
+                    && abs($0.width - 2.2) < 0.05
+            }) {
+                decoded[idx].inkKind = .pen
+                decoded[idx].width = 1.8
+                savePresets(decoded, defaults: defaults)
+            }
         }
         return decoded
     }
@@ -843,7 +869,9 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         public func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
             let cid = parent.canvasID
             Task { @MainActor in
-                parent.controller.activeCanvasID = cid
+                if parent.controller.activeCanvasID != cid {
+                    parent.controller.activeCanvasID = cid
+                }
             }
         }
 
@@ -1421,19 +1449,26 @@ private struct PenPresetEditorPopover: View {
             .frame(height: 46)
 
             // Ink kind picker
-            Picker("笔型", selection: $draft.inkKind) {
-                ForEach(PenInkKind.allCases) { kind in
-                    Text(kind.title).tag(kind)
+            VStack(alignment: .leading, spacing: 5) {
+                Picker("笔型", selection: $draft.inkKind) {
+                    ForEach(PenInkKind.allCases) { kind in
+                        Text(kind.title).tag(kind)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: draft.inkKind) { _, newKind in
-                let range = newKind.widthRange
-                if !range.contains(draft.width) {
-                    draft.width = newKind == .marker ? 18.0 : 2.6
+                .pickerStyle(.segmented)
+                .onChange(of: draft.inkKind) { _, newKind in
+                    let range = newKind.widthRange
+                    if !range.contains(draft.width) {
+                        draft.width = newKind == .marker ? 18.0 : 1.8
+                    }
+                    draft.opacity = newKind.defaultOpacity
+                    commitLiveIfEditing()
                 }
-                draft.opacity = newKind.defaultOpacity
-                commitLiveIfEditing()
+
+                Text(draft.inkKind.feelDescription)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             // Width slider + quick stops

@@ -41,9 +41,20 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// True while PencilKit's drawing gesture is actively capturing Apple Pencil points.
+    var isActivelyDrawing: Bool {
+        let state = drawingGestureRecognizer.state
+        return state == .began || state == .changed
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        onTransformOrScrollTick?()
+        // Avoid touching background CALayer or inspecting subviews while Apple Pencil
+        // is actively mid-stroke (unless a finger pan/zoom is simultaneously moving the viewport).
+        let isViewportMoving = isDragging || isDecelerating || isZooming || isZoomBouncing
+        if !isActivelyDrawing || isViewportMoving {
+            onTransformOrScrollTick?()
+        }
         let size = bounds.size
         if size.width > 20, size.height > 20,
            abs(size.width - lastReportedSize.width) > 0.5 || abs(size.height - lastReportedSize.height) > 0.5 {
@@ -62,7 +73,7 @@ final class GoodNotesPKCanvasView: PKCanvasView {
 
     /// Finds the exact UIView inside PKCanvasView that carries the zoomed PKDrawing coordinate space.
     /// Prefers the public `view` handed to `scrollViewWillBeginZooming(_:with:)`, falling back to
-    /// inspecting non-indicator subviews whose local-to-host scale tracks `zoomScale`.
+    /// inspecting non-indicator subviews once and caching the result to avoid per-frame BFS overhead.
     func resolveDrawingSpaceView(in host: UIView) -> UIView? {
         let z = max(0.01, zoomScale)
         if let zv = trackedZoomView, zv.isDescendant(of: self) {
@@ -76,14 +87,17 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             let className = NSStringFromClass(type(of: v))
             if className.contains("ScrollIndicator") { continue }
 
-            let p0 = v.convert(CGPoint.zero, to: host)
-            let pX = v.convert(CGPoint(x: 100, y: 0), to: host)
-            let sx = (pX.x - p0.x) / 100.0
-            if abs(z - 1.0) > 0.02, abs(sx - z) < max(0.03, z * 0.04) {
-                trackedZoomView = v
-                return v
+            if abs(z - 1.0) > 0.02 {
+                let p0 = v.convert(CGPoint.zero, to: host)
+                let pX = v.convert(CGPoint(x: 100, y: 0), to: host)
+                let sx = (pX.x - p0.x) / 100.0
+                if abs(sx - z) < max(0.03, z * 0.04) {
+                    trackedZoomView = v
+                    return v
+                }
             }
-            if className.contains("AttachmentView") || className.contains("TiledCanvasView") {
+            if fallbackCandidate == nil,
+               className.contains("AttachmentView") || className.contains("TiledCanvasView") {
                 fallbackCandidate = v
             }
             if depth < 3 {
@@ -91,6 +105,9 @@ final class GoodNotesPKCanvasView: PKCanvasView {
                     queue.append((child, depth + 1))
                 }
             }
+        }
+        if let fallbackCandidate {
+            trackedZoomView = fallbackCandidate
         }
         return fallbackCandidate
     }
@@ -109,6 +126,8 @@ final class GoodNotesPKCanvasView: PKCanvasView {
                abs(sy - z) < max(0.04, z * 0.06) {
                 return CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: p0.x, ty: p0.y)
             }
+            // Cached candidate didn't match current zoomScale; clear so the next zoom re-resolves cleanly.
+            trackedZoomView = nil
         }
         let ox = contentOffset.x
         let oy = contentOffset.y
@@ -338,6 +357,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         // 4. Sync overlay ink visibility & drawing gesture enablement (always keep scrolling enabled!)
         let shouldShowInk = allowDrawing && controller.showOverlayInk
         if coord.lastShowOverlay != shouldShowInk {
+            coord.cancelPendingDrawingSync()
             coord.lastShowOverlay = shouldShowInk
             canvas.drawingGestureRecognizer.isEnabled = shouldShowInk
             coord.suppressDelegate = true
@@ -353,6 +373,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
         // 6. Sync external drawing load/clear (never serialize mid-stroke!)
         if coord.lastDrawingRevision != drawingRevision {
+            coord.cancelPendingDrawingSync()
             coord.lastDrawingRevision = drawingRevision
             if shouldShowInk {
                 coord.suppressDelegate = true
@@ -380,6 +401,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     }
 
     public static func dismantleUIView(_ uiView: GoodNotesCanvasHostView, coordinator: Coordinator) {
+        coordinator.flushPendingDrawingSync(forceImmediate: true)
         if coordinator.lastToolPickerAttached {
             coordinator.lastToolPickerAttached = false
             Task { @MainActor in
@@ -420,6 +442,9 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         private var hasAppliedInitialFit: Bool = false
         private var contentCardsBottomY: CGFloat = 0.0
         private var documentHeight: CGFloat = 900.0
+        private var lastAppliedBgTransform: CGAffineTransform?
+        private var pendingDrawingSyncWorkItem: DispatchWorkItem?
+        private var hasPendingDrawingSync: Bool = false
 
         init(parent: AnnotatedQuestionCanvas) {
             self.parent = parent
@@ -431,13 +456,14 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             showAnswer: Bool,
             isLoadingAnswerImages: Bool,
             hasAnswerMarkdown: Bool,
-            drawingBoundsMaxY: CGFloat,
+            drawingBoundsMaxY: @autoclosure () -> CGFloat,
             force: Bool
         ) {
             let qSig = images.map { "\(ObjectIdentifier($0).hashValue)" }.joined(separator: ",")
             let aSig = showAnswer ? answerImages.map { "\(ObjectIdentifier($0).hashValue)" }.joined(separator: ",") : ""
             let sig = "\(qSig)|\(showAnswer)|\(isLoadingAnswerImages)|\(hasAnswerMarkdown)|\(parent.infiniteVerticalWriting)|\(aSig)"
             guard force || sig != lastContentSignature else { return }
+            let resolvedDrawingMaxY = drawingBoundsMaxY()
             let questionChanged = !lastContentSignature.hasPrefix("\(qSig)|")
             lastContentSignature = sig
 
@@ -502,7 +528,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
             contentCardsBottomY = y
             let initialExtraWriting: CGFloat = parent.infiniteVerticalWriting ? 1400 : 420
-            let drawingRequiredHeight: CGFloat = drawingBoundsMaxY > 1 ? (drawingBoundsMaxY + (parent.infiniteVerticalWriting ? 900 : 480)) : 0
+            let drawingRequiredHeight: CGFloat = resolvedDrawingMaxY > 1 ? (resolvedDrawingMaxY + (parent.infiniteVerticalWriting ? 900 : 480)) : 0
             let baseTargetHeight = min(Self.maxInfiniteHeight, max(720, y + initialExtraWriting, drawingRequiredHeight))
             documentHeight = questionChanged ? baseTargetHeight : max(documentHeight, baseTargetHeight)
 
@@ -567,7 +593,17 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             if preserveScrollPosition {
                 canvas.contentOffset = savedOffset
             }
+            lastAppliedBgTransform = nil
             syncBackgroundTransform(animated: false)
+        }
+
+        private static func transformsNearlyEqual(_ lhs: CGAffineTransform, _ rhs: CGAffineTransform) -> Bool {
+            abs(lhs.a - rhs.a) < 1e-4
+                && abs(lhs.d - rhs.d) < 1e-4
+                && abs(lhs.tx - rhs.tx) < 0.05
+                && abs(lhs.ty - rhs.ty) < 0.05
+                && abs(lhs.b - rhs.b) < 1e-4
+                && abs(lhs.c - rhs.c) < 1e-4
         }
 
         func syncBackgroundTransform(animated: Bool) {
@@ -575,6 +611,10 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
                   let host = hostView,
                   let bg = backgroundContentView else { return }
             let matrix = canvas.drawingToHostTransform(in: host)
+            if !animated, let prev = lastAppliedBgTransform, Self.transformsNearlyEqual(prev, matrix) {
+                return
+            }
+            lastAppliedBgTransform = matrix
             if animated {
                 bg.layer.position = .zero
                 bg.transform = matrix
@@ -786,20 +826,55 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
         // MARK: PKCanvasViewDelegate
 
-        public func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-            Task { @MainActor in
-                parent.controller.activeCanvasID = "overlay"
-            }
+        func cancelPendingDrawingSync() {
+            pendingDrawingSyncWorkItem?.cancel()
+            pendingDrawingSyncWorkItem = nil
+            hasPendingDrawingSync = false
         }
 
-        public func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-            guard !suppressDelegate else { return }
-            let updated = canvasView.drawing
+        func flushPendingDrawingSync(forceImmediate: Bool) {
+            guard hasPendingDrawingSync, let canvas = canvasView else { return }
+            if !forceImmediate && canvas.isActivelyDrawing {
+                scheduleCoalescedDrawingSync()
+                return
+            }
+            pendingDrawingSyncWorkItem?.cancel()
+            pendingDrawingSyncWorkItem = nil
+            hasPendingDrawingSync = false
+
+            let updated = canvas.drawing
             if !updated.bounds.isNull {
                 ensureHeightCovers(strokeMaxY: updated.bounds.maxY)
             }
             parent.overlayDrawing = updated
             parent.onOverlayChanged(updated)
+        }
+
+        private func scheduleCoalescedDrawingSync() {
+            pendingDrawingSyncWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.flushPendingDrawingSync(forceImmediate: false)
+            }
+            pendingDrawingSyncWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        }
+
+        public func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            // Postpone SwiftUI state/binding sync while consecutive strokes are being written
+            // so rapid math/Chinese strokes never suffer main-thread SwiftUI diff hitches.
+            pendingDrawingSyncWorkItem?.cancel()
+            pendingDrawingSyncWorkItem = nil
+            Task { @MainActor in
+                if parent.controller.activeCanvasID != "overlay" {
+                    parent.controller.activeCanvasID = "overlay"
+                }
+            }
+        }
+
+        public func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !suppressDelegate else { return }
+            hasPendingDrawingSync = true
+            scheduleCoalescedDrawingSync()
         }
 
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
@@ -1048,6 +1123,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         }
 
         if coord.lastDrawingRevision != drawingRevision {
+            coord.cancelPendingDrawingSync()
             coord.lastDrawingRevision = drawingRevision
             coord.suppressDelegate = true
             canvas.drawing = drawing
@@ -1067,6 +1143,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: GoodNotesCanvasHostView, coordinator: Coordinator) {
+        coordinator.flushPendingDrawingSync(forceImmediate: true)
         if coordinator.lastToolPickerAttached {
             coordinator.lastToolPickerAttached = false
             Task { @MainActor in
@@ -1102,6 +1179,9 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
 
         private var currentFitScale: CGFloat = 1.0
         private var hasAppliedInitialFit: Bool = false
+        private var lastAppliedBgTransform: CGAffineTransform?
+        private var pendingDrawingSyncWorkItem: DispatchWorkItem?
+        private var hasPendingDrawingSync: Bool = false
 
         init(parent: GoodNotesScratchpadCanvasRepresentable) {
             self.parent = parent
@@ -1126,7 +1206,17 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             if preserveScrollPosition {
                 canvas.contentOffset = savedOffset
             }
+            lastAppliedBgTransform = nil
             syncBackgroundTransform(animated: false)
+        }
+
+        private static func transformsNearlyEqual(_ lhs: CGAffineTransform, _ rhs: CGAffineTransform) -> Bool {
+            abs(lhs.a - rhs.a) < 1e-4
+                && abs(lhs.d - rhs.d) < 1e-4
+                && abs(lhs.tx - rhs.tx) < 0.05
+                && abs(lhs.ty - rhs.ty) < 0.05
+                && abs(lhs.b - rhs.b) < 1e-4
+                && abs(lhs.c - rhs.c) < 1e-4
         }
 
         func syncBackgroundTransform(animated: Bool) {
@@ -1134,6 +1224,10 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
                   let host = hostView,
                   let bg = backgroundContentView else { return }
             let matrix = canvas.drawingToHostTransform(in: host)
+            if !animated, let prev = lastAppliedBgTransform, Self.transformsNearlyEqual(prev, matrix) {
+                return
+            }
+            lastAppliedBgTransform = matrix
             if animated {
                 bg.layer.position = .zero
                 bg.transform = matrix
@@ -1181,12 +1275,18 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             guard let canvas = canvasView else { return }
             let scaledWidth = Self.pageWidth * canvas.zoomScale
             let horizInset = max(Self.horizontalPadding / 2.0, (viewportSize.width - scaledWidth) / 2.0)
-            canvas.contentInset = UIEdgeInsets(
+            let desired = UIEdgeInsets(
                 top: 10,
                 left: horizInset,
                 bottom: parent.bottomContentInset,
                 right: horizInset
             )
+            if abs(canvas.contentInset.left - desired.left) > 0.5
+                || abs(canvas.contentInset.right - desired.right) > 0.5
+                || abs(canvas.contentInset.top - desired.top) > 0.5
+                || abs(canvas.contentInset.bottom - desired.bottom) > 0.5 {
+                canvas.contentInset = desired
+            }
             canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
         }
 
@@ -1250,20 +1350,53 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             }
         }
 
-        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
-            Task { @MainActor in
-                parent.controller.activeCanvasID = "scratchpad"
-            }
+        func cancelPendingDrawingSync() {
+            pendingDrawingSyncWorkItem?.cancel()
+            pendingDrawingSyncWorkItem = nil
+            hasPendingDrawingSync = false
         }
 
-        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-            guard !suppressDelegate else { return }
-            let updated = canvasView.drawing
+        func flushPendingDrawingSync(forceImmediate: Bool) {
+            guard hasPendingDrawingSync, let canvas = canvasView else { return }
+            if !forceImmediate && canvas.isActivelyDrawing {
+                scheduleCoalescedDrawingSync()
+                return
+            }
+            pendingDrawingSyncWorkItem?.cancel()
+            pendingDrawingSyncWorkItem = nil
+            hasPendingDrawingSync = false
+
+            let updated = canvas.drawing
             if !updated.bounds.isNull, updated.bounds.maxY > currentPageHeight - 600 {
                 resizePageHeight(max(currentPageHeight + 900, updated.bounds.maxY + 800), preserveScrollPosition: true)
             }
             parent.drawing = updated
             parent.onDrawingChanged(updated)
+        }
+
+        private func scheduleCoalescedDrawingSync() {
+            pendingDrawingSyncWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.flushPendingDrawingSync(forceImmediate: false)
+            }
+            pendingDrawingSyncWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        }
+
+        func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+            pendingDrawingSyncWorkItem?.cancel()
+            pendingDrawingSyncWorkItem = nil
+            Task { @MainActor in
+                if parent.controller.activeCanvasID != "scratchpad" {
+                    parent.controller.activeCanvasID = "scratchpad"
+                }
+            }
+        }
+
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            guard !suppressDelegate else { return }
+            hasPendingDrawingSync = true
+            scheduleCoalescedDrawingSync()
         }
 
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
@@ -1418,7 +1551,8 @@ public struct MultiPageScratchpadView: View {
 
     private func switchPage(to next: Int) {
         guard next >= 0, next < pageCount, next != currentPage else { return }
-        let saving = drawing
+        let saving = canvasRef?.drawing ?? drawing
+        drawing = saving
         let oldPage = currentPage
         currentPage = next
         Task {
@@ -1429,7 +1563,7 @@ public struct MultiPageScratchpadView: View {
     }
 
     private func addNewPage() {
-        let saving = drawing
+        let saving = canvasRef?.drawing ?? drawing
         let oldPage = currentPage
         pageCount += 1
         currentPage = pageCount - 1
