@@ -217,3 +217,6 @@
 - 本地缓存管理 → 手写草稿：按当前账号和数学/892 工作区匹配，题号/书名搜索，点开只读预览题面笔迹与各页草稿纸，再进入原题继续书写；逐题删除增加确认。已有全屏画布与保存逻辑沿用 Gemini 版本。
 - 离线缓存 → 严选分组：数学严选、892 核心严选、五科严选；按真实 API 分组勾选，合并 UUID 去重，精确下载所选题目与可选答案图片，空选择不回退整库。复用进度、取消及增量补全。
 - 新增测试覆盖严选交集去重、空/失效分组、草稿账号精确隔离和工作区恢复；Linux 本机只作 diff 检查，实际 Swift 编译/模拟器测试由 GitHub Actions 执行。版本 v1.0.19 / Build 20，沿用脚本上传 `Apple:LearningOS-IPA/`，保留 v1.0.18 供回滚。iPad 实机交互待用户安装验证。
+- 最终发布：功能提交 `a6f1896`，GitHub Actions [46488671289](https://github.com/zsyeh/time-tracker/actions/runs/46488671289) 一次构建通过；19 项 iOS 模拟器单测全部通过（测试执行 5.5 秒，含 macOS 编译/模拟器准备的 CI 约 7 分 30 秒，因此超过一分钟目标）。Release 归档和 IPA 校验通过。iPad/iPhone 实机触控与新页面导航待安装验证。
+- 已上传 `Apple:LearningOS-IPA/LearningOS-v1.0.19-unsigned.ipa` 及 `.sha256`，从 iCloud 回读后 SHA-256、ZIP 完整性与 Info.plist 版本校验通过；版本 1.0.19 / Build 20，4,139,751 bytes，SHA-256 `18b0c1b9293cd29068387e95f3e269be2bc713543ceb7e98d130c840bb807750`。
+- 回滚：原远端 `feat/ios-native-app` 仍为 `cc5ba3c`，iCloud 原 `LearningOS-v1.0.18-unsigned.ipa` 和校验文件保留。无需恢复数据库或变更学习数据。本条发布记录为文档提交，不重复构建。
