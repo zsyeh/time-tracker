@@ -190,6 +190,8 @@ final class LearningOSTests: XCTestCase {
 
         FullscreenTopBarConfigStore.saveZoomScale(0.58, defaults: defaults)
         XCTAssertEqual(FullscreenTopBarConfigStore.loadZoomScale(defaults: defaults), 0.58, accuracy: 0.001)
+        FullscreenTopBarConfigStore.saveZoomScale(3.65, defaults: defaults)
+        XCTAssertEqual(FullscreenTopBarConfigStore.loadZoomScale(defaults: defaults), 3.65, accuracy: 0.001)
 
         ctrl.handlePencilProSqueeze()
         XCTAssertTrue(ctrl.showSystemToolPicker)
@@ -569,6 +571,45 @@ final class LearningOSTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: draftsSubdir.path, isDirectory: &isDir) && isDir.boolValue)
 
         await store.clearBoundUserCloudFolder()
+    }
+
+    func testPortableDraftBackupArchiveExportAndTimestampMerge() async throws {
+        let devADir = FileManager.default.temporaryDirectory.appendingPathComponent("DevA-\(UUID().uuidString)", isDirectory: true)
+        let devBDir = FileManager.default.temporaryDirectory.appendingPathComponent("DevB-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: devADir)
+            try? FileManager.default.removeItem(at: devBDir)
+        }
+
+        let storeA = PencilDraftStore(directoryURL: devADir)
+        let storeB = PencilDraftStore(directoryURL: devBDir)
+        let scope = "https://47.95.10.128|u1|drill"
+
+        await storeA.savePortableMeta(PortableDraftMeta(paperStyle: "dot", pageCount: 2, showOverlay: true, updatedAt: 1000), scope: scope, questionUUID: "q-only-a")
+        await storeA.savePortableMeta(PortableDraftMeta(paperStyle: "ruled", pageCount: 1, showOverlay: true, updatedAt: 1000), scope: scope, questionUUID: "q-shared")
+
+        let (archiveURL, fileCount, byteSize) = try await storeA.exportAllDraftsArchive()
+        defer { try? FileManager.default.removeItem(at: archiveURL) }
+        XCTAssertEqual(fileCount, 2)
+        XCTAssertGreaterThan(byteSize, 0)
+
+        // Device B already has a newer draft for q-shared (written 10s later)
+        await storeB.savePortableMeta(PortableDraftMeta(paperStyle: "blank", pageCount: 4, showOverlay: false, updatedAt: 9999), scope: scope, questionUUID: "q-shared")
+        let sharedMetaURL = devBDir.appendingPathComponent("u1_drill/q-shared/meta.json")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: sharedMetaURL.path)
+
+        let result = try await storeB.importDraftsArchive(from: archiveURL)
+        XCTAssertEqual(result.totalInArchive, 2)
+        XCTAssertEqual(result.importedFiles, 1)
+        XCTAssertEqual(result.skippedOlderFiles, 1)
+
+        let importedA = await storeB.loadPortableMeta(scope: scope, questionUUID: "q-only-a")
+        XCTAssertEqual(importedA?.paperStyle, "dot")
+        XCTAssertEqual(importedA?.pageCount, 2)
+
+        let preservedB = await storeB.loadPortableMeta(scope: scope, questionUUID: "q-shared")
+        XCTAssertEqual(preservedB?.paperStyle, "blank")
+        XCTAssertEqual(preservedB?.pageCount, 4)
     }
 
     @MainActor

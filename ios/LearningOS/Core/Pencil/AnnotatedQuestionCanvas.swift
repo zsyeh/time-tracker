@@ -167,6 +167,10 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     public var drawingRevision: Int
     public let controller: PencilToolController
     public var externalZoomMultiplier: CGFloat? = nil
+    /// Increment ONLY when the user explicitly taps external +/-/reset zoom controls.
+    /// Pinch-to-zoom reports its scale upward for display without bumping this revision,
+    /// guaranteeing a pinch gesture can NEVER echo back into `applyExternalZoomMultiplier`.
+    public var externalZoomCommandRevision: Int = 0
     public var minimumZoomMultiplier: CGFloat = 0.4
     public var bottomContentInset: CGFloat = 128
     public var allowDrawing: Bool = true
@@ -188,6 +192,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         drawingRevision: Int = 0,
         controller: PencilToolController,
         externalZoomMultiplier: CGFloat? = nil,
+        externalZoomCommandRevision: Int = 0,
         minimumZoomMultiplier: CGFloat = 0.4,
         bottomContentInset: CGFloat = 128,
         allowDrawing: Bool = true,
@@ -208,6 +213,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         self.drawingRevision = drawingRevision
         self.controller = controller
         self.externalZoomMultiplier = externalZoomMultiplier
+        self.externalZoomCommandRevision = externalZoomCommandRevision
         self.minimumZoomMultiplier = minimumZoomMultiplier
         self.bottomContentInset = bottomContentInset
         self.allowDrawing = allowDrawing
@@ -270,6 +276,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         coord.lastShowOverlay = inkVisible
         coord.lastToolPickerAttached = false
         coord.lastExternalZoom = externalZoomMultiplier
+        coord.lastExternalZoomCommandRevision = externalZoomCommandRevision
         coord.lastPaperStyle = writingPaperStyle
         coord.lastDarkBackground = isDarkBackground
 
@@ -363,8 +370,10 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             coord.syncToolPicker(visible: shouldAttachToolPicker, for: canvas)
         }
 
-        // 8. Sync external zoom multiplier (e.g. Fullscreen +/- buttons)
-        if let targetMult = externalZoomMultiplier, coord.lastExternalZoom != targetMult {
+        // 8. Sync explicit external zoom button commands ONLY (never echo back from pinch-to-zoom!)
+        if coord.lastExternalZoomCommandRevision != externalZoomCommandRevision,
+           let targetMult = externalZoomMultiplier {
+            coord.lastExternalZoomCommandRevision = externalZoomCommandRevision
             coord.lastExternalZoom = targetMult
             coord.applyExternalZoomMultiplier(targetMult)
         }
@@ -402,6 +411,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         var lastShowOverlay: Bool = true
         var lastToolPickerAttached: Bool = false
         var lastExternalZoom: CGFloat?
+        var lastExternalZoomCommandRevision: Int = 0
         var lastPaperStyle: ScratchpadPaperStyle = .blank
         var lastDarkBackground: Bool = false
 
@@ -650,16 +660,27 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             canvas.maximumZoomScale = max(currentFitScale * 4.0, 3.0)
             let target = min(canvas.maximumZoomScale, max(canvas.minimumZoomScale, currentFitScale * multiplier))
             let viewport = canvas.bounds.size
-            let centerYCanonical = (canvas.contentOffset.y + viewport.height * 0.35) / max(0.01, canvas.zoomScale)
+            let oldZoom = max(0.01, canvas.zoomScale)
+            let centerXCanonical = (canvas.contentOffset.x + viewport.width * 0.5) / oldZoom
+            let centerYCanonical = (canvas.contentOffset.y + viewport.height * 0.5) / oldZoom
 
             UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
                 canvas.zoomScale = target
                 canvas.contentSize = CGSize(width: Self.canonicalWidth * target, height: self.documentHeight * target)
                 self.updateInsetsAndCentering(viewportSize: viewport)
-                let maxY = max(-canvas.contentInset.top, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
-                let targetY = min(maxY, max(-canvas.contentInset.top, centerYCanonical * target - viewport.height * 0.35))
-                let targetX = -canvas.contentInset.left
-                canvas.contentOffset = CGPoint(x: targetX, y: targetY)
+                let minX = -canvas.contentInset.left
+                let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
+                let minY = -canvas.contentInset.top
+                let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
+
+                let desiredX = target <= self.currentFitScale * 1.02
+                    ? minX
+                    : (centerXCanonical * target - viewport.width * 0.5)
+                let desiredY = centerYCanonical * target - viewport.height * 0.5
+                canvas.contentOffset = CGPoint(
+                    x: min(maxX, max(minX, desiredX)),
+                    y: min(maxY, max(minY, desiredY))
+                )
                 self.syncBackgroundTransform(animated: true)
             }
         }
@@ -668,12 +689,18 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             guard let canvas = canvasView else { return }
             let scaledWidth = Self.canonicalWidth * canvas.zoomScale
             let horizInset = max(Self.horizontalPadding / 2.0, (viewportSize.width - scaledWidth) / 2.0)
-            canvas.contentInset = UIEdgeInsets(
+            let desired = UIEdgeInsets(
                 top: 12,
                 left: horizInset,
                 bottom: parent.bottomContentInset,
                 right: horizInset
             )
+            if abs(canvas.contentInset.left - desired.left) > 0.5
+                || abs(canvas.contentInset.right - desired.right) > 0.5
+                || abs(canvas.contentInset.top - desired.top) > 0.5
+                || abs(canvas.contentInset.bottom - desired.bottom) > 0.5 {
+                canvas.contentInset = desired
+            }
             canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
         }
 

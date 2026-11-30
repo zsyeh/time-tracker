@@ -73,14 +73,14 @@ public enum FullscreenTopBarConfigStore {
 
     public static func loadZoomScale(defaults: UserDefaults = .standard) -> CGFloat {
         let val = defaults.double(forKey: zoomKey)
-        if val >= 0.4 && val <= 3.0 {
+        if val >= 0.4 && val <= 4.0 {
             return CGFloat(val)
         }
         return 1.0
     }
 
     public static func saveZoomScale(_ scale: CGFloat, defaults: UserDefaults = .standard) {
-        let clamped = max(0.4, min(3.0, Double(scale)))
+        let clamped = max(0.4, min(4.0, Double(scale)))
         defaults.set(clamped, forKey: zoomKey)
     }
 }
@@ -107,6 +107,7 @@ public struct FullscreenQuestionReaderView: View {
     @State private var localDrawingRevision: Int = 0
     @State private var overlayCanvasRef: PKCanvasView?
     @State private var zoomScale: CGFloat = FullscreenTopBarConfigStore.loadZoomScale()
+    @State private var externalZoomCommandRevision: Int = 0
     @State private var enabledButtons: Set<FullscreenTopBarButton> = FullscreenTopBarConfigStore.loadEnabled()
     @State private var showCustomizePopover: Bool = false
     @Environment(\.dismiss) private var dismiss
@@ -115,10 +116,13 @@ public struct FullscreenQuestionReaderView: View {
         enabledButtons.contains(button)
     }
 
-    private func updateZoomScale(_ newScale: CGFloat) {
-        let clamped = max(0.4, min(3.0, newScale)).rounded(toPlaces: 2)
+    private func updateZoomScale(_ newScale: CGFloat, fromUserButton: Bool = false) {
+        let clamped = max(0.4, min(4.0, newScale)).rounded(toPlaces: 2)
         zoomScale = clamped
         FullscreenTopBarConfigStore.saveZoomScale(clamped)
+        if fromUserButton {
+            externalZoomCommandRevision += 1
+        }
     }
 
     public var body: some View {
@@ -132,6 +136,7 @@ public struct FullscreenQuestionReaderView: View {
                             drawingRevision: drawingRevision + localDrawingRevision,
                             controller: pencilController,
                             externalZoomMultiplier: zoomScale,
+                            externalZoomCommandRevision: externalZoomCommandRevision,
                             minimumZoomMultiplier: 0.4,
                             bottomContentInset: 48,
                             allowDrawing: true,
@@ -139,7 +144,7 @@ public struct FullscreenQuestionReaderView: View {
                             infiniteVerticalWriting: true,
                             writingPaperStyle: pencilController.paperStyle,
                             onZoomMultiplierChanged: { newMult in
-                                updateZoomScale(newMult)
+                                updateZoomScale(newMult, fromUserButton: false)
                             },
                             onOverlayChanged: onOverlayChanged,
                             onCanvasReady: { overlayCanvasRef = $0 }
@@ -167,6 +172,7 @@ public struct FullscreenQuestionReaderView: View {
                                 drawingRevision: 0,
                                 controller: pencilController,
                                 externalZoomMultiplier: zoomScale,
+                                externalZoomCommandRevision: externalZoomCommandRevision,
                                 bottomContentInset: 48,
                                 allowDrawing: false,
                                 isActiveSurface: false,
@@ -247,7 +253,7 @@ public struct FullscreenQuestionReaderView: View {
                             if isEnabled(.zoom) {
                                 HStack(spacing: 1) {
                                     Button {
-                                        updateZoomScale(zoomScale - 0.10)
+                                        updateZoomScale(zoomScale - 0.10, fromUserButton: true)
                                     } label: {
                                         Image(systemName: "minus.magnifyingglass")
                                     }
@@ -255,7 +261,7 @@ public struct FullscreenQuestionReaderView: View {
                                     .disabled(zoomScale <= 0.41)
 
                                     Button {
-                                        updateZoomScale(abs(zoomScale - 1.0) < 0.05 ? 0.60 : 1.0)
+                                        updateZoomScale(abs(zoomScale - 1.0) < 0.05 ? 0.60 : 1.0, fromUserButton: true)
                                     } label: {
                                         Text("\(Int((zoomScale * 100).rounded()))%")
                                             .font(.caption2.monospacedDigit().weight(.medium))
@@ -265,12 +271,12 @@ public struct FullscreenQuestionReaderView: View {
                                     .help("点击在 60% 居中页宽与 100% 满宽间快速切换")
 
                                     Button {
-                                        updateZoomScale(zoomScale + 0.10)
+                                        updateZoomScale(zoomScale + 0.10, fromUserButton: true)
                                     } label: {
                                         Image(systemName: "plus.magnifyingglass")
                                     }
                                     .buttonStyle(.bordered).controlSize(.mini)
-                                    .disabled(zoomScale >= 2.99)
+                                    .disabled(zoomScale >= 3.99)
                                 }
                             }
 

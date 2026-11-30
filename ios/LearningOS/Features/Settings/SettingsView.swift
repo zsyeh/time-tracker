@@ -20,6 +20,8 @@ public struct SettingsView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var exportedFileURL: URL?
+    @State private var isExportingDraftArchive: Bool = false
+    @State private var isImportingDraftArchive: Bool = false
     @State private var iCloudSync = iCloudSyncStatusStore.shared
 
     @State private var newTagName: String = ""
@@ -99,6 +101,71 @@ public struct SettingsView: View {
         )
     }
 
+    private func exportDraftBackupToiCloud() {
+        guard !isExportingDraftArchive else { return }
+        isExportingDraftArchive = true
+        errorMessage = nil
+        statusMessage = "正在打包全部 Apple Pencil 手写草稿…"
+        Task {
+            do {
+                let (archiveURL, fileCount, byteSize) = try await Task.detached(priority: .userInitiated) {
+                    try await PencilDraftStore.shared.exportAllDraftsArchive()
+                }.value
+                isExportingDraftArchive = false
+                let sizeLabel = LocalCacheManagementView.formatBytes(byteSize)
+                statusMessage = "已打包 \(fileCount) 个草稿文件（\(sizeLabel)），请在弹出窗口中选择任意 iCloud Drive 文件夹保存"
+                NativeFolderPickerPresenter.shared.presentExportFile(
+                    url: archiveURL,
+                    onExported: { destURL in
+                        statusMessage = "已成功备份手写草稿至：\(destURL.lastPathComponent)（\(fileCount) 个文件，\(sizeLabel)）"
+                        errorMessage = nil
+                    },
+                    onCancel: {
+                        statusMessage = nil
+                    },
+                    onError: { errMsg in
+                        statusMessage = nil
+                        errorMessage = errMsg
+                    }
+                )
+            } catch {
+                isExportingDraftArchive = false
+                statusMessage = nil
+                errorMessage = "导出草稿备份失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func importDraftBackupFromiCloud() {
+        guard !isImportingDraftArchive else { return }
+        errorMessage = nil
+        NativeFolderPickerPresenter.shared.presentImportFile(
+            onPick: { fileURL in
+                isImportingDraftArchive = true
+                statusMessage = "正在导入并合并手写草稿备份…"
+                Task {
+                    defer { isImportingDraftArchive = false }
+                    do {
+                        let result = try await Task.detached(priority: .userInitiated) {
+                            try await PencilDraftStore.shared.importDraftsArchive(from: fileURL)
+                        }.value
+                        await refreshCacheStats()
+                        errorMessage = nil
+                        statusMessage = "已导入合并 \(result.importedFiles) 个草稿文件（保留本机较新 \(result.skippedOlderFiles) 个，备份包共 \(result.totalInArchive) 个）"
+                    } catch {
+                        statusMessage = nil
+                        errorMessage = "导入草稿备份失败：\(error.localizedDescription)"
+                    }
+                }
+            },
+            onCancel: {},
+            onError: { errMsg in
+                statusMessage = nil
+                errorMessage = errMsg
+            }
+        )
+    }
+
     private var iCloudDraftSyncSection: some View {
         Section {
             Picker("手写草稿一键导出", selection: Binding(
@@ -115,7 +182,39 @@ public struct SettingsView: View {
                 set: { PencilPresetStore.saveDraftExportIncludeQuestion($0) }
             ))
 
-            LabeledContent("存储模式", value: iCloudSync.mode.displayTitle)
+            Button {
+                exportDraftBackupToiCloud()
+            } label: {
+                HStack {
+                    Label(
+                        isExportingDraftArchive ? "正在打包草稿备份…" : "一键备份全部草稿到 iCloud Drive / 文件",
+                        systemImage: "square.and.arrow.up.on.square"
+                    )
+                    Spacer()
+                    if isExportingDraftArchive {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .disabled(isExportingDraftArchive || isImportingDraftArchive)
+
+            Button {
+                importDraftBackupFromiCloud()
+            } label: {
+                HStack {
+                    Label(
+                        isImportingDraftArchive ? "正在导入合并草稿…" : "从 iCloud Drive / 文件恢复并合并草稿",
+                        systemImage: "square.and.arrow.down.on.square"
+                    )
+                    Spacer()
+                    if isImportingDraftArchive {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .disabled(isExportingDraftArchive || isImportingDraftArchive)
+
+            LabeledContent("自动同步模式", value: iCloudSync.mode.displayTitle)
             Toggle("自动同步 Apple Pencil 草稿至 iCloud", isOn: $iCloudSync.isSyncEnabled)
 
             Button {
@@ -123,7 +222,7 @@ public struct SettingsView: View {
             } label: {
                 HStack {
                     Label(
-                        iCloudSync.isBindingFolder ? "正在绑定所选目录…" : "选择 / 更换 iCloud Drive 同步目录",
+                        iCloudSync.isBindingFolder ? "正在绑定所选目录…" : "绑定自动同步目录（需系统支持文件夹授权）",
                         systemImage: "icloud.and.arrow.up"
                     )
                     Spacer()
@@ -166,9 +265,9 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
-            Text("iCloud Drive 手写草稿同步")
+            Text("iCloud Drive 手写草稿备份与同步")
         } footer: {
-            Text("原生直出系统文件夹选择器（不再嵌套 SwiftUI 弹窗）：请点进目标文件夹后点击右上角「打开」即可绑定，完整支持空文件夹、iCloud Drive 目录与「我的 iPad」本地目录。草稿会自动写入该目录下的 LearningOS-Drafts 子文件夹。")
+            Text("推荐直接使用上方「一键备份全部草稿到 iCloud Drive / 文件」保存 .losdrafts 备份包到任意 iCloud 空文件夹，并在另一台设备点击「恢复并合并草稿」（按时间智能合并、不覆盖较新笔迹，100% 兼容侧载与 iPadOS 26）。注：免费侧载无 iCloud 权限时，系统文件选择器可能会拦截「绑定自动同步目录」的打开按钮。")
         }
     }
 
@@ -599,16 +698,21 @@ public struct ShareLinkSheet: UIViewControllerRepresentable {
     public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-/// Direct UIKit presenter for `UIDocumentPickerViewController` (never embedded inside a SwiftUI `.sheet`).
-/// Embedding `UIDocumentPickerViewController` as a child inside SwiftUI's `UIHostingController` sheet breaks
-/// the remote `DOCRemoteViewController` "Open" button on iPadOS 18+/26 (especially for empty iCloud folders).
-/// Presenting directly on the topmost `UIViewController` and capturing the security-scoped bookmark
-/// synchronously inside `didPickDocumentsAt` resolves the hang completely.
+/// Direct UIKit presenter for `UIDocumentPickerViewController` supporting:
+/// 1. Folder selection (`forOpeningContentTypes: [.folder]`) with synchronous security-scoped bookmark capture
+/// 2. Portable backup export (`forExporting: [url], asCopy: true`) — works 100% on ANY empty iCloud Drive folder even when sideloaded
+/// 3. Portable backup import (`forOpeningContentTypes: [.data, .item], asCopy: true`)
 @MainActor
 public final class NativeFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     public static let shared = NativeFolderPickerPresenter()
 
-    private var onPick: ((URL, Data?) -> Void)?
+    private enum Mode {
+        case folder(onPick: (URL, Data?) -> Void)
+        case exportFile(onExported: (URL) -> Void)
+        case importFile(onPick: (URL) -> Void)
+    }
+
+    private var activeMode: Mode?
     private var onCancel: (() -> Void)?
     private weak var activePicker: UIDocumentPickerViewController?
 
@@ -617,24 +721,54 @@ public final class NativeFolderPickerPresenter: NSObject, UIDocumentPickerDelega
         onCancel: @escaping () -> Void = {},
         onError: @escaping (String) -> Void = { _ in }
     ) {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        present(picker: picker, mode: .folder(onPick: onPick), onCancel: onCancel, onError: onError)
+    }
+
+    public func presentExportFile(
+        url: URL,
+        onExported: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void = {},
+        onError: @escaping (String) -> Void = { _ in }
+    ) {
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.shouldShowFileExtensions = true
+        present(picker: picker, mode: .exportFile(onExported: onExported), onCancel: onCancel, onError: onError)
+    }
+
+    public func presentImportFile(
+        onPick: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void = {},
+        onError: @escaping (String) -> Void = { _ in }
+    ) {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        present(picker: picker, mode: .importFile(onPick: onPick), onCancel: onCancel, onError: onError)
+    }
+
+    private func present(
+        picker: UIDocumentPickerViewController,
+        mode: Mode,
+        onCancel: @escaping () -> Void,
+        onError: @escaping (String) -> Void
+    ) {
         guard let presenterVC = Self.topmostViewController() else {
             onError("未能定位当前窗口，请重试")
             return
         }
 
-        // Dismiss any stale picker if somehow still around
         if let existing = activePicker, existing.presentingViewController != nil {
             existing.dismiss(animated: false)
         }
 
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.shouldShowFileExtensions = true
         picker.modalPresentationStyle = .formSheet
         picker.delegate = self
         picker.presentationController?.delegate = self
 
-        self.onPick = onPick
+        self.activeMode = mode
         self.onCancel = onCancel
         self.activePicker = picker
 
@@ -642,45 +776,80 @@ public final class NativeFolderPickerPresenter: NSObject, UIDocumentPickerDelega
     }
 
     public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        let pickHandler = onPick
+        let mode = activeMode
         let cancelHandler = onCancel
-        onPick = nil
+        activeMode = nil
         onCancel = nil
         activePicker = nil
 
         guard let url = urls.first else {
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true)
+            }
             cancelHandler?()
             return
         }
 
-        // Capture the security-scoped bookmark synchronously inside didPickDocumentsAt
-        // while the system's ephemeral security-scoped sandbox extension is guaranteed active!
-        let granted = url.startAccessingSecurityScopedResource()
-        defer { if granted { url.stopAccessingSecurityScopedResource() } }
-        let bookmark = (try? url.bookmarkData(
-            options: [],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )) ?? (try? url.bookmarkData(
-            options: .minimalBookmark,
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        ))
-
-        pickHandler?(url, bookmark)
+        switch mode {
+        case .folder(let onPick):
+            let granted = url.startAccessingSecurityScopedResource()
+            defer { if granted { url.stopAccessingSecurityScopedResource() } }
+            let bookmark = (try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )) ?? (try? url.bookmarkData(
+                options: .minimalBookmark,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ))
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true) {
+                    onPick(url, bookmark)
+                }
+            } else {
+                onPick(url, bookmark)
+            }
+        case .exportFile(let onExported):
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true) {
+                    onExported(url)
+                }
+            } else {
+                onExported(url)
+            }
+        case .importFile(let onPick):
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true) {
+                    onPick(url)
+                }
+            } else {
+                onPick(url)
+            }
+        case .none:
+            if controller.presentingViewController != nil {
+                controller.dismiss(animated: true)
+            }
+        }
     }
 
     public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         let cancelHandler = onCancel
-        onPick = nil
+        activeMode = nil
         onCancel = nil
         activePicker = nil
-        cancelHandler?()
+        if controller.presentingViewController != nil {
+            controller.dismiss(animated: true) {
+                cancelHandler?()
+            }
+        } else {
+            cancelHandler?()
+        }
     }
 
     public func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         let cancelHandler = onCancel
-        onPick = nil
+        activeMode = nil
         onCancel = nil
         activePicker = nil
         cancelHandler?()

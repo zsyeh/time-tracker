@@ -105,6 +105,38 @@ public struct LocalDraftStats: Equatable {
     public let items: [LocalDraftItem]
 }
 
+public struct DraftBackupFileEntry: Codable, Equatable {
+    public let relativePath: String
+    public let modifiedAt: Double
+    public let data: Data
+}
+
+public struct DraftBackupArchive: Codable, Equatable {
+    public let schemaVersion: Int
+    public let exportedAt: Double
+    public let files: [DraftBackupFileEntry]
+}
+
+public struct DraftBackupImportResult: Equatable {
+    public let importedFiles: Int
+    public let skippedOlderFiles: Int
+    public let totalInArchive: Int
+}
+
+public enum DraftBackupArchiveError: LocalizedError {
+    case noDraftsToExport
+    case invalidArchiveFormat
+
+    public var errorDescription: String? {
+        switch self {
+        case .noDraftsToExport:
+            return "本机暂无可导出的 Apple Pencil 手写草稿"
+        case .invalidArchiveFormat:
+            return "所选文件不是有效的 Learning OS 草稿备份包（.losdrafts）"
+        }
+    }
+}
+
 public enum iCloudFolderBindError: LocalizedError {
     case bookmarkFailed(String)
     case folderNotWritable(String)
@@ -739,6 +771,107 @@ public actor PencilDraftStore {
                 try? fm.removeItem(at: url)
             }
         }
+    }
+
+    // MARK: - Portable Single-File Backup & Restore (.losdrafts — works on ANY iCloud Drive folder!)
+
+    /// Packages all local Apple Pencil overlay drawings, multi-page scratchpads, and metadata
+    /// into a single LZFSE-compressed `.losdrafts` archive ready for `UIDocumentPickerViewController(forExporting:)`.
+    public func exportAllDraftsArchive() throws -> (url: URL, fileCount: Int, byteSize: Int64) {
+        let relFiles = enumerateRelativeDraftFiles(under: localRootDir)
+        guard !relFiles.isEmpty else {
+            throw DraftBackupArchiveError.noDraftsToExport
+        }
+        var entries: [DraftBackupFileEntry] = []
+        entries.reserveCapacity(relFiles.count)
+        for (rel, mtime) in relFiles.sorted(by: { $0.key < $1.key }) {
+            let fullURL = localRootDir.appendingPathComponent(rel)
+            if let data = try? Data(contentsOf: fullURL) {
+                entries.append(DraftBackupFileEntry(
+                    relativePath: rel,
+                    modifiedAt: mtime.timeIntervalSince1970,
+                    data: data
+                ))
+            }
+        }
+        guard !entries.isEmpty else {
+            throw DraftBackupArchiveError.noDraftsToExport
+        }
+
+        let archive = DraftBackupArchive(
+            schemaVersion: 1,
+            exportedAt: Date().timeIntervalSince1970,
+            files: entries
+        )
+        let rawJSON = try JSONEncoder().encode(archive)
+        let payload: Data
+        if let compressed = try? (rawJSON as NSData).compressed(using: .lzfse) as Data {
+            payload = compressed
+        } else {
+            payload = rawJSON
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd-HHmm"
+        let fileName = "LearningOS-Drafts-\(df.string(from: Date())).losdrafts"
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        try payload.write(to: outURL, options: .atomic)
+        return (outURL, entries.count, Int64(payload.count))
+    }
+
+    /// Restores and merges a `.losdrafts` backup archive into local storage using timestamp-aware reconciliation
+    /// (never overwrites a strictly newer local draft).
+    public func importDraftsArchive(from fileURL: URL) throws -> DraftBackupImportResult {
+        let granted = fileURL.startAccessingSecurityScopedResource()
+        defer { if granted { fileURL.stopAccessingSecurityScopedResource() } }
+
+        let raw = try Data(contentsOf: fileURL)
+        let jsonData: Data
+        if let decompressed = try? (raw as NSData).decompressed(using: .lzfse) as Data {
+            jsonData = decompressed
+        } else {
+            jsonData = raw
+        }
+
+        guard let archive = try? JSONDecoder().decode(DraftBackupArchive.self, from: jsonData) else {
+            throw DraftBackupArchiveError.invalidArchiveFormat
+        }
+
+        let fm = FileManager.default
+        var imported = 0
+        var skipped = 0
+
+        for entry in archive.files {
+            // Security guard against path traversal
+            let parts = entry.relativePath.split(separator: "/").map(String.init)
+            guard parts.count == 3,
+                  !parts.contains(".."),
+                  !parts.contains(".") else { continue }
+            let targetURL = localRootDir
+                .appendingPathComponent(parts[0], isDirectory: true)
+                .appendingPathComponent(parts[1], isDirectory: true)
+                .appendingPathComponent(parts[2])
+            guard Self.isDraftPayloadFile(targetURL) else { continue }
+
+            let incomingDate = Date(timeIntervalSince1970: entry.modifiedAt)
+            if fm.fileExists(atPath: targetURL.path),
+               let localDate = (try? targetURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate),
+               localDate.timeIntervalSince(incomingDate) > 2.0 {
+                skipped += 1
+                continue
+            }
+
+            try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try entry.data.write(to: targetURL, options: .atomic)
+            try? fm.setAttributes([.modificationDate: incomingDate], ofItemAtPath: targetURL.path)
+            imported += 1
+        }
+
+        return DraftBackupImportResult(
+            importedFiles: imported,
+            skippedOlderFiles: skipped,
+            totalInArchive: archive.files.count
+        )
     }
 
     private func enumerateRelativeDraftFiles(under root: URL) -> [String: Date] {
