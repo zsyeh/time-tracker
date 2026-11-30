@@ -21,6 +21,9 @@ public actor MediaDiskCache {
     private let memoryCache = NSCache<NSString, UIImage>()
     private var maxBytes: Int64
 
+    private static let maxMBKey = "media_cache_max_mb"
+    private static let unlimitedKey = "media_cache_unlimited"
+
     public init(directoryURL: URL? = nil, maxMegabytes: Int = 500) {
         let baseDir: URL
         if let custom = directoryURL {
@@ -31,22 +34,87 @@ public actor MediaDiskCache {
         }
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         self.mediaDir = baseDir
-        let savedMB = UserDefaults.standard.integer(forKey: "media_cache_max_mb")
-        let effectiveMB = savedMB > 0 ? savedMB : maxMegabytes
-        self.maxBytes = Int64(effectiveMB) * 1024 * 1024
+        if directoryURL == nil && UserDefaults.standard.bool(forKey: Self.unlimitedKey) {
+            self.maxBytes = 0 // 0 means unlimited (no LRU eviction)
+        } else {
+            let savedMB = directoryURL == nil ? UserDefaults.standard.integer(forKey: Self.maxMBKey) : 0
+            let effectiveMB = savedMB > 0 ? savedMB : maxMegabytes
+            self.maxBytes = effectiveMB <= 0 ? 0 : Int64(effectiveMB) * 1024 * 1024
+        }
         self.memoryCache.countLimit = 80
         self.memoryCache.totalCostLimit = 96 * 1024 * 1024
     }
 
+    /// Sets the LRU disk budget in megabytes. Pass `0` for unlimited (recommended for full offline question bank caching).
     public func setMaxMegabytes(_ mb: Int) {
-        let clamped = max(100, min(mb, 4096))
-        UserDefaults.standard.set(clamped, forKey: "media_cache_max_mb")
+        if mb <= 0 {
+            UserDefaults.standard.set(true, forKey: Self.unlimitedKey)
+            UserDefaults.standard.set(0, forKey: Self.maxMBKey)
+            maxBytes = 0
+            return
+        }
+        let clamped = max(100, min(mb, 8192))
+        UserDefaults.standard.set(false, forKey: Self.unlimitedKey)
+        UserDefaults.standard.set(clamped, forKey: Self.maxMBKey)
         maxBytes = Int64(clamped) * 1024 * 1024
         enforceLRU()
     }
 
     public func currentMaxMegabytes() -> Int {
-        Int(maxBytes / (1024 * 1024))
+        maxBytes == 0 ? 0 : Int(maxBytes / (1024 * 1024))
+    }
+
+    public func hasCachedAsset(assetID: Int, workspace: LearningWorkspace) -> Bool {
+        let url = fileURL(for: assetID, workspace: workspace)
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              vals.isRegularFile == true,
+              (vals.fileSize ?? 0) > 0 else {
+            return false
+        }
+        return true
+    }
+
+    /// Streams an asset straight to disk cache without decoding into memory (`NSCache`),
+    /// returning `(downloadedFromNetwork, byteCount)`. Ideal for bulk offline question bank prefetching.
+    @discardableResult
+    public func prefetchAsset(asset: QuestionAssetRef, workspace: LearningWorkspace) async throws -> (Bool, Int64) {
+        let diskURL = fileURL(for: asset.id, workspace: workspace)
+        let tagURL = etagURL(for: asset.id, workspace: workspace)
+        let expectedVersion = Self.extractVersionToken(from: asset)
+        let savedETag = (try? String(contentsOf: tagURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let vals = try? diskURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+           vals.isRegularFile == true,
+           let size = vals.fileSize, size > 0 {
+            if let expectedVer = expectedVersion {
+                if let tag = savedETag, tag.contains(expectedVer) {
+                    return (false, 0)
+                }
+            } else {
+                return (false, 0)
+            }
+        }
+
+        let (data, http) = try await APIClient.shared.requestRaw(
+            method: "GET",
+            path: asset.url,
+            workspace: workspace,
+            ifNoneMatch: savedETag
+        )
+        if http.statusCode == 304 {
+            return (false, 0)
+        }
+        guard !data.isEmpty else {
+            throw APIError.decodingError("题图 #\(asset.id) 返回为空")
+        }
+        try data.write(to: diskURL, options: .atomic)
+        if let newTag = http.value(forHTTPHeaderField: "ETag") {
+            try? newTag.write(to: tagURL, atomically: true, encoding: .utf8)
+        } else if let ver = expectedVersion {
+            try? "\"\(ver)\"".write(to: tagURL, atomically: true, encoding: .utf8)
+        }
+        enforceLRU()
+        return (true, Int64(data.count))
     }
 
     private func fileURL(for assetID: Int, workspace: LearningWorkspace) -> URL {
@@ -256,6 +324,7 @@ public actor MediaDiskCache {
     }
 
     private func enforceLRU() {
+        guard maxBytes > 0 else { return }
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: mediaDir,

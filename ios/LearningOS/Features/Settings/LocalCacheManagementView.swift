@@ -45,6 +45,7 @@ public struct LocalCacheManagementView: View {
             }
 
             overviewSection
+            offlinePreloadSection
             quickCleanupSection
             mediaCacheSection
             databaseCacheSection
@@ -138,7 +139,29 @@ public struct LocalCacheManagementView: View {
         } header: {
             Text("存储概览")
         } footer: {
-            Text("Learning OS 严格按需缓存：仅保存您实际打开过的题目与图片，不会在后台预下载未浏览题库。")
+            Text("默认按需缓存您打开过的题目与图片；如需离线整库刷题，可在下方进入「主动缓存题库到本地」按学科或书目提前下载。")
+        }
+    }
+
+    private var offlinePreloadSection: some View {
+        Section("离线题库预下载") {
+            NavigationLink {
+                OfflineQuestionBankCacheView()
+                    .onDisappear {
+                        Task { await reloadAll() }
+                    }
+            } label: {
+                HStack {
+                    Label("主动缓存题库到本地（按学科 / 书目）", systemImage: "arrow.down.circle.fill")
+                    Spacer()
+                    if QuestionBankOfflineCacher.shared.isCaching {
+                        let c = QuestionBankOfflineCacher.shared
+                        Text(c.totalQuestions > 0 ? "\(c.completedQuestions)/\(c.totalQuestions)" : "下载中…")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
         }
     }
 
@@ -173,12 +196,15 @@ public struct LocalCacheManagementView: View {
                 Text("500 MB").tag(500)
                 Text("1 GB").tag(1024)
                 Text("2 GB").tag(2048)
+                Text("4 GB").tag(4096)
+                Text("无上限").tag(0)
             }
             .onChange(of: maxMediaBudgetMB) { _, newVal in
                 Task {
                     await MediaDiskCache.shared.setMaxMegabytes(newVal)
                     await reloadAll()
-                    showBanner("题图缓存上限已调整为 \(newVal >= 1024 ? "\(newVal / 1024) GB" : "\(newVal) MB")")
+                    let label = newVal == 0 ? "无上限" : (newVal >= 1024 ? "\(newVal / 1024) GB" : "\(newVal) MB")
+                    showBanner("题图缓存上限已调整为 \(label)")
                 }
             }
 

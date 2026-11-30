@@ -12,6 +12,7 @@ import UIKit
 final class GoodNotesPKCanvasView: PKCanvasView {
     var onViewportSizeChanged: ((CGSize) -> Void)?
     var onTransformOrScrollTick: (() -> Void)?
+    weak var trackedZoomView: UIView?
     private var lastReportedSize: CGSize = .zero
 
     override init(frame: CGRect) {
@@ -57,6 +58,61 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         panGestureRecognizer.allowedTouchTypes = directTouch
         pinchGestureRecognizer?.allowedTouchTypes = directTouch
+    }
+
+    /// Finds the exact UIView inside PKCanvasView that carries the zoomed PKDrawing coordinate space.
+    /// Prefers the public `view` handed to `scrollViewWillBeginZooming(_:with:)`, falling back to
+    /// inspecting non-indicator subviews whose local-to-host scale tracks `zoomScale`.
+    func resolveDrawingSpaceView(in host: UIView) -> UIView? {
+        let z = max(0.01, zoomScale)
+        if let zv = trackedZoomView, zv.isDescendant(of: self) {
+            return zv
+        }
+        // Shallow BFS (depth <= 3) to locate the zoomed drawing container without relying on hardcoded indices.
+        var queue: [(UIView, Int)] = subviews.map { ($0, 1) }
+        var fallbackCandidate: UIView?
+        while !queue.isEmpty {
+            let (v, depth) = queue.removeFirst()
+            let className = NSStringFromClass(type(of: v))
+            if className.contains("ScrollIndicator") { continue }
+
+            let p0 = v.convert(.zero, to: host)
+            let pX = v.convert(CGPoint(x: 100, y: 0), to: host)
+            let sx = (pX.x - p0.x) / 100.0
+            if abs(z - 1.0) > 0.02, abs(sx - z) < max(0.03, z * 0.04) {
+                trackedZoomView = v
+                return v
+            }
+            if className.contains("AttachmentView") || className.contains("TiledCanvasView") {
+                fallbackCandidate = v
+            }
+            if depth < 3 {
+                for child in v.subviews {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return fallbackCandidate
+    }
+
+    /// Computes the exact affine transform mapping PKDrawing canonical coordinates `(x, y)` into `host` coordinates.
+    func drawingToHostTransform(in host: UIView) -> CGAffineTransform {
+        let z = max(0.01, zoomScale)
+        if let dv = resolveDrawingSpaceView(in: host) {
+            let p0 = dv.convert(.zero, to: host)
+            let pX = dv.convert(CGPoint(x: 100, y: 0), to: host)
+            let pY = dv.convert(CGPoint(x: 0, y: 100), to: host)
+            let sx = (pX.x - p0.x) / 100.0
+            let sy = (pY.y - p0.y) / 100.0
+            if sx > 0.05, sy > 0.05,
+               abs(sx - z) < max(0.04, z * 0.06),
+               abs(sy - z) < max(0.04, z * 0.06) {
+                return CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: p0.x, ty: p0.y)
+            }
+        }
+        let ox = contentOffset.x
+        let oy = contentOffset.y
+        return CGAffineTransform(a: z, b: 0, c: 0, d: z, tx: -ox, ty: -oy)
     }
 }
 
@@ -505,11 +561,10 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         }
 
         func syncBackgroundTransform(animated: Bool) {
-            guard let canvas = canvasView, let bg = backgroundContentView else { return }
-            let z = canvas.zoomScale
-            let ox = canvas.contentOffset.x
-            let oy = canvas.contentOffset.y
-            let matrix = CGAffineTransform(a: z, b: 0, c: 0, d: z, tx: -ox, ty: -oy)
+            guard let canvas = canvasView,
+                  let host = hostView,
+                  let bg = backgroundContentView else { return }
+            let matrix = canvas.drawingToHostTransform(in: host)
             if animated {
                 bg.layer.position = .zero
                 bg.transform = matrix
@@ -668,16 +723,27 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
         // MARK: UIScrollViewDelegate (Note: intentionally do NOT implement viewForZooming so PKCanvasView zooms its own Metal PKTiledView!)
 
+        public func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            if let view {
+                canvasView?.trackedZoomView = view
+            }
+            syncBackgroundTransform(animated: false)
+        }
+
         public func scrollViewDidScroll(_ scrollView: UIScrollView) {
             syncBackgroundTransform(animated: false)
         }
 
         public func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
+            // Do NOT mutate contentInset mid-pinch (mutating contentInset during an active pinch fights
+            // UIScrollView/PKCanvasView's focal-point math and shifts PKTiledView horizontally!).
             syncBackgroundTransform(animated: false)
         }
 
         public func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            if let view {
+                canvasView?.trackedZoomView = view
+            }
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
             syncBackgroundTransform(animated: false)
             notifyZoomMultiplier(scale: scale)
@@ -1037,11 +1103,10 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         }
 
         func syncBackgroundTransform(animated: Bool) {
-            guard let canvas = canvasView, let bg = backgroundContentView else { return }
-            let z = canvas.zoomScale
-            let ox = canvas.contentOffset.x
-            let oy = canvas.contentOffset.y
-            let matrix = CGAffineTransform(a: z, b: 0, c: 0, d: z, tx: -ox, ty: -oy)
+            guard let canvas = canvasView,
+                  let host = hostView,
+                  let bg = backgroundContentView else { return }
+            let matrix = canvas.drawingToHostTransform(in: host)
             if animated {
                 bg.layer.position = .zero
                 bg.transform = matrix
@@ -1128,16 +1193,25 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             }
         }
 
+        func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            if let view {
+                canvasView?.trackedZoomView = view
+            }
+            syncBackgroundTransform(animated: false)
+        }
+
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             syncBackgroundTransform(animated: false)
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
             syncBackgroundTransform(animated: false)
         }
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            if let view {
+                canvasView?.trackedZoomView = view
+            }
             updateInsetsAndCentering(viewportSize: scrollView.bounds.size)
             syncBackgroundTransform(animated: false)
         }

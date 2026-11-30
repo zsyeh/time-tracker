@@ -541,5 +541,177 @@ final class LearningOSTests: XCTestCase {
         let emptyMedia = await media.stats()
         XCTAssertEqual(emptyMedia.totalBytes, 0)
         XCTAssertEqual(emptyMedia.maxMegabytes, 200)
+
+        // 4. Unlimited budget (0 MB) and hasCachedAsset check
+        await media.setMaxMegabytes(0)
+        let unlimitedCap = await media.currentMaxMegabytes()
+        XCTAssertEqual(unlimitedCap, 0)
+        let hasMissing = await media.hasCachedAsset(assetID: 99999, workspace: .drill)
+        XCTAssertFalse(hasMissing)
+    }
+
+    func testEmptyCloudFolderBindingAndPrecomputedBookmark() async throws {
+        let localDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let emptyTargetDir = FileManager.default.temporaryDirectory.appendingPathComponent("EmptyCloudFolder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyTargetDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: localDir)
+            try? FileManager.default.removeItem(at: emptyTargetDir)
+        }
+
+        let store = PencilDraftStore(directoryURL: localDir)
+        let precomputed = try emptyTargetDir.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let boundName = try await store.bindUserCloudFolder(url: emptyTargetDir, precomputedBookmark: precomputed)
+        XCTAssertEqual(boundName, emptyTargetDir.lastPathComponent)
+
+        let draftsSubdir = emptyTargetDir.appendingPathComponent("LearningOS-Drafts", isDirectory: true)
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: draftsSubdir.path, isDirectory: &isDir) && isDir.boolValue)
+
+        await store.clearBoundUserCloudFolder()
+    }
+
+    @MainActor
+    func testPKCanvasViewZoomStrokeAlignmentZeroDrift() throws {
+        let viewport = CGSize(width: 1024, height: 768)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: viewport))
+        let host = GoodNotesCanvasHostView(frame: window.bounds)
+        window.addSubview(host)
+        window.makeKeyAndVisible()
+
+        let canonicalWidth: CGFloat = 820
+        let docHeight: CGFloat = 1800
+        let bg = host.backgroundContentView
+        let canvas = host.canvasView
+
+        bg.bounds = CGRect(x: 0, y: 0, width: canonicalWidth, height: docHeight)
+        // Bright red vertical stripe centered at canonical x = 410
+        let marker = UIView(frame: CGRect(x: 406, y: 100, width: 8, height: 220))
+        marker.backgroundColor = .red
+        bg.addSubview(marker)
+
+        canvas.minimumZoomScale = 0.2
+        canvas.maximumZoomScale = 4.0
+        canvas.zoomScale = 1.0
+        canvas.contentSize = CGSize(width: canonicalWidth, height: docHeight)
+
+        // Bright blue PKStroke vertically at canonical x = 410
+        let ink = PKInk(.pen, color: .blue)
+        var pts: [PKStrokePoint] = []
+        for step in 0...20 {
+            let y = 100.0 + CGFloat(step) * 11.0
+            pts.append(PKStrokePoint(
+                location: CGPoint(x: 410, y: y),
+                timeOffset: TimeInterval(step) * 0.01,
+                size: CGSize(width: 10, height: 10),
+                opacity: 1.0,
+                force: 1.0,
+                azimuth: 0,
+                altitude: .pi / 2
+            ))
+        }
+        let path = PKStrokePath(controlPoints: pts, creationDate: Date())
+        canvas.drawing = PKDrawing(strokes: [PKStroke(ink: ink, path: path)])
+
+        func dumpHierarchy(_ view: UIView, indent: String = "") -> String {
+            var lines: [String] = []
+            let cls = NSStringFromClass(type(of: view))
+            let p0 = view.convert(.zero, to: host)
+            let pX = view.convert(CGPoint(x: 100, y: 0), to: host)
+            lines.append("\(indent)\(cls) frame=\(NSCoder.string(for: view.frame)) bounds=\(NSCoder.string(for: view.bounds)) p0=\(NSCoder.string(for: p0)) sx=\(String(format: "%.3f", (pX.x - p0.x)/100))")
+            for sub in view.subviews where !NSStringFromClass(type(of: sub)).contains("ScrollIndicator") {
+                lines.append(dumpHierarchy(sub, indent: indent + "  "))
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        func findColorCentroidX(in image: UIImage, targetBlue: Bool) -> CGFloat? {
+            guard let cg = image.cgImage else { return nil }
+            let w = cg.width
+            let h = cg.height
+            let bytesPerPixel = 4
+            let bytesPerRow = w * bytesPerPixel
+            var data = [UInt8](repeating: 0, count: h * bytesPerRow)
+            guard let ctx = CGContext(
+                data: &data,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var sumX: Double = 0
+            var count: Double = 0
+            for y in 0..<h {
+                for x in 0..<w {
+                    let idx = y * bytesPerRow + x * bytesPerPixel
+                    let r = Int(data[idx])
+                    let g = Int(data[idx + 1])
+                    let b = Int(data[idx + 2])
+                    let a = Int(data[idx + 3])
+                    if a < 80 { continue }
+                    if targetBlue {
+                        if b > 140 && b > r + 60 && b > g + 60 {
+                            sumX += Double(x)
+                            count += 1
+                        }
+                    } else {
+                        if r > 140 && r > b + 60 && r > g + 60 {
+                            sumX += Double(x)
+                            count += 1
+                        }
+                    }
+                }
+            }
+            guard count > 10 else { return nil }
+            return CGFloat(sumX / count) / image.scale
+        }
+
+        let cases: [(name: String, zoom: CGFloat, offset: CGPoint)] = [
+            ("fit-1.22x", 1.22, CGPoint(x: -12, y: -12)),
+            ("pinch-in-2.20x", 2.20, CGPoint(x: 380, y: 80)),
+            ("pinch-in-3.00x", 3.00, CGPoint(x: 700, y: 120)),
+            ("zoom-out-0.65x", 0.65, CGPoint(x: -245, y: -12)),
+        ]
+
+        for c in cases {
+            canvas.zoomScale = c.zoom
+            let scaledW = canonicalWidth * c.zoom
+            let horizInset = max(12.0, (viewport.width - scaledW) / 2.0)
+            canvas.contentInset = UIEdgeInsets(top: 12, left: horizInset, bottom: 24, right: horizInset)
+            canvas.contentSize = CGSize(width: scaledW, height: docHeight * c.zoom)
+            canvas.contentOffset = c.offset
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+
+            let m = canvas.drawingToHostTransform(in: host)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bg.layer.position = .zero
+            bg.layer.setAffineTransform(m)
+            CATransaction.commit()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            let renderRect = CGRect(origin: .zero, size: viewport)
+            let bgSnap = UIGraphicsImageRenderer(size: viewport, format: fmt).image { _ in
+                host.backgroundClipView.drawHierarchy(in: renderRect, afterScreenUpdates: true)
+            }
+            let inkSnap = UIGraphicsImageRenderer(size: viewport, format: fmt).image { _ in
+                canvas.drawHierarchy(in: renderRect, afterScreenUpdates: true)
+            }
+
+            let bgX = findColorCentroidX(in: bgSnap, targetBlue: false)
+            let inkX = findColorCentroidX(in: inkSnap, targetBlue: true)
+            let diag = "[\(c.name)] zoom=\(c.zoom) offset=\(c.offset) inset=\(canvas.contentInset) bgX=\(String(describing: bgX)) inkX=\(String(describing: inkX)) matrix=\(m)\n\(dumpHierarchy(canvas))"
+            print("ZOOM_DIAG:", diag)
+            XCTAssertNotNil(bgX, "Red background marker not found: \(diag)")
+            if let bx = bgX, let ix = inkX {
+                XCTAssertEqual(ix, bx, accuracy: 4.0, "Stroke drifted horizontally vs background! \(diag)")
+            }
+        }
     }
 }

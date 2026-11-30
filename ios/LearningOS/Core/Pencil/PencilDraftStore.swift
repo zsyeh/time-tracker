@@ -158,7 +158,7 @@ public final class iCloudSyncStatusStore {
 
     /// Binds a user-picked folder immediately on a background task (typically <100ms),
     /// updates UI state at once, and kicks off non-blocking two-way sync in the background.
-    public func bindFolder(url: URL) async throws {
+    public func bindFolder(url: URL, precomputedBookmark: Data? = nil) async throws {
         isBindingFolder = true
         lastSyncError = nil
         let displayName = url.lastPathComponent.isEmpty ? "iCloud Drive" : url.lastPathComponent
@@ -167,7 +167,7 @@ public final class iCloudSyncStatusStore {
 
         do {
             let boundName = try await Task.detached(priority: .userInitiated) {
-                try await PencilDraftStore.shared.bindUserCloudFolder(url: url)
+                try await PencilDraftStore.shared.bindUserCloudFolder(url: url, precomputedBookmark: precomputedBookmark)
             }.value
             mode = .userBoundFolder(folderName: boundName)
             isSyncEnabled = true
@@ -282,21 +282,18 @@ public actor PencilDraftStore {
         return .localOnly
     }
 
-    /// Creates a security-scoped bookmark for the picked folder and verifies `LearningOS-Drafts/`
-    /// can be created right away (zero blocking NSFileCoordinator stalls).
+    /// Creates (or stores a synchronously captured) security-scoped bookmark for the picked folder
+    /// and verifies `LearningOS-Drafts/` can be created right away (supports empty iCloud folders
+    /// with zero blocking NSFileCoordinator stalls).
     @discardableResult
-    public func bindUserCloudFolder(url: URL) throws -> String {
+    public func bindUserCloudFolder(url: URL, precomputedBookmark: Data? = nil) throws -> String {
         let granted = url.startAccessingSecurityScopedResource()
         defer { if granted { url.stopAccessingSecurityScopedResource() } }
 
         let bookmark: Data
-        do {
-            bookmark = try url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
-        } catch {
+        if let precomputedBookmark, !precomputedBookmark.isEmpty {
+            bookmark = precomputedBookmark
+        } else {
             do {
                 bookmark = try url.bookmarkData(
                     options: [],
@@ -304,19 +301,38 @@ public actor PencilDraftStore {
                     relativeTo: nil
                 )
             } catch {
-                throw iCloudFolderBindError.bookmarkFailed(error.localizedDescription)
+                do {
+                    bookmark = try url.bookmarkData(
+                        options: .minimalBookmark,
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
+                    )
+                } catch {
+                    throw iCloudFolderBindError.bookmarkFailed(error.localizedDescription)
+                }
             }
         }
 
-        // Verify we can actually create/access the LearningOS-Drafts subfolder without hanging.
-        let draftsDir = url.appendingPathComponent("LearningOS-Drafts", isDirectory: true)
+        // Verify we can actually create/access the LearningOS-Drafts subfolder (works even on brand-new empty folders).
+        var targetURL = url
+        var resolvedGranted = false
+        if !granted {
+            var isStale = false
+            if let resolved = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) {
+                targetURL = resolved
+                resolvedGranted = resolved.startAccessingSecurityScopedResource()
+            }
+        }
+        defer { if resolvedGranted { targetURL.stopAccessingSecurityScopedResource() } }
+
+        let draftsDir = targetURL.appendingPathComponent("LearningOS-Drafts", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: draftsDir, withIntermediateDirectories: true)
         } catch {
             throw iCloudFolderBindError.folderNotWritable(error.localizedDescription)
         }
 
-        let folderName = url.lastPathComponent.isEmpty ? "iCloud Drive" : url.lastPathComponent
+        let folderName = targetURL.lastPathComponent.isEmpty ? "iCloud Drive" : targetURL.lastPathComponent
         UserDefaults.standard.set(bookmark, forKey: Self.bookmarkDefaultsKey)
         UserDefaults.standard.set(folderName, forKey: Self.boundFolderNameDefaultsKey)
         return folderName

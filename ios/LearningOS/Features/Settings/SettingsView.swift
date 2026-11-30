@@ -20,7 +20,6 @@ public struct SettingsView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var exportedFileURL: URL?
-    @State private var showCloudFolderPicker: Bool = false
     @State private var iCloudSync = iCloudSyncStatusStore.shared
 
     @State private var newTagName: String = ""
@@ -72,27 +71,32 @@ public struct SettingsView: View {
                 ShareLinkSheet(activityItems: [url])
             }
         }
-        .sheet(isPresented: $showCloudFolderPicker) {
-            FolderPickerSheet { folder in
-                showCloudFolderPicker = false
+    }
+
+    private func openNativeCloudFolderPicker() {
+        errorMessage = nil
+        NativeFolderPickerPresenter.shared.presentFolderPicker(
+            onPick: { folder, bookmark in
                 errorMessage = nil
-                statusMessage = "正在绑定目录「\(folder.lastPathComponent)」…"
+                statusMessage = "已选择「\(folder.lastPathComponent)」，正在验证写入权限…"
                 Task {
                     do {
-                        try await iCloudSync.bindFolder(url: folder)
+                        try await iCloudSync.bindFolder(url: folder, precomputedBookmark: bookmark)
                         errorMessage = nil
-                        statusMessage = "已绑定 iCloud Drive 目录：\(folder.lastPathComponent)"
+                        statusMessage = "已绑定同步目录：\(folder.lastPathComponent)"
                         await refreshCacheStats()
                     } catch {
                         statusMessage = nil
                         errorMessage = "绑定目录失败：\(error.localizedDescription)"
                     }
                 }
-            } onCancel: {
-                showCloudFolderPicker = false
+            },
+            onCancel: {},
+            onError: { errMsg in
+                statusMessage = nil
+                errorMessage = errMsg
             }
-            .ignoresSafeArea()
-        }
+        )
     }
 
     private var iCloudDraftSyncSection: some View {
@@ -115,7 +119,7 @@ public struct SettingsView: View {
             Toggle("自动同步 Apple Pencil 草稿至 iCloud", isOn: $iCloudSync.isSyncEnabled)
 
             Button {
-                showCloudFolderPicker = true
+                openNativeCloudFolderPicker()
             } label: {
                 HStack {
                     Label(
@@ -164,7 +168,7 @@ public struct SettingsView: View {
         } header: {
             Text("iCloud Drive 手写草稿同步")
         } footer: {
-            Text("若通过付费证书或支持 iCloud 权限的方式签名，会自动启用原生 iCloud Drive「Learning OS」容器；若使用免费侧载自签，可点击上方绑定任意 iCloud Drive 文件夹，照样在 iPad 与 iPhone 间跨设备同步每题笔迹与草稿纸。")
+            Text("原生直出系统文件夹选择器（不再嵌套 SwiftUI 弹窗）：请点进目标文件夹后点击右上角「打开」即可绑定，完整支持空文件夹、iCloud Drive 目录与「我的 iPad」本地目录。草稿会自动写入该目录下的 LearningOS-Drafts 子文件夹。")
         }
     }
 
@@ -293,7 +297,29 @@ public struct SettingsView: View {
     }
 
     private var offlineAndDraftCacheSection: some View {
-        Section("本地缓存管理与离线队列") {
+        Section("本地缓存管理与离线题库") {
+            NavigationLink {
+                OfflineQuestionBankCacheView()
+                    .onDisappear {
+                        Task { await refreshCacheStats() }
+                    }
+            } label: {
+                HStack {
+                    Label("主动缓存题库到本地（离线刷题）", systemImage: "arrow.down.circle")
+                    Spacer()
+                    if QuestionBankOfflineCacher.shared.isCaching {
+                        let c = QuestionBankOfflineCacher.shared
+                        Text(c.totalQuestions > 0 ? "\(c.completedQuestions)/\(c.totalQuestions)" : "准备中…")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        Text("\(cachedQuestionCount) 题")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
             NavigationLink {
                 LocalCacheManagementView()
                     .onDisappear {
@@ -573,50 +599,106 @@ public struct ShareLinkSheet: UIViewControllerRepresentable {
     public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-/// Native UIKit folder picker (`UIDocumentPickerViewController`) replacing SwiftUI `.fileImporter`,
-/// eliminating the iPadOS 18+/26 bug where tapping "Open" on an iCloud Drive folder hangs or drops callbacks.
-public struct FolderPickerSheet: UIViewControllerRepresentable {
-    public let onPick: (URL) -> Void
-    public let onCancel: () -> Void
+/// Direct UIKit presenter for `UIDocumentPickerViewController` (never embedded inside a SwiftUI `.sheet`).
+/// Embedding `UIDocumentPickerViewController` as a child inside SwiftUI's `UIHostingController` sheet breaks
+/// the remote `DOCRemoteViewController` "Open" button on iPadOS 18+/26 (especially for empty iCloud folders).
+/// Presenting directly on the topmost `UIViewController` and capturing the security-scoped bookmark
+/// synchronously inside `didPickDocumentsAt` resolves the hang completely.
+@MainActor
+public final class NativeFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    public static let shared = NativeFolderPickerPresenter()
 
-    public init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void = {}) {
-        self.onPick = onPick
-        self.onCancel = onCancel
-    }
+    private var onPick: ((URL, Data?) -> Void)?
+    private var onCancel: (() -> Void)?
+    private weak var activePicker: UIDocumentPickerViewController?
 
-    public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+    public func presentFolderPicker(
+        onPick: @escaping (URL, Data?) -> Void,
+        onCancel: @escaping () -> Void = {},
+        onError: @escaping (String) -> Void = { _ in }
+    ) {
+        guard let presenterVC = Self.topmostViewController() else {
+            onError("未能定位当前窗口，请重试")
+            return
+        }
+
+        // Dismiss any stale picker if somehow still around
+        if let existing = activePicker, existing.presentingViewController != nil {
+            existing.dismiss(animated: false)
+        }
+
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
-        picker.delegate = context.coordinator
-        return picker
+        picker.modalPresentationStyle = .formSheet
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+
+        self.onPick = onPick
+        self.onCancel = onCancel
+        self.activePicker = picker
+
+        presenterVC.present(picker, animated: true)
     }
 
-    public func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let pickHandler = onPick
+        let cancelHandler = onCancel
+        onPick = nil
+        onCancel = nil
+        activePicker = nil
 
-    public func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, onCancel: onCancel)
+        guard let url = urls.first else {
+            cancelHandler?()
+            return
+        }
+
+        // Capture the security-scoped bookmark synchronously inside didPickDocumentsAt
+        // while the system's ephemeral security-scoped sandbox extension is guaranteed active!
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let bookmark = (try? url.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )) ?? (try? url.bookmarkData(
+            options: .minimalBookmark,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ))
+
+        pickHandler?(url, bookmark)
     }
 
-    public final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        let onCancel: () -> Void
+    public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        let cancelHandler = onCancel
+        onPick = nil
+        onCancel = nil
+        activePicker = nil
+        cancelHandler?()
+    }
 
-        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
-            self.onPick = onPick
-            self.onCancel = onCancel
-        }
+    public func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        let cancelHandler = onCancel
+        onPick = nil
+        onCancel = nil
+        activePicker = nil
+        cancelHandler?()
+    }
 
-        public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard let url = urls.first else {
-                onCancel()
-                return
-            }
-            onPick(url)
-        }
+    private static func topmostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .sorted { ($0.activationState == .foregroundActive ? 0 : 1) < ($1.activationState == .foregroundActive ? 0 : 1) }
 
-        public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onCancel()
+        let keyWindow = scenes
+            .flatMap(\.windows)
+            .first(where: { $0.isKeyWindow }) ?? scenes.flatMap(\.windows).first
+
+        var top = keyWindow?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
         }
+        return top
     }
 }
