@@ -216,8 +216,8 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
 /// Metal ink tiles at full `zoomScale * screenScale` resolution — identical in crispness to
 /// Apple Notes and Freeform at every zoom level from 40% to 400%.
 final class GoodNotesPKCanvasView: PKCanvasView {
-    /// Crisp, controlled GoodNotes-like deceleration (damped vs UIScrollView's slippery `.normal` 0.998).
-    static let goodNotesDecelerationRate = UIScrollView.DecelerationRate(rawValue: 0.9915)
+    /// Crisp, controlled GoodNotes-like deceleration (`.fast` = 0.99 vs UIScrollView's slippery `.normal` = 0.998).
+    static let goodNotesDecelerationRate: UIScrollView.DecelerationRate = .fast
 
     var onViewportSizeChanged: ((CGSize) -> Void)?
     var onTransformOrScrollTick: (() -> Void)?
