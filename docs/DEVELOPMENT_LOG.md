@@ -209,3 +209,11 @@
 - 后端验证：Django 62/62 通过（含 4 项移动端认证/工作区头/ETag 304/域名分享/幂等防重新用例与 58 项既有回归）。生产真实 HTTPS-IP（`https://47.95.10.128`）隔离 QA 闭环通过：密码登录签发 Bearer Token、`/api/mobile/bootstrap/` 200、单地址通过 `X-Learning-Workspace` 准确返回 Drill 5847 题与 EI 2830 题、分享域名规范输出 `timer/drill/ei.ehzsy.site`、登出吊销 204，临时 QA 账号已清理；Web `/accounts/login/` 200、匿名 API 保持 403、search-queue 正常 active，磁盘余 11GiB。
 - 原生 IPA：GitHub Actions `macos-latest` Run `46223636268`（7m29s）一次性通过 `XcodeGen`、`xcodebuild test` 与未签名 Release IPA 校验，已上传至 iCloud Drive `Apple:LearningOS-IPA/LearningOS-v1.0.0-unsigned.ipa`（1.57 MiB，含 `.sha256`）。iPadOS/iOS 26 实机安装与 Apple Pencil Pro 压感/轻捏待实机实测。
 - 备份与回滚：已校验用户/学习/Schema 备份位于 `/var/snap/docker/common/time-tracker-ha/backups/ios-mobile-api-20261129`（6.9M，`verify-exit.txt=0`）；旧镜像 `time-tracker-ha:20261126-wall-timer-stale-reset-e3e7630` 保留，可执行回滚脚本 `sh /var/snap/docker/common/time-tracker-ha/releases/ios-mobile-api-7cc19af/rollback.sh`（`sh -n` 通过，只切应用不反向 drop 表）。施工文档：[ios-native-plan-20261129.md](ios-native-plan-20261129.md)。
+
+
+## 2026-12-01：iOS 草稿浏览与严选分组缓存（Codex）
+
+- 独立分支 `codex-agent-do` 从 Gemini `cc5ba3c` / v1.0.18 创建；`feat/ios-native-app` 保留在原提交。仅改 iOS 和其构建配置，无后端、题库、账号或学习数据迁移。
+- 本地缓存管理 → 手写草稿：按当前账号和数学/892 工作区匹配，题号/书名搜索，点开只读预览题面笔迹与各页草稿纸，再进入原题继续书写；逐题删除增加确认。已有全屏画布与保存逻辑沿用 Gemini 版本。
+- 离线缓存 → 严选分组：数学严选、892 核心严选、五科严选；按真实 API 分组勾选，合并 UUID 去重，精确下载所选题目与可选答案图片，空选择不回退整库。复用进度、取消及增量补全。
+- 新增测试覆盖严选交集去重、空/失效分组、草稿账号精确隔离和工作区恢复；Linux 本机只作 diff 检查，实际 Swift 编译/模拟器测试由 GitHub Actions 执行。版本 v1.0.19 / Build 20，沿用脚本上传 `Apple:LearningOS-IPA/`，保留 v1.0.18 供回滚。iPad 实机交互待用户安装验证。

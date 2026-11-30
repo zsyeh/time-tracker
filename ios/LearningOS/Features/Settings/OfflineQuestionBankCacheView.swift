@@ -48,6 +48,15 @@ public struct OfflineQuestionBankCacheView: View {
             currentStatusSection
             quickBatchCacheSection
             optionsSection
+            Section("按严选题分组缓存") {
+                NavigationLink {
+                    CuratedQuestionCacheView()
+                } label: {
+                    Label("选择严选题与分组", systemImage: "checklist")
+                }
+                Text("按数学严选、892 核心严选或五科严选分组下载，只缓存勾选分组中的题目。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             perBookSelectionSection
         }
         .navigationTitle("离线题库缓存")

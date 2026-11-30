@@ -5,6 +5,42 @@ import XCTest
 
 final class LearningOSTests: XCTestCase {
 
+    func testDraftWorkspaceResolvesOnlyCurrentAccountAndSurvivesServerChange() {
+        let item = LocalDraftItem(scopeKey: "u12_ei", questionUUID: "question", bytes: 10,
+                                  fileCount: 1, updatedAt: Date())
+        XCTAssertEqual(item.workspace(for: "https://47.95.10.128|u12"), .ei)
+        XCTAssertEqual(item.workspace(for: "https://timer.ehzsy.site|u12"), .ei)
+        XCTAssertNil(item.workspace(for: "https://47.95.10.128|u1"))
+        let math = LocalDraftItem(scopeKey: "u12_drill", questionUUID: "question", bytes: 10,
+                                  fileCount: 1, updatedAt: Date())
+        XCTAssertEqual(math.workspace(for: "https://47.95.10.128|u12"), .drill)
+    }
+
+    func testCuratedSelectionExcludesUnselectedGroupsAndDeduplicates() {
+        let groups = [
+            OfflineCuratedGroup(id: "a", title: "A", questionUUIDs: ["q1", "q2"]),
+            OfflineCuratedGroup(id: "b", title: "B", questionUUIDs: ["q2", "q3"]),
+            OfflineCuratedGroup(id: "c", title: "C", questionUUIDs: ["q4"]),
+        ]
+        XCTAssertEqual(OfflineCuratedGroup.selectedUUIDs(groups: groups, selectedIDs: ["a", "b"]), ["q1", "q2", "q3"])
+        XCTAssertEqual(OfflineCuratedGroup.selectedUUIDs(groups: groups, selectedIDs: []), [])
+        XCTAssertEqual(OfflineCuratedGroup.selectedUUIDs(groups: groups, selectedIDs: ["unknown"]), [])
+        let target = OfflineCacheTarget(workspace: .ei, questionUUIDs: [])
+        XCTAssertNotNil(target.questionUUIDs, "Empty curated selection must not become whole-bank caching")
+        XCTAssertNil(target.documentIDs)
+    }
+
+    func testDraftNavigationResolvesExactAccountAndWorkspace() {
+        let item = LocalDraftItem(scopeKey: "u12_ei", questionUUID: "question", bytes: 100,
+                                  fileCount: 2, updatedAt: Date())
+        XCTAssertEqual(item.workspace(for: "https://47.95.10.128|u12"), .ei)
+        XCTAssertEqual(item.workspace(for: "https://ei.ehzsy.site|u12"), .ei)
+        XCTAssertNil(item.workspace(for: "https://47.95.10.128|u1"))
+        let math = LocalDraftItem(scopeKey: "u12_drill", questionUUID: "question", bytes: 100,
+                                  fileCount: 1, updatedAt: Date())
+        XCTAssertEqual(math.workspace(for: "https://47.95.10.128|u12"), .drill)
+    }
+
     func testCanonicalDomainShareURLFromHTTPSIP() {
         let client = APIClient()
         client.shareOrigins = ShareOrigins(

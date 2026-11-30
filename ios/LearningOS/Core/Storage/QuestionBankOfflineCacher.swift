@@ -5,10 +5,13 @@ public struct OfflineCacheTarget: Sendable, Hashable {
     public let workspace: LearningWorkspace
     /// `nil` means all books in this workspace; non-nil restricts to specific `document_id`s.
     public let documentIDs: Set<Int>?
+    /// Exact selection from a curated group; an empty set intentionally downloads nothing.
+    public let questionUUIDs: Set<String>?
 
-    public init(workspace: LearningWorkspace, documentIDs: Set<Int>? = nil) {
+    public init(workspace: LearningWorkspace, documentIDs: Set<Int>? = nil, questionUUIDs: Set<String>? = nil) {
         self.workspace = workspace
         self.documentIDs = documentIDs
+        self.questionUUIDs = questionUUIDs
     }
 }
 
@@ -142,6 +145,15 @@ public final class QuestionBankOfflineCacher {
                 workspace: ws
             ) {
                 await SQLiteStore.shared.saveCodable(catalog, scope: scope, key: "catalog")
+            }
+
+            // A curated selection must never fall back to downloading its entire book/workspace.
+            if let uuids = target.questionUUIDs {
+                for uuid in uuids.sorted() {
+                    guard seenKeys.insert("\(ws.rawValue):\(uuid)").inserted else { continue }
+                    workItems.append(WorkItem(workspace: ws, uuid: uuid, label: String(uuid.prefix(8)), bookTitle: "严选题"))
+                }
+                continue
             }
 
             // 1b. Cache PracticeListView page 1 so practice list opens immediately offline

@@ -96,6 +96,13 @@ public struct LocalDraftItem: Identifiable, Hashable {
     public let updatedAt: Date
 
     public var id: String { "\(scopeKey)/\(questionUUID)" }
+
+    /// Resolve only this account's question workspaces; never open another user's draft.
+    public func workspace(for accountScopePrefix: String) -> LearningWorkspace? {
+        [LearningWorkspace.drill, .ei].first {
+            scopeKey == PencilDraftStore.portableScopeKey(from: "\(accountScopePrefix)|\($0.rawValue)")
+        }
+    }
 }
 
 public struct LocalDraftStats: Equatable {

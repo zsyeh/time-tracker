@@ -1,8 +1,10 @@
 import SwiftUI
 import UIKit
+import PencilKit
 
 /// Complete Apple-Settings-grade Local Cache & Storage Manager for Learning OS.
 public struct LocalCacheManagementView: View {
+    @Bindable public var sessionStore: AppSessionStore
     @State private var mediaStats = MediaCacheStats(
         totalBytes: 0, fileCount: 0,
         drillBytes: 0, drillCount: 0,
@@ -28,7 +30,9 @@ public struct LocalCacheManagementView: View {
     @State private var showClearLocalDraftsConfirm: Bool = false
     @State private var showClearConflictsConfirm: Bool = false
 
-    public init() {}
+    public init(sessionStore: AppSessionStore) {
+        self.sessionStore = sessionStore
+    }
 
     private var totalLocalBytes: Int64 {
         mediaStats.totalBytes + sqliteStats.dbFileBytes + draftStats.totalBytes + systemTempBytes
@@ -152,7 +156,7 @@ public struct LocalCacheManagementView: View {
                     }
             } label: {
                 HStack {
-                    Label("主动缓存题库到本地（按学科 / 书目）", systemImage: "arrow.down.circle.fill")
+                    Label("主动缓存题库（学科 / 书目 / 严选分组）", systemImage: "arrow.down.circle.fill")
                     Spacer()
                     if QuestionBankOfflineCacher.shared.isCaching {
                         let c = QuestionBankOfflineCacher.shared
@@ -300,7 +304,7 @@ public struct LocalCacheManagementView: View {
             LabeledContent("含笔迹题目数", value: "\(draftStats.questionCount) 题（\(draftStats.fileCount) 个文件）")
 
             NavigationLink {
-                LocalDraftsListView(items: draftStats.items) {
+                LocalDraftsListView(sessionStore: sessionStore) {
                     await reloadAll()
                 }
             } label: {
@@ -598,52 +602,147 @@ private struct CachedQuestionsListView: View {
 // MARK: - Local Drafts Detail List
 
 private struct LocalDraftsListView: View {
-    @State var items: [LocalDraftItem]
+    @Bindable var sessionStore: AppSessionStore
+    @State private var items: [LocalDraftItem] = []
+    @State private var titles: [String: String] = [:]
+    @State private var query = ""
+    @State private var pendingDelete: LocalDraftItem?
     let onChanged: () async -> Void
 
+    private var filtered: [LocalDraftItem] {
+        items.filter { query.isEmpty || (titles[$0.id] ?? "").localizedCaseInsensitiveContains(query)
+            || $0.questionUUID.localizedCaseInsensitiveContains(query) }
+    }
+
     var body: some View {
-        Group {
+        List {
             if items.isEmpty {
                 ContentUnavailableView("暂无本地手写草稿", systemImage: "pencil.slash")
             } else {
-                List {
-                    ForEach(items) { item in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.questionUUID)
-                                    .font(.subheadline.monospaced().weight(.medium))
-                                    .lineLimit(1)
-                                Text("\(item.scopeKey) · \(item.fileCount) 个笔迹文件")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text(LocalCacheManagementView.formatBytes(item.bytes))
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                                Text(item.updatedAt, style: .relative)
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
+                ForEach(filtered) { item in
+                    if let workspace = item.workspace(for: APIClient.shared.cacheScopePrefix) {
+                        NavigationLink {
+                            LocalDraftDetailView(item: item, title: titles[item.id] ?? "手写草稿",
+                                                 workspace: workspace, sessionStore: sessionStore)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(titles[item.id] ?? item.questionUUID).font(.subheadline.weight(.medium))
+                                Text("\(workspace.shortTitle) · \(item.fileCount) 个文件 · \(LocalCacheManagementView.formatBytes(item.bytes))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(item.updatedAt, style: .relative).font(.caption2).foregroundStyle(.secondary)
                             }
                         }
-                    }
-                    .onDelete { offsets in
-                        let targets = offsets.map { items[$0] }
-                        items.remove(atOffsets: offsets)
-                        Task {
-                            for t in targets {
-                                await PencilDraftStore.shared.deleteLocalDraft(
-                                    scopeKey: t.scopeKey,
-                                    questionUUID: t.questionUUID,
-                                    alsoDeleteCloud: false
-                                )
-                            }
-                            await onChanged()
+                        .swipeActions {
+                            Button("删除", role: .destructive) { pendingDelete = item }
                         }
                     }
                 }
             }
         }
+        .searchable(text: $query, prompt: "搜索题号、书名或 UUID")
         .navigationTitle("本地手写草稿 (\(items.count))")
+        .task { await reload() }
+        .refreshable { await reload() }
+        .confirmationDialog("删除这道题的本机草稿？", isPresented: Binding(
+            get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
+        ), titleVisibility: .visible) {
+            Button("删除本机草稿", role: .destructive) {
+                guard let item = pendingDelete else { return }
+                pendingDelete = nil
+                Task {
+                    await PencilDraftStore.shared.deleteLocalDraft(scopeKey: item.scopeKey, questionUUID: item.questionUUID)
+                    await reload()
+                    await onChanged()
+                }
+            }
+        } message: {
+            Text("未备份的笔迹删除后无法恢复；iCloud 中已有的副本会保留。")
+        }
     }
+
+    private func reload() async {
+        let prefix = APIClient.shared.cacheScopePrefix
+        let stats = await PencilDraftStore.shared.localDraftStats()
+        items = stats.items.filter { $0.workspace(for: prefix) != nil }
+        var resolved: [String: String] = [:]
+        for item in items {
+            guard let workspace = item.workspace(for: prefix) else { continue }
+            if let detail = await SQLiteStore.shared.loadOpenedQuestion(
+                scope: "\(prefix)|\(workspace.rawValue)", uuid: item.questionUUID
+            ) {
+                let document = detail.documentTitle ?? detail.document ?? ""
+                resolved[item.id] = document.isEmpty ? detail.titleText : "\(document) · \(detail.titleText)"
+            }
+        }
+        titles = resolved
+    }
+}
+
+private struct LocalDraftDetailView: View {
+    let item: LocalDraftItem
+    let title: String
+    let workspace: LearningWorkspace
+    @Bindable var sessionStore: AppSessionStore
+    @State private var previews: [DraftPagePreview] = []
+    @State private var isLoading = true
+
+    var body: some View {
+        List {
+            Section {
+                NavigationLink {
+                    QuestionWorkspaceView(workspace: workspace, questionUUID: item.questionUUID, sessionStore: sessionStore)
+                } label: {
+                    Label("打开题目并继续书写", systemImage: "pencil.and.outline")
+                }
+                Text("\(workspace.shortTitle) · \(title)").font(.footnote).foregroundStyle(.secondary)
+            }
+            if isLoading {
+                ProgressView("读取草稿…")
+            } else if previews.isEmpty {
+                Text("这道题仅有草稿设置，暂无手写笔迹。")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(previews) { page in
+                Section(page.title) {
+                    Image(uiImage: page.image).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity)
+                        .padding(8).background(.white)
+                        .accessibilityLabel(page.title)
+                }
+            }
+        }
+        .navigationTitle("草稿预览")
+        .task {
+            isLoading = true
+            let scope = "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+            let store = PencilDraftStore.shared
+            let overlay = await store.loadOverlayDrawing(scope: scope, questionUUID: item.questionUUID)
+            var pages: [DraftPagePreview] = []
+            if let image = Self.preview(overlay) {
+                pages.append(DraftPagePreview(id: "overlay", title: "题面手写笔迹", image: image))
+            }
+            let meta = await store.loadPortableMeta(scope: scope, questionUUID: item.questionUUID)
+            for index in 0..<max(1, meta?.pageCount ?? 1) {
+                let drawing = await store.loadScratchpadPage(scope: scope, questionUUID: item.questionUUID, pageIndex: index)
+                if let image = Self.preview(drawing) {
+                    pages.append(DraftPagePreview(id: "page-\(index)", title: "草稿纸 · 第 \(index + 1) 页", image: image))
+                }
+            }
+            previews = pages
+            isLoading = false
+        }
+    }
+
+    private static func preview(_ drawing: PKDrawing) -> UIImage? {
+        guard !drawing.strokes.isEmpty else { return nil }
+        let bounds = drawing.bounds.insetBy(dx: -16, dy: -16)
+        guard !bounds.isNull, !bounds.isInfinite, bounds.width > 0, bounds.height > 0 else { return nil }
+        return drawing.image(from: bounds, scale: min(2, 1600 / max(bounds.width, bounds.height)))
+    }
+}
+
+private struct DraftPagePreview: Identifiable {
+    let id: String
+    let title: String
+    let image: UIImage
 }

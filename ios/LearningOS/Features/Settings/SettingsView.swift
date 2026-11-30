@@ -420,7 +420,7 @@ public struct SettingsView: View {
             }
 
             NavigationLink {
-                LocalCacheManagementView()
+                LocalCacheManagementView(sessionStore: sessionStore)
                     .onDisappear {
                         Task { await refreshCacheStats() }
                     }
