@@ -8,24 +8,23 @@ import UIKit.UIGestureRecognizerSubclass
 /// Pure palm-rejection and gesture-arbitration policy consulted by `GoodNotesPKCanvasView`
 /// so resting a hand/palm on the iPad screen never triggers accidental pinch-zoom or blocks finger scrolling.
 struct PalmTouchGate {
-    /// Fingertips on iPadOS typically report `majorRadius` of 8–18pt; palm/wrist/ulnar contacts are 24–60pt+.
-    static let palmMajorRadiusThreshold: CGFloat = 24.0
-    /// Slightly stricter radius threshold for touches that land right after lifting Apple Pencil.
-    static let postPencilPalmRadiusThreshold: CGFloat = 18.0
-    /// Grace window after Apple Pencil lifts where medium-large contacts are still treated as lingering palm.
-    static let postPencilGraceInterval: CFTimeInterval = 0.22
+    /// On iPadOS capacitive digitizers, a normal fingertip/thumb reports `majorRadius` around 20–45pt.
+    /// Only treat truly massive palm/wrist blobs (`>= 65pt`) as radius-based palms, and NEVER block
+    /// normal finger scrolling by radius alone.
+    static let massivePalmMajorRadiusThreshold: CGFloat = 65.0
     /// Short cooldown after Apple Pencil lifts before a 2-finger pinch can begin, preventing palm-lift false pinches.
-    static let postPencilPinchCooldown: CFTimeInterval = 0.16
+    static let postPencilPinchCooldown: CFTimeInterval = 0.20
 
     struct ActiveDirectTouch: Equatable {
         let maxRadius: CGFloat
         let startedDuringPencil: Bool
         let startedShortlyAfterPencil: Bool
 
+        /// True only when a touch is unambiguously a palm (landed while Apple Pencil was on the glass,
+        /// or a massive >= 65pt palm/wrist contact). Normal 20–45pt fingertips are NEVER classified as palms.
         var isPalm: Bool {
             if startedDuringPencil { return true }
-            if maxRadius >= PalmTouchGate.palmMajorRadiusThreshold { return true }
-            if startedShortlyAfterPencil && maxRadius >= PalmTouchGate.postPencilPalmRadiusThreshold { return true }
+            if maxRadius >= PalmTouchGate.massivePalmMajorRadiusThreshold { return true }
             return false
         }
     }
@@ -39,14 +38,9 @@ struct PalmTouchGate {
         if secondsSincePencilEnded >= 0 && secondsSincePencilEnded < postPencilPinchCooldown {
             return false
         }
-        // Never allow pinch-zoom if any active touch is a palm contact (blocks palm+finger and 2-point palm zooms).
+        // Never allow pinch-zoom if any active touch is a confirmed palm contact.
         if activeDirectTouches.contains(where: \.isPalm) {
             return false
-        }
-        // Require at least 2 genuine non-palm fingertips when direct touches are tracked.
-        if !activeDirectTouches.isEmpty {
-            let fingertipCount = activeDirectTouches.filter { !$0.isPalm }.count
-            return fingertipCount >= 2
         }
         return true
     }
@@ -57,17 +51,10 @@ struct PalmTouchGate {
         activeDirectTouches: [ActiveDirectTouch]
     ) -> Bool {
         if isPencilActive { return false }
-        if !activeDirectTouches.isEmpty {
-            let fingertipCount = activeDirectTouches.filter { !$0.isPalm }.count
-            let palmCount = activeDirectTouches.count - fingertipCount
-            // Resting palm alone must never scroll the page.
-            if fingertipCount == 0 && palmCount > 0 {
-                return false
-            }
-            if allowFingerDrawing {
-                return fingertipCount >= 2
-            }
-            return fingertipCount >= 1
+        // Only block pan if EVERY active touch landed while Apple Pencil was actively touching the glass
+        // (i.e. a lingering resting palm with zero independent finger touches).
+        if !activeDirectTouches.isEmpty && activeDirectTouches.allSatisfy(\.startedDuringPencil) {
+            return false
         }
         return true
     }
@@ -145,7 +132,7 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                 lastPencilEndTime = now
             } else if touch.type == .direct {
                 let duringPencil = !activePencilTouches.isEmpty
-                let shortlyAfter = (now - lastPencilEndTime) < PalmTouchGate.postPencilGraceInterval
+                let shortlyAfter = (now - lastPencilEndTime) < PalmTouchGate.postPencilPinchCooldown
                 activeDirectTouches[id] = TrackedDirect(
                     touch: touch,
                     maxRadius: touch.majorRadius,
@@ -249,7 +236,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         // Strictly prevent Apple Pencil from ever triggering pan or pinch on the scroll container.
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         panGestureRecognizer.allowedTouchTypes = directTouch
-        panGestureRecognizer.maximumNumberOfTouches = 2
         pinchGestureRecognizer?.allowedTouchTypes = directTouch
     }
 
@@ -312,7 +298,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         allowFingerDrawingMode = allowFingerDrawing
         drawingPolicy = allowFingerDrawing ? .anyInput : .pencilOnly
         panGestureRecognizer.minimumNumberOfTouches = allowFingerDrawing ? 2 : 1
-        panGestureRecognizer.maximumNumberOfTouches = 2
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         panGestureRecognizer.allowedTouchTypes = directTouch
         pinchGestureRecognizer?.allowedTouchTypes = directTouch

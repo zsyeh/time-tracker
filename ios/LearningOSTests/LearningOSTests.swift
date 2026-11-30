@@ -811,40 +811,35 @@ final class LearningOSTests: XCTestCase {
     @MainActor
     func testGoodNotesCanvasScrollPhysicsAndPalmRejectionGate() throws {
         // 1. Canvas physics invariants: no rubber-band zoom bounce (eliminates post-release ink/paper desync),
-        //    damped GoodNotes deceleration rate (prevents runaway momentum), and max 2 touches on pan.
+        //    damped GoodNotes deceleration rate (prevents runaway momentum).
         let canvas = GoodNotesPKCanvasView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
         XCTAssertFalse(canvas.bouncesZoom, "bouncesZoom must be false to prevent over-zoom bounce desync")
         XCTAssertEqual(canvas.decelerationRate.rawValue, GoodNotesPKCanvasView.goodNotesDecelerationRate.rawValue, accuracy: 1e-5)
         XCTAssertLessThan(canvas.decelerationRate.rawValue, UIScrollView.DecelerationRate.normal.rawValue)
-        XCTAssertEqual(canvas.panGestureRecognizer.maximumNumberOfTouches, 2)
 
-        // 2. Palm-rejection classification
-        let fingertip = PalmTouchGate.ActiveDirectTouch(maxRadius: 12.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
-        let palmLarge = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
-        let palmDuringPencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 11.0, startedDuringPencil: true, startedShortlyAfterPencil: false)
-        let postPencilLingeringPalm = PalmTouchGate.ActiveDirectTouch(maxRadius: 19.0, startedDuringPencil: false, startedShortlyAfterPencil: true)
-        let postPencilFingertip = PalmTouchGate.ActiveDirectTouch(maxRadius: 12.0, startedDuringPencil: false, startedShortlyAfterPencil: true)
+        // 2. Realistic iPadOS fingertips/thumbs (20–45pt majorRadius) must NEVER be misclassified as palms!
+        let normalFinger = PalmTouchGate.ActiveDirectTouch(maxRadius: 32.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
+        let flatThumb = PalmTouchGate.ActiveDirectTouch(maxRadius: 44.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
+        let massivePalm = PalmTouchGate.ActiveDirectTouch(maxRadius: 72.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
+        let palmDuringPencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 28.0, startedDuringPencil: true, startedShortlyAfterPencil: false)
 
-        XCTAssertFalse(fingertip.isPalm)
-        XCTAssertTrue(palmLarge.isPalm)
+        XCTAssertFalse(normalFinger.isPalm, "Normal 32pt iPad fingertip must not be treated as palm")
+        XCTAssertFalse(flatThumb.isPalm, "44pt flat thumb must not be treated as palm")
+        XCTAssertTrue(massivePalm.isPalm)
         XCTAssertTrue(palmDuringPencil.isPalm)
-        XCTAssertTrue(postPencilLingeringPalm.isPalm)
-        XCTAssertFalse(postPencilFingertip.isPalm)
 
-        // 3. Pinch gate: blocks palm+finger, 2-point palm, active pencil, and immediate post-pencil cooldown; allows 2 clean fingertips
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: true, secondsSincePencilEnded: 1.0, activeDirectTouches: [fingertip, fingertip]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.05, activeDirectTouches: [fingertip, fingertip]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmLarge, fingertip]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmLarge, palmLarge]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [fingertip]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [fingertip, fingertip]))
+        // 3. Pinch gate: blocks active pencil, post-pencil cooldown, pencil-period palm, and massive >=65pt palm; allows normal iPad fingertips
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: true, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.05, activeDirectTouches: [normalFinger, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmDuringPencil, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [massivePalm, normalFinger]))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb]))
 
-        // 4. Pan gate: blocks palm-only and active pencil; allows 1 clean fingertip even if palm is resting or Pencil just lifted
-        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: true, allowFingerDrawing: false, activeDirectTouches: [fingertip]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmLarge]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmLarge, fingertip]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [postPencilFingertip]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: true, activeDirectTouches: [fingertip]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: true, activeDirectTouches: [fingertip, fingertip]))
+        // 4. Pan gate: NEVER blocks normal iPad fingertips regardless of radius; only blocks while pencil is active or lingering pencil-period palm alone
+        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: true, allowFingerDrawing: false, activeDirectTouches: [normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil]))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [normalFinger]))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [flatThumb]))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil, normalFinger]))
     }
 }
