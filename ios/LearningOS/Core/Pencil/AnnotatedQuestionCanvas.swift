@@ -1,6 +1,212 @@
 import PencilKit
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+
+// MARK: - GoodNotes-Grade Palm Rejection & Gesture Arbitration
+
+/// Pure palm-rejection and gesture-arbitration policy consulted by `GoodNotesPKCanvasView`
+/// so resting a hand/palm on the iPad screen never triggers accidental pinch-zoom or blocks finger scrolling.
+struct PalmTouchGate {
+    /// Fingertips on iPadOS typically report `majorRadius` of 8–18pt; palm/wrist/ulnar contacts are 24–60pt+.
+    static let palmMajorRadiusThreshold: CGFloat = 24.0
+    /// Slightly stricter radius threshold for touches that land right after lifting Apple Pencil.
+    static let postPencilPalmRadiusThreshold: CGFloat = 18.0
+    /// Grace window after Apple Pencil lifts where medium-large contacts are still treated as lingering palm.
+    static let postPencilGraceInterval: CFTimeInterval = 0.22
+    /// Short cooldown after Apple Pencil lifts before a 2-finger pinch can begin, preventing palm-lift false pinches.
+    static let postPencilPinchCooldown: CFTimeInterval = 0.16
+
+    struct ActiveDirectTouch: Equatable {
+        let maxRadius: CGFloat
+        let startedDuringPencil: Bool
+        let startedShortlyAfterPencil: Bool
+
+        var isPalm: Bool {
+            if startedDuringPencil { return true }
+            if maxRadius >= PalmTouchGate.palmMajorRadiusThreshold { return true }
+            if startedShortlyAfterPencil && maxRadius >= PalmTouchGate.postPencilPalmRadiusThreshold { return true }
+            return false
+        }
+    }
+
+    static func shouldAllowPinch(
+        isPencilActive: Bool,
+        secondsSincePencilEnded: CFTimeInterval,
+        activeDirectTouches: [ActiveDirectTouch]
+    ) -> Bool {
+        if isPencilActive { return false }
+        if secondsSincePencilEnded >= 0 && secondsSincePencilEnded < postPencilPinchCooldown {
+            return false
+        }
+        // Never allow pinch-zoom if any active touch is a palm contact (blocks palm+finger and 2-point palm zooms).
+        if activeDirectTouches.contains(where: \.isPalm) {
+            return false
+        }
+        // Require at least 2 genuine non-palm fingertips when direct touches are tracked.
+        if !activeDirectTouches.isEmpty {
+            let fingertipCount = activeDirectTouches.filter { !$0.isPalm }.count
+            return fingertipCount >= 2
+        }
+        return true
+    }
+
+    static func shouldAllowPan(
+        isPencilActive: Bool,
+        allowFingerDrawing: Bool,
+        activeDirectTouches: [ActiveDirectTouch]
+    ) -> Bool {
+        if isPencilActive { return false }
+        if !activeDirectTouches.isEmpty {
+            let fingertipCount = activeDirectTouches.filter { !$0.isPalm }.count
+            let palmCount = activeDirectTouches.count - fingertipCount
+            // Resting palm alone must never scroll the page.
+            if fingertipCount == 0 && palmCount > 0 {
+                return false
+            }
+            if allowFingerDrawing {
+                return fingertipCount >= 2
+            }
+            return fingertipCount >= 1
+        }
+        return true
+    }
+}
+
+/// Passive, non-interfering touch observer attached to `GoodNotesPKCanvasView`.
+/// Tracks live Apple Pencil contact and direct-touch radii without ever cancelling or delaying touches.
+final class PalmAwareTouchTracker: UIGestureRecognizer {
+    private struct TrackedDirect {
+        weak var touch: UITouch?
+        var maxRadius: CGFloat
+        let startedDuringPencil: Bool
+        let startedShortlyAfterPencil: Bool
+    }
+
+    private var activePencilTouches: [ObjectIdentifier: UITouch] = [:]
+    private var activeDirectTouches: [ObjectIdentifier: TrackedDirect] = [:]
+    private(set) var lastPencilEndTime: CFTimeInterval = -1000.0
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+        allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue),
+        ]
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func shouldRequireFailure(of otherGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func shouldBeRequiredToFail(by otherGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    var isPencilTouching: Bool {
+        pruneStaleTouches()
+        return !activePencilTouches.isEmpty
+    }
+
+    func secondsSincePencilEnded(now: CFTimeInterval = CACurrentMediaTime()) -> CFTimeInterval {
+        now - lastPencilEndTime
+    }
+
+    func currentDirectTouchSnapshots() -> [PalmTouchGate.ActiveDirectTouch] {
+        pruneStaleTouches()
+        return activeDirectTouches.values.map {
+            PalmTouchGate.ActiveDirectTouch(
+                maxRadius: $0.maxRadius,
+                startedDuringPencil: $0.startedDuringPencil,
+                startedShortlyAfterPencil: $0.startedShortlyAfterPencil
+            )
+        }
+    }
+
+    private func pruneStaleTouches() {
+        activePencilTouches = activePencilTouches.filter { _, touch in
+            touch.phase != .ended && touch.phase != .cancelled
+        }
+        activeDirectTouches = activeDirectTouches.filter { _, entry in
+            guard let t = entry.touch else { return false }
+            return t.phase != .ended && t.phase != .cancelled
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        pruneStaleTouches()
+        let now = CACurrentMediaTime()
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if touch.type == .pencil {
+                activePencilTouches[id] = touch
+                lastPencilEndTime = now
+            } else if touch.type == .direct {
+                let duringPencil = !activePencilTouches.isEmpty
+                let shortlyAfter = (now - lastPencilEndTime) < PalmTouchGate.postPencilGraceInterval
+                activeDirectTouches[id] = TrackedDirect(
+                    touch: touch,
+                    maxRadius: touch.majorRadius,
+                    startedDuringPencil: duringPencil,
+                    startedShortlyAfterPencil: shortlyAfter
+                )
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        let now = CACurrentMediaTime()
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if touch.type == .pencil {
+                activePencilTouches[id] = touch
+                lastPencilEndTime = now
+            } else if touch.type == .direct, var existing = activeDirectTouches[id] {
+                if touch.majorRadius > existing.maxRadius {
+                    existing.maxRadius = touch.majorRadius
+                    activeDirectTouches[id] = existing
+                }
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        let now = CACurrentMediaTime()
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if touch.type == .pencil {
+                activePencilTouches.removeValue(forKey: id)
+                lastPencilEndTime = now
+            } else if touch.type == .direct {
+                activeDirectTouches.removeValue(forKey: id)
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        let now = CACurrentMediaTime()
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if touch.type == .pencil {
+                activePencilTouches.removeValue(forKey: id)
+                lastPencilEndTime = now
+            } else if touch.type == .direct {
+                activeDirectTouches.removeValue(forKey: id)
+            }
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        activePencilTouches.removeAll()
+        activeDirectTouches.removeAll()
+    }
+}
 
 // MARK: - Razor-Sharp Apple-Native Zooming PKCanvasView
 
@@ -10,10 +216,15 @@ import UIKit
 /// Metal ink tiles at full `zoomScale * screenScale` resolution — identical in crispness to
 /// Apple Notes and Freeform at every zoom level from 40% to 400%.
 final class GoodNotesPKCanvasView: PKCanvasView {
+    /// Crisp, controlled GoodNotes-like deceleration (damped vs UIScrollView's slippery `.normal` 0.998).
+    static let goodNotesDecelerationRate = UIScrollView.DecelerationRate(rawValue: 0.9915)
+
     var onViewportSizeChanged: ((CGSize) -> Void)?
     var onTransformOrScrollTick: (() -> Void)?
     weak var trackedZoomView: UIView?
     private var lastReportedSize: CGSize = .zero
+    private var allowFingerDrawingMode: Bool = false
+    private let touchTracker = PalmAwareTouchTracker()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -23,17 +234,22 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         delaysContentTouches = false
         canCancelContentTouches = true
         bounces = true
-        bouncesZoom = true
+        // Disable rubber-band over-zoom bounce so zoom clamps cleanly at 40%–400% with zero
+        // post-release CoreAnimation model-vs-presentation desync between ink and paper.
+        bouncesZoom = false
         alwaysBounceVertical = true
         alwaysBounceHorizontal = false
         showsVerticalScrollIndicator = true
         showsHorizontalScrollIndicator = false
-        decelerationRate = .normal
+        decelerationRate = Self.goodNotesDecelerationRate
         contentInsetAdjustmentBehavior = .never
+
+        addGestureRecognizer(touchTracker)
 
         // Strictly prevent Apple Pencil from ever triggering pan or pinch on the scroll container.
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         panGestureRecognizer.allowedTouchTypes = directTouch
+        panGestureRecognizer.maximumNumberOfTouches = 2
         pinchGestureRecognizer?.allowedTouchTypes = directTouch
     }
 
@@ -45,6 +261,35 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     var isActivelyDrawing: Bool {
         let state = drawingGestureRecognizer.state
         return state == .began || state == .changed
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        let pencilActive = isActivelyDrawing || touchTracker.isPencilTouching
+        let directSnapshots = touchTracker.currentDirectTouchSnapshots()
+
+        if gestureRecognizer === pinchGestureRecognizer {
+            guard PalmTouchGate.shouldAllowPinch(
+                isPencilActive: pencilActive,
+                secondsSincePencilEnded: touchTracker.secondsSincePencilEnded(),
+                activeDirectTouches: directSnapshots
+            ) else {
+                return false
+            }
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+
+        if gestureRecognizer === panGestureRecognizer {
+            guard PalmTouchGate.shouldAllowPan(
+                isPencilActive: pencilActive,
+                allowFingerDrawing: allowFingerDrawingMode,
+                activeDirectTouches: directSnapshots
+            ) else {
+                return false
+            }
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     override func layoutSubviews() {
@@ -64,8 +309,10 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     }
 
     func updateFingerPolicy(allowFingerDrawing: Bool) {
+        allowFingerDrawingMode = allowFingerDrawing
         drawingPolicy = allowFingerDrawing ? .anyInput : .pencilOnly
         panGestureRecognizer.minimumNumberOfTouches = allowFingerDrawing ? 2 : 1
+        panGestureRecognizer.maximumNumberOfTouches = 2
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         panGestureRecognizer.allowedTouchTypes = directTouch
         pinchGestureRecognizer?.allowedTouchTypes = directTouch
@@ -113,9 +360,25 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     }
 
     /// Computes the exact affine transform mapping PKDrawing canonical coordinates `(x, y)` into `host` coordinates.
+    /// Uses the presentation layer whenever CoreAnimation is animating the zoom/scroll layers so the paper &
+    /// question surface stay frame-locked to PencilKit's rendered ink.
     func drawingToHostTransform(in host: UIView) -> CGAffineTransform {
         let z = max(0.01, zoomScale)
         if let dv = resolveDrawingSpaceView(in: host) {
+            let hasActiveCAAnimation = (dv.layer.animationKeys()?.isEmpty == false)
+                || (layer.animationKeys()?.isEmpty == false)
+            if hasActiveCAAnimation,
+               let dvPres = dv.layer.presentation(),
+               let hostPres = host.layer.presentation() {
+                let p0 = dvPres.convert(CGPoint.zero, to: hostPres)
+                let pX = dvPres.convert(CGPoint(x: 100, y: 0), to: hostPres)
+                let pY = dvPres.convert(CGPoint(x: 0, y: 100), to: hostPres)
+                let sx = (pX.x - p0.x) / 100.0
+                let sy = (pY.y - p0.y) / 100.0
+                if sx > 0.05, sy > 0.05, sx.isFinite, sy.isFinite, p0.x.isFinite, p0.y.isFinite {
+                    return CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: p0.x, ty: p0.y)
+                }
+            }
             let p0 = dv.convert(CGPoint.zero, to: host)
             let pX = dv.convert(CGPoint(x: 100, y: 0), to: host)
             let pY = dv.convert(CGPoint(x: 0, y: 100), to: host)
@@ -278,11 +541,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         canvas.drawingGestureRecognizer.isEnabled = inkVisible
         canvas.drawing = inkVisible ? overlayDrawing : PKDrawing()
 
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        canvas.addGestureRecognizer(doubleTap)
-
         let coord = context.coordinator
         coord.hostView = host
         coord.backgroundContentView = bg
@@ -401,6 +659,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     }
 
     public static func dismantleUIView(_ uiView: GoodNotesCanvasHostView, coordinator: Coordinator) {
+        coordinator.cancelZoomAnimation()
         coordinator.flushPendingDrawingSync(forceImmediate: true)
         if coordinator.lastToolPickerAttached {
             coordinator.lastToolPickerAttached = false
@@ -445,6 +704,17 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         private var lastAppliedBgTransform: CGAffineTransform?
         private var pendingDrawingSyncWorkItem: DispatchWorkItem?
         private var hasPendingDrawingSync: Bool = false
+
+        private struct ZoomAnimationState {
+            let startTime: CFTimeInterval
+            let duration: CFTimeInterval
+            let startZoom: CGFloat
+            let targetZoom: CGFloat
+            let centerXCanonical: CGFloat
+            let centerYCanonical: CGFloat
+        }
+        private var zoomDisplayLink: CADisplayLink?
+        private var zoomAnimation: ZoomAnimationState?
 
         init(parent: AnnotatedQuestionCanvas) {
             self.parent = parent
@@ -590,7 +860,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             }
 
             canvas.contentSize = CGSize(width: width * currentZoom, height: newHeight * currentZoom)
-            if preserveScrollPosition {
+            if preserveScrollPosition && !canvas.isDragging && !canvas.isDecelerating {
                 canvas.contentOffset = savedOffset
             }
             lastAppliedBgTransform = nil
@@ -689,12 +959,19 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             syncBackgroundTransform(animated: false)
         }
 
+        func cancelZoomAnimation() {
+            zoomDisplayLink?.invalidate()
+            zoomDisplayLink = nil
+            zoomAnimation = nil
+        }
+
         func applyExternalZoomMultiplier(_ multiplier: CGFloat) {
             guard let canvas = canvasView, canvas.bounds.width > 20 else { return }
             if !hasAppliedInitialFit {
                 applyFitToWidth(viewportSize: canvas.bounds.size, resetToTop: false)
                 return
             }
+            cancelZoomAnimation()
             let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
             canvas.minimumZoomScale = max(0.15, currentFitScale * minZoomMult)
             canvas.maximumZoomScale = max(currentFitScale * 4.0, 3.0)
@@ -704,25 +981,78 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             let centerXCanonical = (canvas.contentOffset.x + viewport.width * 0.5) / oldZoom
             let centerYCanonical = (canvas.contentOffset.y + viewport.height * 0.5) / oldZoom
 
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                canvas.zoomScale = target
-                canvas.contentSize = CGSize(width: Self.canonicalWidth * target, height: self.documentHeight * target)
-                self.updateInsetsAndCentering(viewportSize: viewport)
-                let minX = -canvas.contentInset.left
-                let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
-                let minY = -canvas.contentInset.top
-                let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
-
-                let desiredX = target <= self.currentFitScale * 1.02
-                    ? minX
-                    : (centerXCanonical * target - viewport.width * 0.5)
-                let desiredY = centerYCanonical * target - viewport.height * 0.5
-                canvas.contentOffset = CGPoint(
-                    x: min(maxX, max(minX, desiredX)),
-                    y: min(maxY, max(minY, desiredY))
+            if abs(target - oldZoom) < 0.002 {
+                applyAtomicZoomStep(
+                    scale: target,
+                    centerXCanonical: centerXCanonical,
+                    centerYCanonical: centerYCanonical
                 )
-                self.syncBackgroundTransform(animated: true)
+                return
             }
+
+            zoomAnimation = ZoomAnimationState(
+                startTime: CACurrentMediaTime(),
+                duration: 0.18,
+                startZoom: oldZoom,
+                targetZoom: target,
+                centerXCanonical: centerXCanonical,
+                centerYCanonical: centerYCanonical
+            )
+            let link = CADisplayLink(target: self, selector: #selector(stepZoomAnimation(_:)))
+            link.add(to: .main, forMode: .common)
+            zoomDisplayLink = link
+        }
+
+        @objc private func stepZoomAnimation(_ link: CADisplayLink) {
+            guard let anim = zoomAnimation, let canvas = canvasView else {
+                cancelZoomAnimation()
+                return
+            }
+            if canvas.isDragging || canvas.isZooming {
+                cancelZoomAnimation()
+                return
+            }
+            let elapsed = CACurrentMediaTime() - anim.startTime
+            let rawT = min(1.0, max(0.0, elapsed / max(0.01, anim.duration)))
+            // Cubic ease-out for crisp GoodNotes-like feel
+            let easedT = 1.0 - pow(1.0 - rawT, 3.0)
+            let nextScale = anim.startZoom + (anim.targetZoom - anim.startZoom) * CGFloat(easedT)
+
+            applyAtomicZoomStep(
+                scale: nextScale,
+                centerXCanonical: anim.centerXCanonical,
+                centerYCanonical: anim.centerYCanonical
+            )
+
+            if rawT >= 1.0 {
+                cancelZoomAnimation()
+            }
+        }
+
+        private func applyAtomicZoomStep(scale: CGFloat, centerXCanonical: CGFloat, centerYCanonical: CGFloat) {
+            guard let canvas = canvasView else { return }
+            let viewport = canvas.bounds.size
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            canvas.zoomScale = scale
+            canvas.contentSize = CGSize(width: Self.canonicalWidth * scale, height: documentHeight * scale)
+            updateInsetsAndCentering(viewportSize: viewport)
+
+            let minX = -canvas.contentInset.left
+            let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
+            let minY = -canvas.contentInset.top
+            let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
+
+            let desiredX = scale <= currentFitScale * 1.02
+                ? minX
+                : (centerXCanonical * scale - viewport.width * 0.5)
+            let desiredY = centerYCanonical * scale - viewport.height * 0.5
+            canvas.contentOffset = CGPoint(
+                x: min(maxX, max(minX, desiredX)),
+                y: min(maxY, max(minY, desiredY))
+            )
+            syncBackgroundTransform(animated: false)
+            CATransaction.commit()
         }
 
         private func updateInsetsAndCentering(viewportSize: CGSize) {
@@ -744,41 +1074,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
         }
 
-        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let canvas = canvasView, let host = hostView else { return }
-            let fit = currentFitScale
-            let viewport = canvas.bounds.size
-            let tapInHost = gesture.location(in: host)
-            let oldZoom = max(0.01, canvas.zoomScale)
-            let canonicalX = (tapInHost.x + canvas.contentOffset.x) / oldZoom
-            let canonicalY = (tapInHost.y + canvas.contentOffset.y) / oldZoom
-
-            let targetScale: CGFloat = canvas.zoomScale > fit * 1.25
-                ? fit
-                : min(canvas.maximumZoomScale, fit * 1.85)
-
-            UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                canvas.zoomScale = targetScale
-                canvas.contentSize = CGSize(width: Self.canonicalWidth * targetScale, height: self.documentHeight * targetScale)
-                self.updateInsetsAndCentering(viewportSize: viewport)
-
-                let minX = -canvas.contentInset.left
-                let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
-                let minY = -canvas.contentInset.top
-                let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
-
-                let desiredX = targetScale <= fit * 1.02 ? minX : (canonicalX * targetScale - tapInHost.x)
-                let desiredY = canonicalY * targetScale - tapInHost.y
-                canvas.contentOffset = CGPoint(
-                    x: min(maxX, max(minX, desiredX)),
-                    y: min(maxY, max(minY, desiredY))
-                )
-                self.syncBackgroundTransform(animated: true)
-            } completion: { _ in
-                self.notifyZoomMultiplier(scale: canvas.zoomScale)
-            }
-        }
-
         private func notifyZoomMultiplier(scale: CGFloat) {
             guard currentFitScale > 0 else { return }
             let minZoomMult = max(0.3, min(1.0, parent.minimumZoomMultiplier))
@@ -790,7 +1085,12 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
         // MARK: UIScrollViewDelegate (Note: intentionally do NOT implement viewForZooming so PKCanvasView zooms its own Metal PKTiledView!)
 
+        public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            cancelZoomAnimation()
+        }
+
         public func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            cancelZoomAnimation()
             if let view {
                 canvasView?.trackedZoomView = view
             }
@@ -1060,11 +1360,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         canvas.tool = controller.currentPKTool(isDarkPaper: isDarkPaper)
 
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        canvas.addGestureRecognizer(doubleTap)
-
         let coord = context.coordinator
         coord.hostView = host
         coord.backgroundContentView = bg
@@ -1203,7 +1498,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             paper.frame = rect
             paper.setNeedsDisplay()
             canvas.contentSize = CGSize(width: Self.pageWidth * currentZoom, height: clamped * currentZoom)
-            if preserveScrollPosition {
+            if preserveScrollPosition && !canvas.isDragging && !canvas.isDecelerating {
                 canvas.contentOffset = savedOffset
             }
             lastAppliedBgTransform = nil
@@ -1288,36 +1583,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
                 canvas.contentInset = desired
             }
             canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
-        }
-
-        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let canvas = canvasView, let host = hostView else { return }
-            let fit = currentFitScale
-            let viewport = canvas.bounds.size
-            let tapInHost = gesture.location(in: host)
-            let oldZoom = max(0.01, canvas.zoomScale)
-            let canonicalX = (tapInHost.x + canvas.contentOffset.x) / oldZoom
-            let canonicalY = (tapInHost.y + canvas.contentOffset.y) / oldZoom
-            let targetScale = canvas.zoomScale > fit * 1.25 ? fit : min(canvas.maximumZoomScale, fit * 1.85)
-
-            UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                canvas.zoomScale = targetScale
-                canvas.contentSize = CGSize(width: Self.pageWidth * targetScale, height: self.currentPageHeight * targetScale)
-                self.updateInsetsAndCentering(viewportSize: viewport)
-
-                let minX = -canvas.contentInset.left
-                let maxX = max(minX, canvas.contentSize.width - viewport.width + canvas.contentInset.right)
-                let minY = -canvas.contentInset.top
-                let maxY = max(minY, canvas.contentSize.height - viewport.height + canvas.contentInset.bottom)
-
-                let desiredX = targetScale <= fit * 1.02 ? minX : (canonicalX * targetScale - tapInHost.x)
-                let desiredY = canonicalY * targetScale - tapInHost.y
-                canvas.contentOffset = CGPoint(
-                    x: min(maxX, max(minX, desiredX)),
-                    y: min(maxY, max(minY, desiredY))
-                )
-                self.syncBackgroundTransform(animated: true)
-            }
         }
 
         func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
