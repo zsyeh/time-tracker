@@ -994,6 +994,88 @@ final class LearningOSTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testMidStrokeToolChangeAndPopoverReactivationNeverCancelActiveStroke() throws {
+        let suiteName = "learningos.test.mid_stroke_guard.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = PencilToolController(defaults: defaults)
+        let canvas = GoodNotesPKCanvasView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+
+        let initialTool = controller.currentPKTool(isDarkPaper: false)
+        canvas.applyTool(initialTool)
+        let initialWidth = try XCTUnwrap((canvas.tool as? PKInkingTool)?.width)
+
+        var syncFireCount = 0
+        let syncToken = controller.addCanvasSyncListener { [weak canvas] in
+            syncFireCount += 1
+            canvas?.applyTool(controller.currentPKTool(isDarkPaper: false))
+        }
+        let reactivateToken = controller.addCanvasReactivationListener { [weak canvas] in
+            canvas?.reactivateDrawingAfterPopover(
+                shouldEnableDrawing: true,
+                tool: controller.currentPKTool(isDarkPaper: false)
+            )
+        }
+        defer {
+            controller.removeCanvasSyncListener(syncToken)
+            controller.removeCanvasReactivationListener(reactivateToken)
+        }
+
+        // 1. Live width adjustment pushes once; persist-only follow-up with identical preset must NOT re-trigger tool sync
+        var edited = try XCTUnwrap(controller.activePreset)
+        edited.width = 4.6
+        controller.updatePreset(edited, persist: false)
+        XCTAssertEqual(syncFireCount, 1)
+        let revAfterLiveEdit = controller.toolRevision
+        XCTAssertEqual((canvas.tool as? PKInkingTool)?.width ?? 0, 4.6, accuracy: 0.05)
+
+        controller.updatePreset(edited, persist: true)
+        XCTAssertEqual(controller.toolRevision, revAfterLiveEdit, "Persist-only save of unchanged preset must not bump toolRevision")
+        XCTAssertEqual(syncFireCount, 1, "Persist-only save must not re-apply canvas.tool")
+        let persistedWidth = PencilPresetStore.loadPresets(defaults: defaults).first(where: { $0.id == edited.id })?.width ?? 0
+        XCTAssertEqual(persistedWidth, 4.6, accuracy: 0.05)
+
+        // 2. Popover reactivation must NOT redundantly bump toolRevision or fire sync listeners
+        controller.reactivateCanvasesAfterPopover()
+        XCTAssertEqual(controller.toolRevision, revAfterLiveEdit)
+        XCTAssertEqual(syncFireCount, 1)
+
+        // 3. While Stroke #1 is actively in progress, delayed popover reactivation or tool push MUST defer until stroke ends
+        canvas.handleStrokeDidBegin()
+        XCTAssertTrue(canvas.isStrokeInProgress)
+
+        let midStrokeTool = PKInkingTool(.fountainPen, color: .systemRed, width: 7.2)
+        canvas.applyTool(midStrokeTool)
+        canvas.reactivateDrawingAfterPopover(shouldEnableDrawing: true, tool: midStrokeTool)
+
+        XCTAssertTrue(canvas.isStrokeInProgress, "Mid-stroke tool/reactivation call must not abort active stroke")
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertEqual((canvas.tool as? PKInkingTool)?.width ?? 0, 4.6, accuracy: 0.05, "canvas.tool must stay untouched mid-stroke")
+        XCTAssertNotEqual(initialWidth, 4.6)
+
+        // 4. As soon as Stroke #1 finishes, the deferred tool applies cleanly
+        canvas.handleStrokeDidEnd()
+        XCTAssertFalse(canvas.isStrokeInProgress)
+        let appliedAfterStroke = try XCTUnwrap(canvas.tool as? PKInkingTool)
+        XCTAssertEqual(appliedAfterStroke.width, 7.2, accuracy: 0.05)
+        XCTAssertEqual(appliedAfterStroke.inkType, PKInkingTool.InkType.fountainPen)
+
+        // 5. Semantic tool equivalence helper accurately avoids redundant PKCanvasView.tool reassignments
+        let penA1 = PKInkingTool(.pen, color: UIColor(red: 0, green: 0.48, blue: 1.0, alpha: 1.0), width: 2.4)
+        let penA2 = PKInkingTool(.pen, color: UIColor(red: 0, green: 0.48, blue: 1.0, alpha: 1.0), width: 2.4)
+        let penWider = PKInkingTool(.pen, color: UIColor(red: 0, green: 0.48, blue: 1.0, alpha: 1.0), width: 3.6)
+        XCTAssertTrue(GoodNotesPKCanvasView.toolsAreEquivalent(penA1, penA2))
+        XCTAssertFalse(GoodNotesPKCanvasView.toolsAreEquivalent(penA1, penWider))
+        XCTAssertTrue(GoodNotesPKCanvasView.toolsAreEquivalent(PKEraserTool(.vector), PKEraserTool(.vector)))
+        XCTAssertTrue(GoodNotesPKCanvasView.toolsAreEquivalent(PKLassoTool(), PKLassoTool()))
+        XCTAssertFalse(GoodNotesPKCanvasView.toolsAreEquivalent(penA1, PKEraserTool(.vector)))
+    }
+
     func testStrokeRefinementPressureSensitivityAndCornerPreservingStabilization() {
         // Build a stroke with high-frequency Y jitter on a horizontal segment, a sharp 90° corner, and varying forces
         let rawCoords: [(CGPoint, CGFloat)] = [

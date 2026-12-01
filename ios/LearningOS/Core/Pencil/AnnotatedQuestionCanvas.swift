@@ -219,7 +219,8 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
             if let hw = hostWindow, touch.window !== hw { return false }
             let age = now - entry.lastUpdatedTime
             if !isDrawingGestureActive && age > 0.45 { return false }
-            if age > 1.5 { return false }
+            // Keep genuinely live stationary pencil touches intact while a stroke is active.
+            if isDrawingGestureActive && touch.phase != .stationary && age > 2.5 { return false }
             return true
         }
         activeDirectTouches = activeDirectTouches.filter { _, entry in
@@ -368,6 +369,10 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     private var pencilHoverActive: Bool = false
     private var lastPencilHoverZOffset: CGFloat = 1.0
     private var lastPencilHoverEventTime: CFTimeInterval = -1000.0
+    private var isUsingTool: Bool = false
+    private var lastToolBeginTime: CFTimeInterval = -1000.0
+    private var pendingToolToApply: PKTool?
+    private var pendingDrawingEnabledToApply: Bool?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -432,6 +437,54 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     var isActivelyDrawing: Bool {
         let state = drawingGestureRecognizer.state
         return state == .began || state == .changed
+    }
+
+    /// True whenever a stroke is actively in progress (gesture active, pencil physically on glass,
+    /// or inside the brief bridge window immediately after `canvasViewDidBeginUsingTool`).
+    var isStrokeInProgress: Bool {
+        if isActivelyDrawing {
+            return true
+        }
+        if touchTracker.isPencilTouching(isDrawingGestureActive: false) {
+            return true
+        }
+        if isUsingTool && (CACurrentMediaTime() - lastToolBeginTime) < 0.60 {
+            return true
+        }
+        return false
+    }
+
+    static func colorsAreEquivalent(_ lhs: UIColor, _ rhs: UIColor) -> Bool {
+        if lhs == rhs { return true }
+        var lr: CGFloat = 0, lg: CGFloat = 0, lb: CGFloat = 0, la: CGFloat = 0
+        var rr: CGFloat = 0, rg: CGFloat = 0, rb: CGFloat = 0, ra: CGFloat = 0
+        guard lhs.getRed(&lr, green: &lg, blue: &lb, alpha: &la),
+              rhs.getRed(&rr, green: &rg, blue: &rb, alpha: &ra) else {
+            return false
+        }
+        return abs(lr - rr) < 0.002
+            && abs(lg - rg) < 0.002
+            && abs(lb - rb) < 0.002
+            && abs(la - ra) < 0.002
+    }
+
+    static func toolsAreEquivalent(_ lhs: PKTool, _ rhs: PKTool) -> Bool {
+        if let l = lhs as? PKInkingTool, let r = rhs as? PKInkingTool {
+            return l.inkType == r.inkType
+                && abs(l.width - r.width) < 0.01
+                && colorsAreEquivalent(l.color, r.color)
+        }
+        if let l = lhs as? PKEraserTool, let r = rhs as? PKEraserTool {
+            guard l.eraserType == r.eraserType else { return false }
+            if #available(iOS 16.4, *) {
+                return abs(l.width - r.width) < 0.01
+            }
+            return true
+        }
+        if lhs is PKLassoTool && rhs is PKLassoTool {
+            return true
+        }
+        return false
     }
 
     /// True only when Apple Pencil is genuinely touching the glass (guards against a stuck
@@ -500,24 +553,64 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             drawingPolicy = targetPolicy
         }
         let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        panGestureRecognizer.allowedTouchTypes = directTouch
-        panGestureRecognizer.minimumNumberOfTouches = allowFingerDrawingMode ? 2 : 1
+        if panGestureRecognizer.allowedTouchTypes != directTouch {
+            panGestureRecognizer.allowedTouchTypes = directTouch
+        }
+        let targetMinTouches = allowFingerDrawingMode ? 2 : 1
+        if panGestureRecognizer.minimumNumberOfTouches != targetMinTouches {
+            panGestureRecognizer.minimumNumberOfTouches = targetMinTouches
+        }
         if !panGestureRecognizer.isEnabled {
             panGestureRecognizer.isEnabled = true
         }
         if let pinch = pinchGestureRecognizer {
-            pinch.allowedTouchTypes = directTouch
-            pinch.isEnabled = !isZoomLocked
+            if pinch.allowedTouchTypes != directTouch {
+                pinch.allowedTouchTypes = directTouch
+            }
+            let shouldEnablePinch = !isZoomLocked
+            if pinch.isEnabled != shouldEnablePinch {
+                pinch.isEnabled = shouldEnablePinch
+            }
+        }
+    }
+
+    func setDrawingEnabled(_ enabled: Bool) {
+        if isStrokeInProgress {
+            if drawingGestureRecognizer.isEnabled != enabled {
+                pendingDrawingEnabledToApply = enabled
+            }
+            return
+        }
+        pendingDrawingEnabledToApply = nil
+        if drawingGestureRecognizer.isEnabled != enabled {
+            drawingGestureRecognizer.isEnabled = enabled
         }
     }
 
     func applyTool(_ newTool: PKTool) {
         isUserInteractionEnabled = true
-        tool = newTool
-        touchTracker.clearActivePencilTouches()
-        touchTracker.pruneStaleTouches(isDrawingGestureActive: false)
-        // If drawingGestureRecognizer somehow lingered in .began/.changed across a tool switch, reset cleanly.
-        if isActivelyDrawing && !touchTracker.isPencilTouching(isDrawingGestureActive: false) {
+        // CRITICAL: Never mutate `PKCanvasView.tool`, clear active pencil touches, or toggle
+        // `drawingGestureRecognizer.isEnabled` while a stroke is actively in progress (for example,
+        // from a delayed popover dismissal or async SwiftUI sync). Doing so mid-stroke cancels the
+        // live stroke in PencilKit and makes the first stroke after a tool/width change vanish.
+        if isStrokeInProgress {
+            if !Self.toolsAreEquivalent(tool, newTool) {
+                pendingToolToApply = newTool
+            }
+            return
+        }
+        pendingToolToApply = nil
+        if !Self.toolsAreEquivalent(tool, newTool) {
+            tool = newTool
+        }
+        // Only prune genuinely ended/stale touches — NEVER wipe live touches before checking them!
+        touchTracker.pruneStaleTouches(isDrawingGestureActive: isActivelyDrawing)
+        // Only self-heal a genuinely stuck drawingGestureRecognizer when no pencil touch is present
+        // and sufficient time has elapsed since the last pencil activity.
+        if !allowFingerDrawingMode
+            && isActivelyDrawing
+            && !touchTracker.isPencilTouching(isDrawingGestureActive: false)
+            && touchTracker.secondsSincePencilActivity() > 0.60 {
             let wasEnabled = drawingGestureRecognizer.isEnabled
             drawingGestureRecognizer.isEnabled = false
             drawingGestureRecognizer.isEnabled = wasEnabled
@@ -526,22 +619,48 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     }
 
     func handleStrokeDidBegin() {
+        isUsingTool = true
+        lastToolBeginTime = CACurrentMediaTime()
         if feelConfig.cancelGestureOnPencilDown {
             cancelActiveViewportGestures(cancelPan: true, cancelPinch: true)
         }
     }
 
     func handleStrokeDidEnd() {
+        isUsingTool = false
         touchTracker.markPencilEnded()
+        if let deferredTool = pendingToolToApply {
+            pendingToolToApply = nil
+            if !Self.toolsAreEquivalent(tool, deferredTool) {
+                tool = deferredTool
+            }
+        }
+        if let deferredEnabled = pendingDrawingEnabledToApply {
+            pendingDrawingEnabledToApply = nil
+            if drawingGestureRecognizer.isEnabled != deferredEnabled {
+                drawingGestureRecognizer.isEnabled = deferredEnabled
+            }
+        }
         enforceScrollAndGesturePolicy()
     }
 
     func reactivateDrawingAfterPopover(shouldEnableDrawing: Bool, tool: PKTool) {
+        isUserInteractionEnabled = true
+        // If the user already put Apple Pencil on the glass and started writing Stroke #1,
+        // NEVER resign window editing, reset touchTracker, or toggle drawingGestureRecognizer!
+        if isStrokeInProgress {
+            if !Self.toolsAreEquivalent(self.tool, tool) {
+                pendingToolToApply = tool
+            }
+            if drawingGestureRecognizer.isEnabled != shouldEnableDrawing {
+                pendingDrawingEnabledToApply = shouldEnableDrawing
+            }
+            return
+        }
         // Resign any lingering TextField/Scribble focus from the popover so Apple Pencil immediately draws.
         window?.endEditing(true)
-        isUserInteractionEnabled = true
-        touchTracker.reset()
-        drawingGestureRecognizer.isEnabled = shouldEnableDrawing
+        touchTracker.pruneStaleTouches(isDrawingGestureActive: false)
+        setDrawingEnabled(shouldEnableDrawing)
         applyTool(tool)
     }
 
@@ -581,9 +700,15 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         }
 
         if gestureRecognizer === panGestureRecognizer {
-            // Self-heal if PKCanvasView's drawingGestureRecognizer ever got stuck after a thick pencil stroke
-            // while no Apple Pencil touch is actually present on the glass.
-            if !pencilActive && isActivelyDrawing {
+            let panThresh = CGFloat(feelConfig.panPalmRadiusThreshold)
+            let allPalms = !directSnapshots.isEmpty && directSnapshots.allSatisfy({ $0.isPalm(radiusThreshold: panThresh) })
+            // Self-heal ONLY if PKCanvasView's drawingGestureRecognizer genuinely got stuck after a thick pencil stroke
+            // with no Apple Pencil touch present for > 0.60s and a non-palm finger is trying to scroll.
+            if !allowFingerDrawingMode
+                && !pencilActive
+                && !allPalms
+                && isActivelyDrawing
+                && touchTracker.secondsSincePencilActivity() > 0.60 {
                 let wasEnabled = drawingGestureRecognizer.isEnabled
                 drawingGestureRecognizer.isEnabled = false
                 drawingGestureRecognizer.isEnabled = wasEnabled
@@ -1050,7 +1175,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
             if !controller.showSystemToolPicker && lastToolRevision != controller.toolRevision {
                 lastToolRevision = controller.toolRevision
-                canvas.drawingGestureRecognizer.isEnabled = shouldShowInk
+                canvas.setDrawingEnabled(shouldShowInk)
                 canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
             }
 
@@ -1527,7 +1652,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         @MainActor
         func flushPendingDrawingSync(forceImmediate: Bool) {
             guard hasPendingDrawingSync, let canvas = canvasView else { return }
-            if !forceImmediate && canvas.isActivelyDrawing {
+            if !forceImmediate && canvas.isStrokeInProgress {
                 scheduleCoalescedDrawingSync()
                 return
             }
@@ -1611,16 +1736,15 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             scheduleCoalescedDrawingSync()
         }
 
+        @MainActor
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
-            Task { @MainActor in
-                if visible {
-                    PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
-                } else {
-                    PencilToolPickerManager.shared.detach(
-                        canvas: canvas,
-                        restoreTool: parent.controller.currentPKTool(isDarkPaper: false)
-                    )
-                }
+            if visible {
+                PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
+            } else {
+                PencilToolPickerManager.shared.detach(
+                    canvas: canvas,
+                    restoreTool: parent.controller.currentPKTool(isDarkPaper: false)
+                )
             }
         }
 
@@ -2154,7 +2278,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         @MainActor
         func flushPendingDrawingSync(forceImmediate: Bool) {
             guard hasPendingDrawingSync, let canvas = canvasView else { return }
-            if !forceImmediate && canvas.isActivelyDrawing {
+            if !forceImmediate && canvas.isStrokeInProgress {
                 scheduleCoalescedDrawingSync()
                 return
             }
@@ -2224,16 +2348,15 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             scheduleCoalescedDrawingSync()
         }
 
+        @MainActor
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
-            Task { @MainActor in
-                if visible {
-                    PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
-                } else {
-                    PencilToolPickerManager.shared.detach(
-                        canvas: canvas,
-                        restoreTool: parent.controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
-                    )
-                }
+            if visible {
+                PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
+            } else {
+                PencilToolPickerManager.shared.detach(
+                    canvas: canvas,
+                    restoreTool: parent.controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
+                )
             }
         }
     }

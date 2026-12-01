@@ -474,14 +474,12 @@ public final class PencilToolController {
         }
     }
 
-    /// Re-activates mounted canvases after dismissing a tool/width popover so Apple Pencil drawing,
-    /// eraser switching, and finger scrolling immediately resume without losing focus to popover controls.
+    /// Re-activates mounted canvases immediately when a tool/width popover closes so Apple Pencil drawing,
+    /// eraser switching, and finger scrolling resume cleanly without interrupting an in-flight stroke.
     public func reactivateCanvasesAfterPopover() {
-        toolRevision += 1
         for listener in canvasReactivationListeners.values {
             listener()
         }
-        notifyCanvasListeners()
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -562,11 +560,14 @@ public final class PencilToolController {
 
     public func updatePreset(_ updated: CustomPenPreset, persist: Bool = true) {
         guard let idx = presets.firstIndex(where: { $0.id == updated.id }) else { return }
-        presets[idx] = updated
+        let didChange = presets[idx] != updated
+        if didChange {
+            presets[idx] = updated
+        }
         if persist {
             PencilPresetStore.savePresets(presets, defaults: defaults)
         }
-        if activeTool == .preset(updated.id) {
+        if activeTool == .preset(updated.id) && (didChange || showSystemToolPicker) {
             showSystemToolPicker = false
             toolRevision += 1
             notifyCanvasListeners()
@@ -852,7 +853,11 @@ public final class PencilToolPickerManager: NSObject, PKToolPickerObserver {
             guard let self, let canvas, self.activeCanvas === canvas, canvas.window != nil else { return }
             self.picker.setVisible(true, forFirstResponder: canvas)
             _ = canvas.becomeFirstResponder()
-            canvas.tool = self.picker.selectedTool
+            if let gnCanvas = canvas as? GoodNotesPKCanvasView {
+                gnCanvas.applyTool(self.picker.selectedTool)
+            } else if !GoodNotesPKCanvasView.toolsAreEquivalent(canvas.tool, self.picker.selectedTool) {
+                canvas.tool = self.picker.selectedTool
+            }
 
             // Safety retry if SwiftUI transition momentarily delayed firstResponder acceptance
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak canvas] in
@@ -861,7 +866,11 @@ public final class PencilToolPickerManager: NSObject, PKToolPickerObserver {
                     _ = canvas.becomeFirstResponder()
                 }
                 self.picker.setVisible(true, forFirstResponder: canvas)
-                canvas.tool = self.picker.selectedTool
+                if let gnCanvas = canvas as? GoodNotesPKCanvasView {
+                    gnCanvas.applyTool(self.picker.selectedTool)
+                } else if !GoodNotesPKCanvasView.toolsAreEquivalent(canvas.tool, self.picker.selectedTool) {
+                    canvas.tool = self.picker.selectedTool
+                }
             }
         }
     }
@@ -1034,9 +1043,15 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
                 canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
             }
             if !controller.showSystemToolPicker && (lastToolRevision != controller.toolRevision || lastDarkPaper != parent.isDarkPaper) {
-                lastToolRevision = controller.toolRevision
-                lastDarkPaper = parent.isDarkPaper
-                canvas.tool = controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
+                let nextTool = controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
+                let drawingState = canvas.drawingGestureRecognizer.state
+                if drawingState != .began && drawingState != .changed {
+                    lastToolRevision = controller.toolRevision
+                    lastDarkPaper = parent.isDarkPaper
+                    if !GoodNotesPKCanvasView.toolsAreEquivalent(canvas.tool, nextTool) {
+                        canvas.tool = nextTool
+                    }
+                }
             }
             if lastToolPickerVisible != controller.showSystemToolPicker {
                 lastToolPickerVisible = controller.showSystemToolPicker
@@ -1050,6 +1065,12 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
                 if parent.controller.activeCanvasID != cid {
                     parent.controller.activeCanvasID = cid
                 }
+            }
+        }
+
+        public func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            Task { @MainActor [weak self] in
+                self?.syncLiveControllerState()
             }
         }
 
@@ -1225,7 +1246,12 @@ public struct StudyPencilToolbar: View {
                     )
                     .popover(isPresented: Binding(
                         get: { editingPresetId == preset.id },
-                        set: { if !$0 && editingPresetId == preset.id { editingPresetId = nil } }
+                        set: { presented in
+                            if !presented && editingPresetId == preset.id {
+                                editingPresetId = nil
+                                controller.reactivateCanvasesAfterPopover()
+                            }
+                        }
                     )) {
                         PenPresetEditorPopover(
                             preset: preset,
@@ -1238,30 +1264,22 @@ public struct StudyPencilToolbar: View {
                             },
                             onDismissPopover: {
                                 editingPresetId = nil
-                                DispatchQueue.main.async {
-                                    controller.reactivateCanvasesAfterPopover()
-                                }
+                                controller.reactivateCanvasesAfterPopover()
                             },
                             onSaveAsNew: { newPreset in
                                 controller.addPreset(newPreset)
                                 editingPresetId = nil
-                                DispatchQueue.main.async {
-                                    controller.reactivateCanvasesAfterPopover()
-                                }
+                                controller.reactivateCanvasesAfterPopover()
                             },
                             onDelete: {
                                 controller.deletePreset(id: preset.id)
                                 editingPresetId = nil
-                                DispatchQueue.main.async {
-                                    controller.reactivateCanvasesAfterPopover()
-                                }
+                                controller.reactivateCanvasesAfterPopover()
                             },
                             onResetDefaults: {
                                 controller.resetDefaultPresets()
                                 editingPresetId = nil
-                                DispatchQueue.main.async {
-                                    controller.reactivateCanvasesAfterPopover()
-                                }
+                                controller.reactivateCanvasesAfterPopover()
                             }
                         )
                     }
@@ -1279,7 +1297,17 @@ public struct StudyPencilToolbar: View {
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .popover(isPresented: $showAddPresetPopover) {
+                .popover(isPresented: Binding(
+                    get: { showAddPresetPopover },
+                    set: { presented in
+                        if !presented && showAddPresetPopover {
+                            showAddPresetPopover = false
+                            controller.reactivateCanvasesAfterPopover()
+                        } else {
+                            showAddPresetPopover = presented
+                        }
+                    }
+                )) {
                     let seed = controller.activePreset ?? CustomPenPreset.defaultPresets[0]
                     PenPresetEditorPopover(
                         preset: CustomPenPreset(
@@ -1298,21 +1326,18 @@ public struct StudyPencilToolbar: View {
                         onPersist: {},
                         onDismissPopover: {
                             showAddPresetPopover = false
-                            DispatchQueue.main.async {
-                                controller.reactivateCanvasesAfterPopover()
-                            }
+                            controller.reactivateCanvasesAfterPopover()
                         },
                         onSaveAsNew: { created in
                             controller.addPreset(created)
                             showAddPresetPopover = false
-                            DispatchQueue.main.async {
-                                controller.reactivateCanvasesAfterPopover()
-                            }
+                            controller.reactivateCanvasesAfterPopover()
                         },
                         onDelete: {},
                         onResetDefaults: {
                             controller.resetDefaultPresets()
                             showAddPresetPopover = false
+                            controller.reactivateCanvasesAfterPopover()
                         }
                     )
                 }
@@ -1654,6 +1679,7 @@ private struct PenPresetEditorPopover: View {
                         if !isCreatingNew && !didTerminateAction {
                             onLiveUpdate(draft, true)
                         }
+                        didTerminateAction = true
                         onDismissPopover()
                     }
                     .font(.caption.weight(.semibold))
@@ -1913,11 +1939,12 @@ private struct PenPresetEditorPopover: View {
         .frame(width: 292)
         .frame(maxHeight: 560)
         .onDisappear {
+            // Only persist final draft state without re-triggering canvas reactivation or tool
+            // resets (~300ms after popover close, when the user is already writing their first stroke!).
             if !isCreatingNew && !didTerminateAction {
                 onLiveUpdate(draft, true)
                 onPersist()
             }
-            onDismissPopover()
         }
     }
 
