@@ -87,6 +87,14 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
     public var width: Double
     public var opacity: Double
     public var adaptsToDarkPaper: Bool
+    /// GoodNotes-style pressure sensitivity: 0.0 (flat uniform) ... 0.5 (native PencilKit) ... 1.0 (expressive).
+    public var pressureSensitivity: Double
+    /// GoodNotes-style stroke stabilization: 0.0 (raw responsive) ... 1.0 (strong corner-preserving smoothing).
+    public var strokeStabilization: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, inkKind, colorHex, width, opacity, adaptsToDarkPaper, pressureSensitivity, strokeStabilization
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -95,7 +103,9 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
         colorHex: String,
         width: Double,
         opacity: Double? = nil,
-        adaptsToDarkPaper: Bool = false
+        adaptsToDarkPaper: Bool = false,
+        pressureSensitivity: Double = 0.50,
+        strokeStabilization: Double = 0.0
     ) {
         self.id = id
         self.name = name
@@ -105,6 +115,32 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
         self.width = min(range.upperBound, max(range.lowerBound, width))
         self.opacity = min(1.0, max(0.15, opacity ?? inkKind.defaultOpacity))
         self.adaptsToDarkPaper = adaptsToDarkPaper
+        self.pressureSensitivity = min(1.0, max(0.0, pressureSensitivity))
+        self.strokeStabilization = min(1.0, max(0.0, strokeStabilization))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let name = try c.decode(String.self, forKey: .name)
+        let inkKind = try c.decode(PenInkKind.self, forKey: .inkKind)
+        let colorHex = try c.decode(String.self, forKey: .colorHex)
+        let width = try c.decode(Double.self, forKey: .width)
+        let opacity = try c.decodeIfPresent(Double.self, forKey: .opacity)
+        let adapts = try c.decodeIfPresent(Bool.self, forKey: .adaptsToDarkPaper) ?? false
+        let pressure = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.50
+        let stab = try c.decodeIfPresent(Double.self, forKey: .strokeStabilization) ?? 0.0
+        self.init(
+            id: id,
+            name: name,
+            inkKind: inkKind,
+            colorHex: colorHex,
+            width: width,
+            opacity: opacity,
+            adaptsToDarkPaper: adapts,
+            pressureSensitivity: pressure,
+            strokeStabilization: stab
+        )
     }
 
     public static let defaultPresets: [CustomPenPreset] = [
@@ -379,10 +415,22 @@ public final class PencilToolController {
     public var lastEraserTool: ActivePencilTool = .vectorEraser
     public var previousTool: ActivePencilTool = .vectorEraser
     public var bitmapEraserWidth: Double
-    public var allowFingerDrawing: Bool = false
+    public var allowFingerDrawing: Bool = false {
+        didSet {
+            if oldValue != allowFingerDrawing {
+                notifyCanvasListeners()
+            }
+        }
+    }
     public var isZoomLocked: Bool
     public var showSystemToolPicker: Bool = false
-    public var showOverlayInk: Bool = true
+    public var showOverlayInk: Bool = true {
+        didSet {
+            if oldValue != showOverlayInk {
+                notifyCanvasListeners()
+            }
+        }
+    }
     public var paperStyle: ScratchpadPaperStyle
     public var draftExportDestination: DraftExportDestination
     public var draftExportIncludeQuestion: Bool
@@ -393,6 +441,48 @@ public final class PencilToolController {
     private let defaults: UserDefaults
     private var lastDoubleTapTimestamp: CFAbsoluteTime = 0
     private var feedbackDismissTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var canvasSyncListeners: [UUID: @MainActor () -> Void] = [:]
+    @ObservationIgnored
+    private var canvasReactivationListeners: [UUID: @MainActor () -> Void] = [:]
+
+    @discardableResult
+    public func addCanvasSyncListener(_ listener: @escaping @MainActor () -> Void) -> UUID {
+        let token = UUID()
+        canvasSyncListeners[token] = listener
+        return token
+    }
+
+    public func removeCanvasSyncListener(_ token: UUID) {
+        canvasSyncListeners.removeValue(forKey: token)
+    }
+
+    @discardableResult
+    public func addCanvasReactivationListener(_ listener: @escaping @MainActor () -> Void) -> UUID {
+        let token = UUID()
+        canvasReactivationListeners[token] = listener
+        return token
+    }
+
+    public func removeCanvasReactivationListener(_ token: UUID) {
+        canvasReactivationListeners.removeValue(forKey: token)
+    }
+
+    public func notifyCanvasListeners() {
+        for listener in canvasSyncListeners.values {
+            listener()
+        }
+    }
+
+    /// Re-activates mounted canvases after dismissing a tool/width popover so Apple Pencil drawing,
+    /// eraser switching, and finger scrolling immediately resume without losing focus to popover controls.
+    public func reactivateCanvasesAfterPopover() {
+        toolRevision += 1
+        for listener in canvasReactivationListeners.values {
+            listener()
+        }
+        notifyCanvasListeners()
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -467,16 +557,24 @@ public final class PencilToolController {
         showSystemToolPicker = false
         activeTool = tool
         toolRevision += 1
+        notifyCanvasListeners()
     }
 
-    public func updatePreset(_ updated: CustomPenPreset) {
+    public func updatePreset(_ updated: CustomPenPreset, persist: Bool = true) {
         guard let idx = presets.firstIndex(where: { $0.id == updated.id }) else { return }
         presets[idx] = updated
-        PencilPresetStore.savePresets(presets, defaults: defaults)
+        if persist {
+            PencilPresetStore.savePresets(presets, defaults: defaults)
+        }
         if activeTool == .preset(updated.id) {
             showSystemToolPicker = false
             toolRevision += 1
+            notifyCanvasListeners()
         }
+    }
+
+    public func persistPresets() {
+        PencilPresetStore.savePresets(presets, defaults: defaults)
     }
 
     @discardableResult
@@ -499,11 +597,18 @@ public final class PencilToolController {
             selectPreset(id: first.id)
         } else {
             toolRevision += 1
+            notifyCanvasListeners()
         }
     }
 
     public func resetDefaultPresets() {
-        presets = CustomPenPreset.defaultPresets
+        let defaultsConfig = CanvasFeelSettingsStore.shared.config
+        presets = CustomPenPreset.defaultPresets.map { base in
+            var copy = base
+            copy.pressureSensitivity = defaultsConfig.defaultPressureSensitivity
+            copy.strokeStabilization = defaultsConfig.defaultStrokeStabilization
+            return copy
+        }
         PencilPresetStore.savePresets(presets, defaults: defaults)
         if let first = presets.first {
             selectPreset(id: first.id)
@@ -517,6 +622,7 @@ public final class PencilToolController {
         PencilPresetStore.saveBitmapEraserWidth(clamped, defaults: defaults)
         if activeTool == .bitmapEraser {
             toolRevision += 1
+            notifyCanvasListeners()
         }
     }
 
@@ -541,6 +647,7 @@ public final class PencilToolController {
         guard isZoomLocked != locked else { return }
         isZoomLocked = locked
         PencilPresetStore.saveZoomLocked(locked, defaults: defaults)
+        notifyCanvasListeners()
         emitToolSwitchFeedback(locked ? "已锁定画布缩放（防误触）" : "已解锁画布缩放")
     }
 
@@ -597,6 +704,7 @@ public final class PencilToolController {
         if !showSystemToolPicker {
             toolRevision += 1
         }
+        notifyCanvasListeners()
         emitToolSwitchFeedback(showSystemToolPicker ? "已打开系统工具板" : "已关闭系统工具板")
     }
 
@@ -792,6 +900,7 @@ public final class PencilToolPickerManager: NSObject, PKToolPickerObserver {
         if !toolPicker.isVisible, let ctrl = activeController, ctrl.showSystemToolPicker {
             ctrl.showSystemToolPicker = false
             ctrl.toolRevision += 1
+            ctrl.notifyCanvasListeners()
         }
     }
 }
@@ -807,6 +916,9 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
     public var isInteractive: Bool = true
     public var onDrawingChanged: ((PKDrawing) -> Void)?
     public var onCanvasReady: ((PKCanvasView) -> Void)?
+    private let observedToolRevision: Int
+    private let observedAllowFingerDrawing: Bool
+    private let observedShowSystemToolPicker: Bool
 
     public init(
         drawing: Binding<PKDrawing>,
@@ -826,6 +938,10 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         self.isInteractive = isInteractive
         self.onDrawingChanged = onDrawingChanged
         self.onCanvasReady = onCanvasReady
+        // Read @Observable properties inside init so SwiftUI's parent View.body always tracks changes.
+        self.observedToolRevision = controller.toolRevision
+        self.observedAllowFingerDrawing = controller.allowFingerDrawing
+        self.observedShowSystemToolPicker = controller.showSystemToolPicker
     }
 
     public func makeUIView(context: Context) -> PKCanvasView {
@@ -848,39 +964,25 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         context.coordinator.lastDarkPaper = isDarkPaper
         context.coordinator.lastAllowFinger = controller.allowFingerDrawing
         context.coordinator.lastToolPickerVisible = controller.showSystemToolPicker
+        context.coordinator.registerLiveControllerSync()
         DispatchQueue.main.async { onCanvasReady?(canvas) }
         return canvas
+    }
+
+    public static func dismantleUIView(_ uiView: PKCanvasView, coordinator: Coordinator) {
+        coordinator.unregisterLiveControllerSync()
     }
 
     public func updateUIView(_ canvas: PKCanvasView, context: Context) {
         let coord = context.coordinator
         coord.parent = self
-
-        if canvas.isUserInteractionEnabled != isInteractive {
-            canvas.isUserInteractionEnabled = isInteractive
-        }
-
-        if coord.lastAllowFinger != controller.allowFingerDrawing {
-            coord.lastAllowFinger = controller.allowFingerDrawing
-            canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
-        }
-
-        if !controller.showSystemToolPicker && (coord.lastToolRevision != controller.toolRevision || coord.lastDarkPaper != isDarkPaper) {
-            coord.lastToolRevision = controller.toolRevision
-            coord.lastDarkPaper = isDarkPaper
-            canvas.tool = controller.currentPKTool(isDarkPaper: isDarkPaper)
-        }
+        coord.syncLiveControllerState()
 
         if coord.lastDrawingRevision != drawingRevision {
             coord.lastDrawingRevision = drawingRevision
             coord.suppressDelegate = true
             canvas.drawing = drawing
             coord.suppressDelegate = false
-        }
-
-        if coord.lastToolPickerVisible != controller.showSystemToolPicker {
-            coord.lastToolPickerVisible = controller.showSystemToolPicker
-            coord.syncToolPicker(visible: controller.showSystemToolPicker, for: canvas)
         }
     }
 
@@ -898,9 +1000,48 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         var lastDarkPaper: Bool = false
         var lastAllowFinger: Bool = false
         var lastToolPickerVisible: Bool = false
+        private var controllerSyncToken: UUID?
 
         init(parent: PencilCanvasRepresentable) {
             self.parent = parent
+        }
+
+        @MainActor
+        func registerLiveControllerSync() {
+            unregisterLiveControllerSync()
+            controllerSyncToken = parent.controller.addCanvasSyncListener { [weak self] in
+                self?.syncLiveControllerState()
+            }
+        }
+
+        @MainActor
+        func unregisterLiveControllerSync() {
+            if let token = controllerSyncToken {
+                parent.controller.removeCanvasSyncListener(token)
+                controllerSyncToken = nil
+            }
+        }
+
+        @MainActor
+        func syncLiveControllerState() {
+            guard let canvas = canvasView else { return }
+            let controller = parent.controller
+            if canvas.isUserInteractionEnabled != parent.isInteractive {
+                canvas.isUserInteractionEnabled = parent.isInteractive
+            }
+            if lastAllowFinger != controller.allowFingerDrawing {
+                lastAllowFinger = controller.allowFingerDrawing
+                canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
+            }
+            if !controller.showSystemToolPicker && (lastToolRevision != controller.toolRevision || lastDarkPaper != parent.isDarkPaper) {
+                lastToolRevision = controller.toolRevision
+                lastDarkPaper = parent.isDarkPaper
+                canvas.tool = controller.currentPKTool(isDarkPaper: parent.isDarkPaper)
+            }
+            if lastToolPickerVisible != controller.showSystemToolPicker {
+                lastToolPickerVisible = controller.showSystemToolPicker
+                syncToolPicker(visible: controller.showSystemToolPicker, for: canvas)
+            }
         }
 
         public func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
@@ -1089,20 +1230,38 @@ public struct StudyPencilToolbar: View {
                         PenPresetEditorPopover(
                             preset: preset,
                             canDelete: controller.presets.count > 1,
-                            onLiveUpdate: { updated in
-                                controller.updatePreset(updated)
+                            onLiveUpdate: { updated, persist in
+                                controller.updatePreset(updated, persist: persist)
+                            },
+                            onPersist: {
+                                controller.persistPresets()
+                            },
+                            onDismissPopover: {
+                                editingPresetId = nil
+                                DispatchQueue.main.async {
+                                    controller.reactivateCanvasesAfterPopover()
+                                }
                             },
                             onSaveAsNew: { newPreset in
                                 controller.addPreset(newPreset)
                                 editingPresetId = nil
+                                DispatchQueue.main.async {
+                                    controller.reactivateCanvasesAfterPopover()
+                                }
                             },
                             onDelete: {
                                 controller.deletePreset(id: preset.id)
                                 editingPresetId = nil
+                                DispatchQueue.main.async {
+                                    controller.reactivateCanvasesAfterPopover()
+                                }
                             },
                             onResetDefaults: {
                                 controller.resetDefaultPresets()
                                 editingPresetId = nil
+                                DispatchQueue.main.async {
+                                    controller.reactivateCanvasesAfterPopover()
+                                }
                             }
                         )
                     }
@@ -1129,14 +1288,26 @@ public struct StudyPencilToolbar: View {
                             colorHex: seed.colorHex,
                             width: seed.width,
                             opacity: seed.opacity,
-                            adaptsToDarkPaper: false
+                            adaptsToDarkPaper: false,
+                            pressureSensitivity: seed.pressureSensitivity,
+                            strokeStabilization: seed.strokeStabilization
                         ),
                         isCreatingNew: true,
                         canDelete: false,
-                        onLiveUpdate: { _ in },
+                        onLiveUpdate: { _, _ in },
+                        onPersist: {},
+                        onDismissPopover: {
+                            showAddPresetPopover = false
+                            DispatchQueue.main.async {
+                                controller.reactivateCanvasesAfterPopover()
+                            }
+                        },
                         onSaveAsNew: { created in
                             controller.addPreset(created)
                             showAddPresetPopover = false
+                            DispatchQueue.main.async {
+                                controller.reactivateCanvasesAfterPopover()
+                            }
                         },
                         onDelete: {},
                         onResetDefaults: {
@@ -1429,9 +1600,12 @@ public struct StudyPencilToolbar: View {
 private struct PenPresetEditorPopover: View {
     @State private var draft: CustomPenPreset
     @State private var pickerColor: Color
+    @State private var didTerminateAction: Bool = false
     let isCreatingNew: Bool
     let canDelete: Bool
-    let onLiveUpdate: (CustomPenPreset) -> Void
+    let onLiveUpdate: (CustomPenPreset, Bool) -> Void
+    let onPersist: () -> Void
+    let onDismissPopover: () -> Void
     let onSaveAsNew: (CustomPenPreset) -> Void
     let onDelete: () -> Void
     let onResetDefaults: () -> Void
@@ -1445,7 +1619,9 @@ private struct PenPresetEditorPopover: View {
         preset: CustomPenPreset,
         isCreatingNew: Bool = false,
         canDelete: Bool,
-        onLiveUpdate: @escaping (CustomPenPreset) -> Void,
+        onLiveUpdate: @escaping (CustomPenPreset, Bool) -> Void,
+        onPersist: @escaping () -> Void = {},
+        onDismissPopover: @escaping () -> Void = {},
         onSaveAsNew: @escaping (CustomPenPreset) -> Void,
         onDelete: @escaping () -> Void,
         onResetDefaults: @escaping () -> Void
@@ -1455,23 +1631,35 @@ private struct PenPresetEditorPopover: View {
         self.isCreatingNew = isCreatingNew
         self.canDelete = canDelete
         self.onLiveUpdate = onLiveUpdate
+        self.onPersist = onPersist
+        self.onDismissPopover = onDismissPopover
         self.onSaveAsNew = onSaveAsNew
         self.onDelete = onDelete
         self.onResetDefaults = onResetDefaults
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(isCreatingNew ? "新建笔刷预设" : "自定义笔刷与粗细")
-                    .font(.subheadline.weight(.bold))
-                Spacer()
-                Text("\(draft.formattedWidth) pt")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-            }
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text(isCreatingNew ? "新建笔刷预设" : "自定义笔刷与手感")
+                        .font(.subheadline.weight(.bold))
+                    Spacer()
+                    Text("\(draft.formattedWidth) pt")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                    Button("完成") {
+                        if !isCreatingNew && !didTerminateAction {
+                            onLiveUpdate(draft, true)
+                        }
+                        onDismissPopover()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
 
             // Live stroke preview
             ZStack {
@@ -1520,10 +1708,13 @@ private struct PenPresetEditorPopover: View {
                     step: draft.inkKind == .marker ? 1.0 : 0.2,
                     onEditingChanged: { editing in
                         if !editing {
-                            commitLiveIfEditing()
+                            commitLiveIfEditing(persist: true)
                         }
                     }
                 )
+                .onChange(of: draft.width) { _, _ in
+                    commitLiveIfEditing(persist: false)
+                }
 
                 HStack(spacing: 6) {
                     ForEach(draft.inkKind.quickWidthStops, id: \.self) { stop in
@@ -1579,6 +1770,59 @@ private struct PenPresetEditorPopover: View {
                     }
             }
 
+            // GoodNotes-style Pressure Sensitivity & Stroke Stabilization
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("压力灵敏度")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(Int((draft.pressureSensitivity * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: $draft.pressureSensitivity,
+                        in: 0.0...1.0,
+                        step: 0.05,
+                        onEditingChanged: { editing in
+                            if !editing {
+                                commitLiveIfEditing(persist: true)
+                            }
+                        }
+                    )
+                    .onChange(of: draft.pressureSensitivity) { _, _ in
+                        commitLiveIfEditing(persist: false)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("笔画稳定性（防抖平滑）")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(Int((draft.strokeStabilization * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: $draft.strokeStabilization,
+                        in: 0.0...1.0,
+                        step: 0.05,
+                        onEditingChanged: { editing in
+                            if !editing {
+                                commitLiveIfEditing(persist: true)
+                            }
+                        }
+                    )
+                    .onChange(of: draft.strokeStabilization) { _, _ in
+                        commitLiveIfEditing(persist: false)
+                    }
+                }
+            }
+            .padding(9)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
             // Preset Name
             TextField("预设名称（如：0.5蓝细、大号红笔）", text: $draft.name)
                 .textFieldStyle(.roundedBorder)
@@ -1601,8 +1845,11 @@ private struct PenPresetEditorPopover: View {
                             colorHex: draft.colorHex,
                             width: draft.width,
                             opacity: draft.opacity,
-                            adaptsToDarkPaper: draft.adaptsToDarkPaper
+                            adaptsToDarkPaper: draft.adaptsToDarkPaper,
+                            pressureSensitivity: draft.pressureSensitivity,
+                            strokeStabilization: draft.strokeStabilization
                         )
+                        didTerminateAction = true
                         onSaveAsNew(created)
                     } label: {
                         Text("保存为新预设")
@@ -1622,8 +1869,11 @@ private struct PenPresetEditorPopover: View {
                             colorHex: draft.colorHex,
                             width: draft.width,
                             opacity: draft.opacity,
-                            adaptsToDarkPaper: draft.adaptsToDarkPaper
+                            adaptsToDarkPaper: draft.adaptsToDarkPaper,
+                            pressureSensitivity: draft.pressureSensitivity,
+                            strokeStabilization: draft.strokeStabilization
                         )
+                        didTerminateAction = true
                         onSaveAsNew(copy)
                     } label: {
                         Label("另存预设", systemImage: "plus.square.on.square")
@@ -1634,7 +1884,10 @@ private struct PenPresetEditorPopover: View {
                     .controlSize(.small)
 
                     if canDelete {
-                        Button(role: .destructive, action: onDelete) {
+                        Button(role: .destructive) {
+                            didTerminateAction = true
+                            onDelete()
+                        } label: {
                             Image(systemName: "trash")
                                 .font(.caption.weight(.semibold))
                         }
@@ -1647,21 +1900,30 @@ private struct PenPresetEditorPopover: View {
 
             HStack {
                 Spacer()
-                Button("恢复默认 4 支笔刷", action: onResetDefaults)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Button("恢复默认 4 支笔刷") {
+                    didTerminateAction = true
+                    onResetDefaults()
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
+            }
+            .padding(14)
         }
-        .padding(14)
-        .frame(width: 280)
+        .frame(width: 292)
+        .frame(maxHeight: 560)
         .onDisappear {
-            commitLiveIfEditing()
+            if !isCreatingNew && !didTerminateAction {
+                onLiveUpdate(draft, true)
+                onPersist()
+            }
+            onDismissPopover()
         }
     }
 
-    private func commitLiveIfEditing() {
-        guard !isCreatingNew else { return }
-        onLiveUpdate(draft)
+    private func commitLiveIfEditing(persist: Bool = true) {
+        guard !isCreatingNew && !didTerminateAction else { return }
+        onLiveUpdate(draft, persist)
     }
 }
 

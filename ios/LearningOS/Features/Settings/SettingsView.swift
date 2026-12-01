@@ -23,6 +23,7 @@ public struct SettingsView: View {
     @State private var isExportingDraftArchive: Bool = false
     @State private var isImportingDraftArchive: Bool = false
     @State private var iCloudSync = iCloudSyncStatusStore.shared
+    @State private var canvasFeelStore = CanvasFeelSettingsStore.shared
 
     @State private var newTagName: String = ""
     @State private var newPresetName: String = ""
@@ -55,6 +56,7 @@ public struct SettingsView: View {
 
             accountSection
             appearanceSection
+            canvasFeelSection
             practicePreferencesSection
             iCloudDraftSyncSection
             offlineAndDraftCacheSection
@@ -322,6 +324,34 @@ public struct SettingsView: View {
             .onChange(of: sessionStore.accent) { _, val in
                 Task { await sessionStore.updatePreference(key: "accent", value: val.rawValue) }
             }
+        }
+    }
+
+    private var canvasFeelSection: some View {
+        Section {
+            NavigationLink {
+                CanvasFeelSettingsView()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "hand.draw.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 28)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("画板预设、防误触与笔触手感")
+                            .font(.subheadline.weight(.semibold))
+                        let presetName = canvasFeelStore.config.matchingPresetKind()?.title ?? "自定义"
+                        let dirName = canvasFeelStore.config.scrollDirectionMode.title
+                        Text("预设：\(presetName) · 阻尼 \(String(format: "%.3f", canvasFeelStore.config.scrollDecelerationRate)) · \(dirName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("画板与 Apple Pencil 手感")
+        } footer: {
+            Text("可自由调节滑动阻尼、允许滑动方向、落笔/掌触半径阈值、悬停高度阈值，以及 GoodNotes 风格压力灵敏度与笔画稳定性。")
         }
     }
 

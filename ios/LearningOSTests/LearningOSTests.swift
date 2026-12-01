@@ -854,47 +854,220 @@ final class LearningOSTests: XCTestCase {
         XCTAssertLessThan(canvas.decelerationRate.rawValue, UIScrollView.DecelerationRate.normal.rawValue)
 
         // 2. Realistic iPadOS fingertips/thumbs (20–45pt majorRadius) must NEVER be misclassified as palms!
+        let responsive = CanvasFeelConfig.preset(.responsiveBalanced)
+        let strict = CanvasFeelConfig.preset(.strictPalmGuard)
         let normalFinger = PalmTouchGate.ActiveDirectTouch(maxRadius: 32.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 100, y: 200))
         let flatThumb = PalmTouchGate.ActiveDirectTouch(maxRadius: 44.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 210, y: 240))
         let pinchPalmBlob = PalmTouchGate.ActiveDirectTouch(maxRadius: 55.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 300, y: 300))
         let massivePalm = PalmTouchGate.ActiveDirectTouch(maxRadius: 72.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 320, y: 320))
         let palmDuringPencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 28.0, startedDuringPencil: true, startedShortlyAfterPencil: false, location: CGPoint(x: 140, y: 220))
-        // Palm that landed BEFORE Apple Pencil touched down, then retroactively poisoned when Pencil landed:
         let palmBeforePencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false, coexistedWithPencil: true, location: CGPoint(x: 160, y: 220))
-        // Close adjacent palm/pinky patches (22pt apart) that cause instant 400% zoom explosions:
         let closePatchA = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 400, y: 400))
         let closePatchB = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 418, y: 412))
 
         XCTAssertFalse(normalFinger.isPalm, "Normal 32pt iPad fingertip must not be treated as palm")
         XCTAssertFalse(flatThumb.isPalm, "44pt flat thumb must not be treated as palm")
-        XCTAssertFalse(pinchPalmBlob.isPalm, "55pt touch should not block 1-finger pan")
-        XCTAssertTrue(pinchPalmBlob.isPalmForPinch, "55pt palm blob must be blocked for 2-finger pinch")
         XCTAssertTrue(massivePalm.isPalm)
         XCTAssertTrue(palmDuringPencil.isPalm)
         XCTAssertTrue(palmBeforePencil.isPalm, "Palm that landed before pencil and coexisted with pencil must be classified as palm")
 
-        // 3. Pinch gate: blocks zoom lock, active pencil, pencil hover, 0.55s post-pencil cooldown,
-        //    coexisting palm, >=52pt pinch palm blob, 3+ touches, and close <40pt palm patches;
-        //    allows genuine 2-fingertip pinch!
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isZoomLocked: true, isPencilActive: false, secondsSincePencilEnded: 5.0, activeDirectTouches: [normalFinger, flatThumb]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: true, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: true, secondsSincePencilEnded: 5.0, activeDirectTouches: [normalFinger, flatThumb]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.30, activeDirectTouches: [normalFinger, flatThumb]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmDuringPencil, normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmBeforePencil, normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [pinchPalmBlob, normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [massivePalm, normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb, normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [closePatchA, closePatchB]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb]))
+        // 3a. Responsive balanced default: fast, responsive intentional pinching (0.14s cooldown, no hover block, no span block)
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isZoomLocked: true, isPencilActive: false, secondsSincePencilEnded: 5.0, activeDirectTouches: [normalFinger, flatThumb], config: responsive))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: true, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb], config: responsive))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.05, activeDirectTouches: [normalFinger, flatThumb], config: responsive))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: true, secondsSincePencilEnded: 0.25, activeDirectTouches: [normalFinger, flatThumb], config: responsive), "Responsive preset must not block intentional pinch while hovering")
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmBeforePencil, normalFinger], config: responsive))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [massivePalm, normalFinger], config: responsive))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb, normalFinger], config: responsive))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [closePatchA, closePatchB], config: responsive))
+
+        // 3b. Strict palm guard preset: enforces hover guard, 52pt pinch radius, 0.35s cooldown, and 36pt min span
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: true, secondsSincePencilEnded: 5.0, activeDirectTouches: [normalFinger, flatThumb], config: strict))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.25, activeDirectTouches: [normalFinger, flatThumb], config: strict))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [pinchPalmBlob, normalFinger], config: strict))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [closePatchA, closePatchB], config: strict))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb], config: strict))
 
         // 4. Pan gate: NEVER blocks normal iPad fingertips regardless of radius; only blocks while pencil is active or lingering palm alone
-        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: true, allowFingerDrawing: false, activeDirectTouches: [normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmBeforePencil]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [normalFinger]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [flatThumb]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmBeforePencil, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: true, allowFingerDrawing: false, activeDirectTouches: [normalFinger], config: responsive))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil], config: responsive))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmBeforePencil], config: responsive))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [normalFinger], config: responsive))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [flatThumb], config: responsive))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmBeforePencil, normalFinger], config: responsive))
+    }
+
+    @MainActor
+    func testNonFullscreenOneXScrollAndAlternatingZoomZeroDrift() {
+        let host = GoodNotesCanvasHostView(frame: CGRect(x: 0, y: 0, width: 844, height: 768))
+        let canvas = host.canvasView
+        canvas.minimumZoomScale = 0.4
+        canvas.maximumZoomScale = 4.0
+        canvas.expectedCanonicalSize = CGSize(width: 820, height: 2200)
+        host.layoutIfNeeded()
+
+        // 1. Exact 1.00x non-fullscreen scroll: background MUST scroll in lockstep with ink (never freeze at ty=0!)
+        canvas.zoomScale = 1.0
+        canvas.contentSize = CGSize(width: 820, height: 2200)
+        canvas.contentOffset = CGPoint(x: -12, y: 260)
+        let m1 = canvas.drawingToHostTransform(in: host)
+        XCTAssertEqual(m1.a, 1.0, accuracy: 0.001)
+        XCTAssertEqual(m1.d, 1.0, accuracy: 0.001)
+        XCTAssertEqual(m1.tx, 12.0, accuracy: 0.01)
+        XCTAssertEqual(m1.ty, -260.0, accuracy: 0.01)
+
+        // 2. Rapid alternating zoom-in / zoom-out: transform always tracks (-contentOffset.x, -contentOffset.y, scale=zoom)
+        let sequence: [(CGFloat, CGPoint)] = [
+            (3.2, CGPoint(x: 540, y: 410)),
+            (0.55, CGPoint(x: -196, y: 40)),
+            (1.03, CGPoint(x: -12, y: 185)),
+            (2.4, CGPoint(x: 310, y: 620)),
+            (1.0, CGPoint(x: -12, y: 95)),
+        ]
+        for (z, offset) in sequence {
+            canvas.zoomScale = z
+            canvas.contentSize = CGSize(width: 820 * z, height: 2200 * z)
+            canvas.contentOffset = offset
+            let m = canvas.drawingToHostTransform(in: host)
+            XCTAssertEqual(m.a, z, accuracy: 0.001)
+            XCTAssertEqual(m.d, z, accuracy: 0.001)
+            XCTAssertEqual(m.tx, -offset.x, accuracy: 0.01)
+            XCTAssertEqual(m.ty, -offset.y, accuracy: 0.01)
+        }
+    }
+
+    @MainActor
+    func testLiveToolWidthAndEraserSyncWithoutSwiftUIUpdate() throws {
+        let suiteName = "learningos.test.live_tool_sync.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = PencilToolController(defaults: defaults)
+        let canvas = GoodNotesPKCanvasView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
+
+        let syncToken = controller.addCanvasSyncListener { [weak canvas] in
+            guard let canvas else { return }
+            canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
+        }
+        let reactivateToken = controller.addCanvasReactivationListener { [weak canvas] in
+            guard let canvas else { return }
+            canvas.reactivateDrawingAfterPopover(
+                shouldEnableDrawing: true,
+                tool: controller.currentPKTool(isDarkPaper: false)
+            )
+        }
+        defer {
+            controller.removeCanvasSyncListener(syncToken)
+            controller.removeCanvasReactivationListener(reactivateToken)
+        }
+
+        // 1. Live width adjustment pushes immediately to PKCanvasView without needing SwiftUI updateUIView
+        var edited = try XCTUnwrap(controller.activePreset)
+        edited.width = 9.4
+        edited.pressureSensitivity = 0.25
+        edited.strokeStabilization = 0.60
+        controller.updatePreset(edited, persist: false)
+        let inkTool = try XCTUnwrap(canvas.tool as? PKInkingTool)
+        XCTAssertEqual(inkTool.width, 9.4, accuracy: 0.05)
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+
+        // 2. Popover dismissal reactivation keeps tool applied and canvas interactive + scrollable
+        controller.reactivateCanvasesAfterPopover()
+        XCTAssertTrue(canvas.isUserInteractionEnabled)
+        XCTAssertTrue(canvas.isScrollEnabled)
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertEqual((canvas.tool as? PKInkingTool)?.width ?? 0, 9.4, accuracy: 0.05)
+
+        // 3. Switching to vector eraser and bitmap eraser immediately updates PKCanvasView.tool
+        controller.selectTool(.vectorEraser)
+        XCTAssertEqual((canvas.tool as? PKEraserTool)?.eraserType, .vector)
+
+        controller.selectTool(.bitmapEraser)
+        XCTAssertEqual((canvas.tool as? PKEraserTool)?.eraserType, .bitmap)
+    }
+
+    func testStrokeRefinementPressureSensitivityAndCornerPreservingStabilization() {
+        // Build a stroke with high-frequency Y jitter on a horizontal segment, a sharp 90° corner, and varying forces
+        let rawCoords: [(CGPoint, CGFloat)] = [
+            (CGPoint(x: 0, y: 0), 0.3),
+            (CGPoint(x: 20, y: 8), 2.1),
+            (CGPoint(x: 40, y: -8), 0.4),
+            (CGPoint(x: 60, y: 8), 2.2),
+            (CGPoint(x: 80, y: 0), 1.0),    // sharp 90° corner
+            (CGPoint(x: 80, y: 30), 0.5),
+            (CGPoint(x: 80, y: 60), 1.9),
+        ]
+        let points = rawCoords.enumerated().map { idx, item in
+            PKStrokePoint(
+                location: item.0,
+                timeOffset: TimeInterval(idx) * 0.01,
+                size: CGSize(width: 2.0 + item.1, height: 2.0 + item.1),
+                opacity: 1.0,
+                force: item.1,
+                azimuth: 0,
+                altitude: .pi / 2
+            )
+        }
+        let stroke = PKStroke(
+            ink: PKInk(.pen, color: .black),
+            path: PKStrokePath(controlPoints: points, creationDate: Date())
+        )
+
+        // 1. Neutral settings (0.50 pressure, 0.0 stabilization) return stroke unchanged
+        XCTAssertFalse(StrokeRefinementEngine.needsRefinement(pressureSensitivity: 0.50, stabilization: 0.0))
+
+        // 2. 0% pressure sensitivity flattens force variance to uniform mean
+        let uniform = StrokeRefinementEngine.refineStroke(stroke, pressureSensitivity: 0.0, stabilization: 0.0)
+        let uniformForces = Array(uniform.path).map(\.force)
+        let forceSpread = (uniformForces.max() ?? 0) - (uniformForces.min() ?? 0)
+        XCTAssertLessThan(forceSpread, 0.001, "0% pressure sensitivity should produce uniform force")
+
+        // 3. High stabilization smooths mid-segment oscillation while keeping endpoints and the 90° corner crisp
+        let stabilized = StrokeRefinementEngine.refineStroke(stroke, pressureSensitivity: 0.50, stabilization: 0.85)
+        let stabPoints = Array(stabilized.path)
+        XCTAssertEqual(stabPoints.first?.location ?? .zero, CGPoint(x: 0, y: 0))
+        XCTAssertEqual(stabPoints.last?.location ?? .zero, CGPoint(x: 80, y: 60))
+        XCTAssertLessThan(abs(stabPoints[2].location.y), 8.0, "Mid-segment tremor must be damped by stabilization")
+        XCTAssertEqual(stabPoints[4].location.x, 80.0, accuracy: 0.01, "Sharp 90° corner must stay crisp")
+        XCTAssertEqual(stabPoints[4].location.y, 0.0, accuracy: 0.01, "Sharp 90° corner must stay crisp")
+    }
+
+    @MainActor
+    func testCanvasFeelSettingsPresetsAndLegacyPresetDecoding() throws {
+        let suiteName = "learningos.test.canvas_feel.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = CanvasFeelSettingsStore(defaults: defaults)
+        XCTAssertEqual(store.config.matchingPresetKind(), .responsiveBalanced)
+        XCTAssertFalse(store.config.hoverPalmGuardEnabled)
+
+        store.applyPreset(.strictPalmGuard)
+        XCTAssertEqual(store.config.matchingPresetKind(), .strictPalmGuard)
+        XCTAssertTrue(store.config.hoverPalmGuardEnabled)
+
+        store.config.hoverZOffsetThreshold = 0.25
+        store.config.scrollDirectionMode = .verticalOnly
+        XCTAssertNil(store.config.matchingPresetKind(), "Custom tweak should switch to custom state")
+
+        let reloaded = CanvasFeelSettingsStore(defaults: defaults)
+        XCTAssertEqual(reloaded.config.hoverZOffsetThreshold, 0.25, accuracy: 0.001)
+        XCTAssertEqual(reloaded.config.scrollDirectionMode, .verticalOnly)
+
+        // Legacy preset JSON without pressureSensitivity/strokeStabilization decodes cleanly with defaults
+        let legacyJSON = Data("""
+        {"id":"legacy-1","name":"旧蓝笔","inkKind":"pen","colorHex":"#007AFF","width":2.4,"opacity":1.0,"adaptsToDarkPaper":false}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(CustomPenPreset.self, from: legacyJSON)
+        XCTAssertEqual(decoded.pressureSensitivity, 0.50, accuracy: 0.001)
+        XCTAssertEqual(decoded.strokeStabilization, 0.0, accuracy: 0.001)
     }
 
     @MainActor
