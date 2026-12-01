@@ -220,3 +220,16 @@
 - 最终发布：功能提交 `a6f1896`，GitHub Actions [46488671289](https://github.com/zsyeh/time-tracker/actions/runs/46488671289) 一次构建通过；19 项 iOS 模拟器单测全部通过（测试执行 5.5 秒，含 macOS 编译/模拟器准备的 CI 约 7 分 30 秒，因此超过一分钟目标）。Release 归档和 IPA 校验通过。iPad/iPhone 实机触控与新页面导航待安装验证。
 - 已上传 `Apple:LearningOS-IPA/LearningOS-v1.0.19-unsigned.ipa` 及 `.sha256`，从 iCloud 回读后 SHA-256、ZIP 完整性与 Info.plist 版本校验通过；版本 1.0.19 / Build 20，4,139,751 bytes，SHA-256 `18b0c1b9293cd29068387e95f3e269be2bc713543ceb7e98d130c840bb807750`。
 - 回滚：原远端 `feat/ios-native-app` 仍为 `cc5ba3c`，iCloud 原 `LearningOS-v1.0.18-unsigned.ipa` 和校验文件保留。无需恢复数据库或变更学习数据。本条发布记录为文档提交，不重复构建。
+
+
+## 2026-12-01：iOS v1.0.20 Agent 推送分组入口 + 题目 ID 搜索 + 后端热上线
+
+- 分支合并与提交：`feat/ios-native-app` 先 fast-forward 合并 `codex-agent-do`（`78f4fef`，完整保留 v1.0.19 手写草稿浏览与严选分组离线缓存），随后提交功能 `00916ac`（v1.0.20 / Build 21）。
+- 后端能力（无数据库迁移）：
+  - `QuestionSummarySerializer` 返回数字 `id`；
+  - `drill/search/{query,service,suggestions}.py` 支持按题目 ID 编号检索（`8859`、`#8859`、`id:8859`、`ID 8859`、`编号8859`），精确 ID 置顶并在联想词返回 `question_id` 直达项；
+  - `drill/special_practice.py` 扩展 `/api/drill/special-practice/` 进度统计并新增 `/api/drill/special-practice/<uuid>/` 组内有序题单详情接口（严格按用户与工作区隔离）。
+  - Django 本地测试 `drill.test_special_practice` + `drill.test_search` 39/39 通过（14.0s）。
+- 生产发布（`47.95.10.128`）：用户/学习数据备份位于 `/var/snap/docker/common/time-tracker-ha/backups/agent-push-id-search-20261201`（`verify-exit.txt=0`）；不可变薄叠加镜像 `time-tracker-ha:20261201-agent-push-id-search-00916ac` 切换成功且 `healthy`，`/accounts/login/` 200、匿名 API 403、`time-tracker-search-queue.timer` active；生产 PostgreSQL `hybrid_v1` 实测 `8859`/`#8859`/`id:1476`/`编号1476` 检索与 3 组 Agent 推送列表/详情接口全部通过。回滚脚本：`sh /var/snap/docker/common/time-tracker-ha/releases/agent-push-id-search-00916ac/rollback.sh`（保留旧镜像 `time-tracker-ha:20261129-ios-mobile-api-7cc19af`）。
+- 为用户 `eh` 推送 3 组数学线代「高次幂」专练至 Agent 推送（每组 5 题，共 15 题）：第 1 组（秩 1 与 $kE+B$ 幂零秒杀）、第 2 组（待定系数降次与数列递推）、第 3 组（不可对角化陷阱与综合降阶）。
+- 原生 IPA：GitHub Actions [46626151811](https://github.com/zsyeh/time-tracker/actions/runs/46626151811) 一次编译及模拟器单测通过；`LearningOS-v1.0.20-unsigned.ipa`（4.012 MiB，SHA-256 `d020c5fca7fb0df49b78bfd12ef23e3feb831994021c39ed2d564afe639acc60`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256 + `unzip -tq` 通过）。原 v1.0.19 IPA 保留。iPad/iPhone 实机交互待安装验证。
