@@ -248,3 +248,19 @@
   - `PalmTouchGate.shouldAllowPinch` 升级支持缩放锁定、0.55s 抬笔冷却、≥52pt 捏合掌面过滤、3+ 触点拦截与 <40pt 极近掌面接触点过滤（1 指滚动仍对正常手指完全放行）；
   - `PencilToolController` 与 `FullscreenQuestionReaderView` 新增持久化「锁定缩放」开关（全屏顶栏默认开启、支持自定义隐藏与快捷键 `L`，老用户通过一次性迁移自动露出）。
 - 验证与交付：GitHub Actions [46701599166](https://github.com/zsyeh/time-tracker/actions/runs/46701599166) 一次编译及 22/22 iOS 模拟器单元测试通过（含新增 `testThickPencilToolAndZoomLockKeepCanvasScrollable` 与升级后的 `testGoodNotesCanvasScrollPhysicsAndPalmRejectionGate`）；`LearningOS-v1.0.21-unsigned.ipa`（4,214,699 bytes，版本 `1.0.21` / Build `22`，SHA-256 `c83ee904825fcb9b2aaa2ded7a1f7675a5803601cd2ff04c96158d2256e57f36`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 均通过）。原 v1.0.20 IPA 保留供回滚。iPad 实机手写与粗铅笔滑动待安装验证。
+
+
+## 2026-12-02：iOS v1.0.22 根治非全屏/交替缩放题面错位、笔刷调节失效与 GoodNotes 笔触/画板预设
+
+- 功能提交：`f4396a7`、`0344736`（分支 `feat/ios-native-app`，仅改 iOS 客户端与 CI 版本，无后端或数据库变更）。
+- 零漂移题面与笔迹同步：
+  - 彻底移除 `GoodNotesPKCanvasView` 中易误选 `PKTiledCanvasView`（导致非全屏 `1.0×` 下题图冻结不动、笔迹单独滑动）与受 `PKCanvasAttachmentView` 残留水平偏移干扰（导致交替放大缩小题面错位 150+ px）的子视图探测逻辑；
+  - `drawingToHostTransform` 改为直接读取与 Metal `PKTiledView` 严格同源的 `(-contentOffset.x, -contentOffset.y, scale = zoomScale)`（含动画态 `layer.presentation()?.bounds`），并在 `scrollViewDidEndZooming` 同步钳制水平偏移。
+- 笔刷粗细调节与橡皮切换 0ms 直推生效：
+  - `AnnotatedQuestionCanvas`、`GoodNotesScratchpadCanvasRepresentable` 与 `PencilCanvasRepresentable` 在 `init` 显式读取 `@Observable` 状态确保 SwiftUI 触发更新，同时在 `PencilToolController` 建立 0ms 直推同步监听与弹窗关闭重激活通道（`window?.endEditing(true)` + 重置触点状态 + 重新激活 `drawingGestureRecognizer` 与当前工具）；
+  - `PenPresetEditorPopover` 恢复拖动滑块实时更新画布笔宽（不频繁落盘）、增加右上角「完成」按钮，并修复关闭弹窗误覆写「恢复默认/删除」的问题。
+- GoodNotes 级压感/笔画稳定性 + 设置页画板预设：
+  - 新增 `CanvasFeelSettings.swift`（`CanvasFeelConfig`、`CanvasFeelSettingsStore`、`StrokeRefinementEngine`）与 `CanvasFeelSettingsView.swift`（集成至「设置 → 画板与 Apple Pencil 手感」）；
+  - 默认切回「跟手均衡」预设（冷却 `0.14s`、默认关闭悬停拦截、最小捏合指距 `0pt`），恢复丝滑跟手缩放；支持自由切换「跟手均衡 / 自由顺滑 / 严防误触」及微调滑动阻尼、允许滑动方向、最小/最大缩放比例、落笔打断开关、抬笔冷却、滑动/捏合掌触半径阈值、最小捏合指距、Apple Pencil 悬停防误触及 `zOffset` 悬停高度阈值；
+  - 每支画笔预设与设置页均支持调节「压力灵敏度（0%–100%）」与 2 步宏观保角「笔画稳定性（0%–100%）」，并向后兼容旧版已保存预设 JSON。
+- 验证与交付：GitHub Actions [46711725855](https://github.com/zsyeh/time-tracker/actions/runs/46711725855) 编译及 26/26 项 iOS 模拟器单元测试全绿（含新增 `testNonFullscreenOneXScrollAndAlternatingZoomZeroDrift`、`testLiveToolWidthAndEraserSyncWithoutSwiftUIUpdate`、`testStrokeRefinementPressureSensitivityAndCornerPreservingStabilization`、`testCanvasFeelSettingsPresetsAndLegacyPresetDecoding`）；`LearningOS-v1.0.22-unsigned.ipa`（4,280,032 bytes，版本 `1.0.22` / Build `23`，SHA-256 `9d20cb27f54c0931e2c73c456bf2a0beb692a284dede788150659a7b95a8d76c`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 均通过）。原 v1.0.21 IPA 保留供回滚。iPad 实机交互待安装验证。
