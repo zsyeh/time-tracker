@@ -854,29 +854,123 @@ final class LearningOSTests: XCTestCase {
         XCTAssertLessThan(canvas.decelerationRate.rawValue, UIScrollView.DecelerationRate.normal.rawValue)
 
         // 2. Realistic iPadOS fingertips/thumbs (20–45pt majorRadius) must NEVER be misclassified as palms!
-        let normalFinger = PalmTouchGate.ActiveDirectTouch(maxRadius: 32.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
-        let flatThumb = PalmTouchGate.ActiveDirectTouch(maxRadius: 44.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
-        let massivePalm = PalmTouchGate.ActiveDirectTouch(maxRadius: 72.0, startedDuringPencil: false, startedShortlyAfterPencil: false)
-        let palmDuringPencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 28.0, startedDuringPencil: true, startedShortlyAfterPencil: false)
+        let normalFinger = PalmTouchGate.ActiveDirectTouch(maxRadius: 32.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 100, y: 200))
+        let flatThumb = PalmTouchGate.ActiveDirectTouch(maxRadius: 44.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 210, y: 240))
+        let pinchPalmBlob = PalmTouchGate.ActiveDirectTouch(maxRadius: 55.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 300, y: 300))
+        let massivePalm = PalmTouchGate.ActiveDirectTouch(maxRadius: 72.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 320, y: 320))
+        let palmDuringPencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 28.0, startedDuringPencil: true, startedShortlyAfterPencil: false, location: CGPoint(x: 140, y: 220))
+        // Palm that landed BEFORE Apple Pencil touched down, then retroactively poisoned when Pencil landed:
+        let palmBeforePencil = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false, coexistedWithPencil: true, location: CGPoint(x: 160, y: 220))
+        // Close adjacent palm/pinky patches (22pt apart) that cause instant 400% zoom explosions:
+        let closePatchA = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 400, y: 400))
+        let closePatchB = PalmTouchGate.ActiveDirectTouch(maxRadius: 30.0, startedDuringPencil: false, startedShortlyAfterPencil: false, location: CGPoint(x: 418, y: 412))
 
         XCTAssertFalse(normalFinger.isPalm, "Normal 32pt iPad fingertip must not be treated as palm")
         XCTAssertFalse(flatThumb.isPalm, "44pt flat thumb must not be treated as palm")
+        XCTAssertFalse(pinchPalmBlob.isPalm, "55pt touch should not block 1-finger pan")
+        XCTAssertTrue(pinchPalmBlob.isPalmForPinch, "55pt palm blob must be blocked for 2-finger pinch")
         XCTAssertTrue(massivePalm.isPalm)
         XCTAssertTrue(palmDuringPencil.isPalm)
+        XCTAssertTrue(palmBeforePencil.isPalm, "Palm that landed before pencil and coexisted with pencil must be classified as palm")
 
-        // 3. Pinch gate: blocks active pencil, post-pencil cooldown, pencil-period palm, and massive >=65pt palm; allows normal iPad fingertips
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: true, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, normalFinger]))
-        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.05, activeDirectTouches: [normalFinger, normalFinger]))
+        // 3. Pinch gate: blocks zoom lock, active pencil, pencil hover, 0.55s post-pencil cooldown,
+        //    coexisting palm, >=52pt pinch palm blob, 3+ touches, and close <40pt palm patches;
+        //    allows genuine 2-fingertip pinch!
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isZoomLocked: true, isPencilActive: false, secondsSincePencilEnded: 5.0, activeDirectTouches: [normalFinger, flatThumb]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: true, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: true, secondsSincePencilEnded: 5.0, activeDirectTouches: [normalFinger, flatThumb]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 0.30, activeDirectTouches: [normalFinger, flatThumb]))
         XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmDuringPencil, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [palmBeforePencil, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [pinchPalmBlob, normalFinger]))
         XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [massivePalm, normalFinger]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb, normalFinger]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPinch(isPencilActive: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [closePatchA, closePatchB]))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPinch(isPencilActive: false, isPencilHovering: false, secondsSincePencilEnded: 1.0, activeDirectTouches: [normalFinger, flatThumb]))
 
-        // 4. Pan gate: NEVER blocks normal iPad fingertips regardless of radius; only blocks while pencil is active or lingering pencil-period palm alone
+        // 4. Pan gate: NEVER blocks normal iPad fingertips regardless of radius; only blocks while pencil is active or lingering palm alone
         XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: true, allowFingerDrawing: false, activeDirectTouches: [normalFinger]))
         XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil]))
+        XCTAssertFalse(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmBeforePencil]))
         XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [normalFinger]))
         XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [flatThumb]))
-        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil, normalFinger]))
+        XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmBeforePencil, normalFinger]))
+    }
+
+    @MainActor
+    func testThickPencilToolAndZoomLockKeepCanvasScrollable() throws {
+        let suiteName = "learningos.test.thick_pencil_zoom_lock.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Thick 11pt pencil and out-of-range pencil widths must clamp cleanly into PencilKit's validWidthRange
+        let thickPencil = CustomPenPreset(
+            id: "test-thick-pencil",
+            name: "粗铅笔",
+            inkKind: .pencil,
+            colorHex: "#1E3A8A",
+            width: 11.0
+        )
+        let validRange = PKInkingTool.InkType.pencil.validWidthRange
+        let pkThick = try XCTUnwrap(thickPencil.makePKTool(isDarkPaper: false) as? PKInkingTool)
+        XCTAssertEqual(pkThick.inkType, .pencil)
+        XCTAssertGreaterThanOrEqual(pkThick.width, validRange.lowerBound)
+        XCTAssertLessThanOrEqual(pkThick.width, validRange.upperBound)
+        XCTAssertEqual(pkThick.width, 11.0, accuracy: 0.01)
+
+        // 2. Applying thick pencil tool and ending a stroke must NEVER disable scrolling or single-finger panning
+        let canvas = GoodNotesPKCanvasView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        canvas.expectedCanonicalSize = CGSize(width: 820, height: 2200)
+        canvas.contentSize = CGSize(width: 820, height: 2200)
+        canvas.applyTool(pkThick)
+        canvas.handleStrokeDidBegin()
+        canvas.handleStrokeDidEnd()
+
+        XCTAssertTrue(canvas.isScrollEnabled)
+        XCTAssertTrue(canvas.panGestureRecognizer.isEnabled)
+        XCTAssertEqual(canvas.panGestureRecognizer.minimumNumberOfTouches, 1)
+        XCTAssertEqual(canvas.drawingPolicy, .pencilOnly)
+        XCTAssertFalse(canvas.isPencilCurrentlyActive)
+
+        // 3. Zoom lock disables pinchGestureRecognizer while keeping pan scrolling enabled, and persists in controller
+        let controller = PencilToolController(defaults: defaults)
+        XCTAssertFalse(controller.isZoomLocked)
+        controller.toggleZoomLocked()
+        XCTAssertTrue(controller.isZoomLocked)
+        XCTAssertTrue(PencilPresetStore.loadZoomLocked(defaults: defaults))
+
+        canvas.setZoomLocked(controller.isZoomLocked)
+        if let pinch = canvas.pinchGestureRecognizer {
+            XCTAssertFalse(pinch.isEnabled)
+        }
+        XCTAssertTrue(canvas.isZoomLocked)
+        XCTAssertTrue(canvas.isScrollEnabled)
+        XCTAssertTrue(canvas.panGestureRecognizer.isEnabled)
+
+        controller.toggleZoomLocked()
+        canvas.setZoomLocked(controller.isZoomLocked)
+        if let pinch = canvas.pinchGestureRecognizer {
+            XCTAssertTrue(pinch.isEnabled)
+        }
+        XCTAssertFalse(canvas.isZoomLocked)
+
+        // 4. Fullscreen top bar config includes .zoomLock by default and migrates legacy saved button sets once
+        let freshButtons = FullscreenTopBarConfigStore.loadEnabled(defaults: defaults)
+        XCTAssertTrue(freshButtons.contains(.zoomLock))
+
+        let legacySet: Set<FullscreenTopBarButton> = [.prevNext, .answer, .zoom]
+        FullscreenTopBarConfigStore.saveEnabled(legacySet, defaults: defaults)
+        let migratedButtons = FullscreenTopBarConfigStore.loadEnabled(defaults: defaults)
+        XCTAssertTrue(migratedButtons.contains(.zoomLock), "Legacy top bar config should auto-surface zoomLock once")
+
+        var userDisabled = migratedButtons
+        userDisabled.remove(.zoomLock)
+        FullscreenTopBarConfigStore.saveEnabled(userDisabled, defaults: defaults)
+        let reloadedButtons = FullscreenTopBarConfigStore.loadEnabled(defaults: defaults)
+        XCTAssertFalse(reloadedButtons.contains(.zoomLock), "User choice to hide zoomLock must be respected after migration")
     }
 
     func testAgentPushOrderedCursorNavigationAndBanner() {

@@ -18,6 +18,7 @@ public enum FullscreenTopBarButton: String, CaseIterable, Codable, Identifiable 
     case prevNext
     case answer
     case zoom
+    case zoomLock
     case copyAnnotated
     case copyCleanImage
     case exportDraft
@@ -33,6 +34,7 @@ public enum FullscreenTopBarButton: String, CaseIterable, Codable, Identifiable 
         case .prevNext: return "上 / 下一题 (< >)"
         case .answer: return "答案 / 原题切换 (A)"
         case .zoom: return "缩放控制 (- 100% +)"
+        case .zoomLock: return "锁定缩放（防手掌误触）(L)"
         case .copyAnnotated: return "复制含批注（默认）"
         case .copyCleanImage: return "复制纯题图"
         case .exportDraft: return "导出草稿（剪贴板/图库）"
@@ -47,6 +49,7 @@ public enum FullscreenTopBarButton: String, CaseIterable, Codable, Identifiable 
         .prevNext,
         .answer,
         .zoom,
+        .zoomLock,
         .copyAnnotated,
         .favorite,
         .undoVerdict,
@@ -57,13 +60,22 @@ public enum FullscreenTopBarButton: String, CaseIterable, Codable, Identifiable 
 
 public enum FullscreenTopBarConfigStore {
     private static let key = "learningos.fullscreen.top_bar_buttons.v1"
+    private static let zoomLockMigrationKey = "learningos.fullscreen.migrated_zoom_lock_v1"
     private static let zoomKey = "learningos.fullscreen.zoom_scale.v1"
 
     public static func loadEnabled(defaults: UserDefaults = .standard) -> Set<FullscreenTopBarButton> {
         guard let raw = defaults.stringArray(forKey: key) else {
             return Set(FullscreenTopBarButton.defaultEnabled)
         }
-        return Set(raw.compactMap(FullscreenTopBarButton.init(rawValue:)))
+        var enabled = Set(raw.compactMap(FullscreenTopBarButton.init(rawValue:)))
+        // One-time migration: surface the new Zoom Lock toggle automatically for existing users,
+        // while still respecting any subsequent customization if they turn it off.
+        if !defaults.bool(forKey: zoomLockMigrationKey) {
+            defaults.set(true, forKey: zoomLockMigrationKey)
+            enabled.insert(.zoomLock)
+            saveEnabled(enabled, defaults: defaults)
+        }
+        return enabled
     }
 
     public static func saveEnabled(_ enabled: Set<FullscreenTopBarButton>, defaults: UserDefaults = .standard) {
@@ -310,6 +322,30 @@ public struct FullscreenQuestionReaderView: View {
                                     .buttonStyle(.bordered).controlSize(.mini)
                                     .disabled(zoomScale >= 3.99)
                                 }
+                            }
+
+                            if isEnabled(.zoomLock) {
+                                Button {
+                                    pencilController.toggleZoomLocked()
+                                } label: {
+                                    Label(
+                                        pencilController.isZoomLocked ? "已锁缩放" : "锁缩放",
+                                        systemImage: pencilController.isZoomLocked ? "lock.fill" : "lock.open"
+                                    )
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(pencilController.isZoomLocked ? .white : .primary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        pencilController.isZoomLocked
+                                            ? AnyShapeStyle(Color.orange)
+                                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help(pencilController.isZoomLocked ? "当前已锁定双指缩放（仍可单指滚动与点 +/- 调比例）" : "点击锁定双指缩放，彻底防止写字时手掌误触缩放")
+                                .keyboardShortcut("l", modifiers: [])
                             }
 
                             if isEnabled(.copyAnnotated) {

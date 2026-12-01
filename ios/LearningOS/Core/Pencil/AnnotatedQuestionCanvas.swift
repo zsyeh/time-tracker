@@ -9,37 +9,86 @@ import UIKit.UIGestureRecognizerSubclass
 /// so resting a hand/palm on the iPad screen never triggers accidental pinch-zoom or blocks finger scrolling.
 struct PalmTouchGate {
     /// On iPadOS capacitive digitizers, a normal fingertip/thumb reports `majorRadius` around 20–45pt.
-    /// Only treat truly massive palm/wrist blobs (`>= 65pt`) as radius-based palms, and NEVER block
-    /// normal finger scrolling by radius alone.
+    /// Only treat truly massive palm/wrist blobs (`>= 65pt`) as radius-based palms for 1-finger panning,
+    /// and NEVER block normal finger scrolling by radius alone.
     static let massivePalmMajorRadiusThreshold: CGFloat = 65.0
-    /// Short cooldown after Apple Pencil lifts before a 2-finger pinch can begin, preventing palm-lift false pinches.
-    static let postPencilPinchCooldown: CFTimeInterval = 0.20
+    /// Slightly tighter radius ceiling for 2-finger pinch-zoom so palm blobs (`>= 52pt`) cannot trigger zoom
+    /// while normal 20–45pt fingertips still pinch effortlessly.
+    static let pinchPalmMajorRadiusThreshold: CGFloat = 52.0
+    /// Two real human fingertips starting a pinch are typically >= 50–65pt center-to-center; adjacent
+    /// palm/pinky skin patches are 15–35pt apart and cause instant 400% zoom explosions.
+    static let minimumPinchStartDistance: CGFloat = 40.0
+    /// Cooldown after Apple Pencil lifts before a 2-finger pinch can begin, covering natural pauses between strokes.
+    static let postPencilPinchCooldown: CFTimeInterval = 0.55
 
     struct ActiveDirectTouch: Equatable {
         let maxRadius: CGFloat
         let startedDuringPencil: Bool
         let startedShortlyAfterPencil: Bool
+        let coexistedWithPencil: Bool
+        let location: CGPoint
 
-        /// True only when a touch is unambiguously a palm (landed while Apple Pencil was on the glass,
-        /// or a massive >= 65pt palm/wrist contact). Normal 20–45pt fingertips are NEVER classified as palms.
+        init(
+            maxRadius: CGFloat,
+            startedDuringPencil: Bool,
+            startedShortlyAfterPencil: Bool,
+            coexistedWithPencil: Bool? = nil,
+            location: CGPoint = .zero
+        ) {
+            self.maxRadius = maxRadius
+            self.startedDuringPencil = startedDuringPencil
+            self.startedShortlyAfterPencil = startedShortlyAfterPencil
+            self.coexistedWithPencil = coexistedWithPencil ?? startedDuringPencil
+            self.location = location
+        }
+
+        /// True only when a touch is unambiguously a palm (landed before/during Apple Pencil and coexisted
+        /// with it on the glass, or a massive >= 65pt palm/wrist contact). Normal 20–45pt fingertips are NEVER palms.
         var isPalm: Bool {
-            if startedDuringPencil { return true }
+            if startedDuringPencil || coexistedWithPencil { return true }
             if maxRadius >= PalmTouchGate.massivePalmMajorRadiusThreshold { return true }
+            return false
+        }
+
+        /// Stricter palm test used specifically for 2-finger pinch-zoom (never blocks 1-finger pan).
+        var isPalmForPinch: Bool {
+            if isPalm { return true }
+            if maxRadius >= PalmTouchGate.pinchPalmMajorRadiusThreshold { return true }
             return false
         }
     }
 
     static func shouldAllowPinch(
+        isZoomLocked: Bool = false,
         isPencilActive: Bool,
+        isPencilHovering: Bool = false,
         secondsSincePencilEnded: CFTimeInterval,
-        activeDirectTouches: [ActiveDirectTouch]
+        activeDirectTouches: [ActiveDirectTouch],
+        touchSpan: CGFloat? = nil
     ) -> Bool {
-        if isPencilActive { return false }
+        if isZoomLocked { return false }
+        if isPencilActive || isPencilHovering { return false }
         if secondsSincePencilEnded >= 0 && secondsSincePencilEnded < postPencilPinchCooldown {
             return false
         }
+        // Reject resting hand contacts with 3+ touch blobs.
+        if activeDirectTouches.count > 2 {
+            return false
+        }
         // Never allow pinch-zoom if any active touch is a confirmed palm contact.
-        if activeDirectTouches.contains(where: \.isPalm) {
+        if activeDirectTouches.contains(where: \.isPalmForPinch) {
+            return false
+        }
+        // Reject ultra-close adjacent palm/pinky contact patches whose tiny initial span causes 400% zoom jumps.
+        let resolvedSpan: CGFloat? = {
+            if let span = touchSpan { return span }
+            guard activeDirectTouches.count == 2 else { return nil }
+            let p0 = activeDirectTouches[0].location
+            let p1 = activeDirectTouches[1].location
+            if p0 == .zero && p1 == .zero { return nil }
+            return hypot(p1.x - p0.x, p1.y - p0.y)
+        }()
+        if let span = resolvedSpan, span < minimumPinchStartDistance {
             return false
         }
         return true
@@ -51,9 +100,9 @@ struct PalmTouchGate {
         activeDirectTouches: [ActiveDirectTouch]
     ) -> Bool {
         if isPencilActive { return false }
-        // Only block pan if EVERY active touch landed while Apple Pencil was actively touching the glass
-        // (i.e. a lingering resting palm with zero independent finger touches).
-        if !activeDirectTouches.isEmpty && activeDirectTouches.allSatisfy(\.startedDuringPencil) {
+        // Only block pan if EVERY active touch is a confirmed palm (coexisted with Apple Pencil
+        // or massive >= 65pt wrist/palm contact) with zero independent finger touches.
+        if !activeDirectTouches.isEmpty && activeDirectTouches.allSatisfy(\.isPalm) {
             return false
         }
         return true
@@ -61,17 +110,29 @@ struct PalmTouchGate {
 }
 
 /// Passive, non-interfering touch observer attached to `GoodNotesPKCanvasView`.
-/// Tracks live Apple Pencil contact and direct-touch radii without ever cancelling or delaying touches.
+/// Tracks live Apple Pencil contact and direct-touch radii with weak touch storage and staleness TTLs
+/// so an orphaned UITouch can NEVER permanently lock canvas scrolling.
 final class PalmAwareTouchTracker: UIGestureRecognizer {
+    private struct TrackedPencil {
+        weak var touch: UITouch?
+        var lastUpdatedTime: CFTimeInterval
+    }
+
     private struct TrackedDirect {
         weak var touch: UITouch?
         var maxRadius: CGFloat
         let startedDuringPencil: Bool
         let startedShortlyAfterPencil: Bool
+        var coexistedWithPencil: Bool
+        var lastUpdatedTime: CFTimeInterval
     }
 
-    private var activePencilTouches: [ObjectIdentifier: UITouch] = [:]
+    var onPencilTouchBegan: (() -> Void)?
+    var onPinchContaminated: (() -> Void)?
+
+    private var activePencilTouches: [ObjectIdentifier: TrackedPencil] = [:]
     private var activeDirectTouches: [ObjectIdentifier: TrackedDirect] = [:]
+    private(set) var lastPencilActivityTime: CFTimeInterval = -1000.0
     private(set) var lastPencilEndTime: CFTimeInterval = -1000.0
 
     override init(target: Any?, action: Selector?) {
@@ -91,45 +152,87 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
     override func shouldRequireFailure(of otherGestureRecognizer: UIGestureRecognizer) -> Bool { false }
     override func shouldBeRequiredToFail(by otherGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 
-    var isPencilTouching: Bool {
-        pruneStaleTouches()
+    func isPencilTouching(isDrawingGestureActive: Bool = false, now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        pruneStaleTouches(now: now, isDrawingGestureActive: isDrawingGestureActive)
         return !activePencilTouches.isEmpty
+    }
+
+    func secondsSincePencilActivity(now: CFTimeInterval = CACurrentMediaTime()) -> CFTimeInterval {
+        now - lastPencilActivityTime
     }
 
     func secondsSincePencilEnded(now: CFTimeInterval = CACurrentMediaTime()) -> CFTimeInterval {
         now - lastPencilEndTime
     }
 
-    func currentDirectTouchSnapshots() -> [PalmTouchGate.ActiveDirectTouch] {
-        pruneStaleTouches()
-        return activeDirectTouches.values.map {
-            PalmTouchGate.ActiveDirectTouch(
-                maxRadius: $0.maxRadius,
-                startedDuringPencil: $0.startedDuringPencil,
-                startedShortlyAfterPencil: $0.startedShortlyAfterPencil
+    func markPencilEnded(now: CFTimeInterval = CACurrentMediaTime()) {
+        activePencilTouches.removeAll()
+        lastPencilEndTime = now
+    }
+
+    func currentDirectTouchSnapshots(in targetView: UIView? = nil, now: CFTimeInterval = CACurrentMediaTime()) -> [PalmTouchGate.ActiveDirectTouch] {
+        pruneStaleTouches(now: now, isDrawingGestureActive: false)
+        let refView = targetView ?? self.view
+        return activeDirectTouches.values.map { entry in
+            let loc = entry.touch.map { $0.location(in: refView) } ?? .zero
+            return PalmTouchGate.ActiveDirectTouch(
+                maxRadius: entry.maxRadius,
+                startedDuringPencil: entry.startedDuringPencil,
+                startedShortlyAfterPencil: entry.startedShortlyAfterPencil,
+                coexistedWithPencil: entry.coexistedWithPencil,
+                location: loc
             )
         }
     }
 
-    private func pruneStaleTouches() {
-        activePencilTouches = activePencilTouches.filter { _, touch in
-            touch.phase != .ended && touch.phase != .cancelled
+    func currentDirectTouchSpan(in targetView: UIView? = nil, now: CFTimeInterval = CACurrentMediaTime()) -> CGFloat? {
+        pruneStaleTouches(now: now, isDrawingGestureActive: false)
+        guard activeDirectTouches.count == 2 else { return nil }
+        let refView = targetView ?? self.view
+        let points = activeDirectTouches.values.compactMap { $0.touch?.location(in: refView) }
+        guard points.count == 2 else { return nil }
+        return hypot(points[1].x - points[0].x, points[1].y - points[0].y)
+    }
+
+    func pruneStaleTouches(now: CFTimeInterval = CACurrentMediaTime(), isDrawingGestureActive: Bool = false) {
+        let hostWindow = self.view?.window
+        activePencilTouches = activePencilTouches.filter { _, entry in
+            guard let touch = entry.touch else { return false }
+            if touch.phase == .ended || touch.phase == .cancelled { return false }
+            if let hw = hostWindow, touch.window !== hw { return false }
+            let age = now - entry.lastUpdatedTime
+            if !isDrawingGestureActive && age > 0.45 { return false }
+            if age > 1.5 { return false }
+            return true
         }
         activeDirectTouches = activeDirectTouches.filter { _, entry in
-            guard let t = entry.touch else { return false }
-            return t.phase != .ended && t.phase != .cancelled
+            guard let touch = entry.touch else { return false }
+            if touch.phase == .ended || touch.phase == .cancelled { return false }
+            if let hw = hostWindow, touch.window !== hw { return false }
+            if (now - entry.lastUpdatedTime) > 12.0 { return false }
+            return true
+        }
+    }
+
+    private func poisonExistingDirectTouchesAsPalm() {
+        for key in activeDirectTouches.keys {
+            activeDirectTouches[key]?.coexistedWithPencil = true
         }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesBegan(touches, with: event)
-        pruneStaleTouches()
         let now = CACurrentMediaTime()
+        pruneStaleTouches(now: now, isDrawingGestureActive: false)
+        var sawPencil = false
+        var sawPalmContamination = false
         for touch in touches {
             let id = ObjectIdentifier(touch)
             if touch.type == .pencil {
-                activePencilTouches[id] = touch
+                activePencilTouches[id] = TrackedPencil(touch: touch, lastUpdatedTime: now)
+                lastPencilActivityTime = now
                 lastPencilEndTime = now
+                sawPencil = true
             } else if touch.type == .direct {
                 let duringPencil = !activePencilTouches.isEmpty
                 let shortlyAfter = (now - lastPencilEndTime) < PalmTouchGate.postPencilPinchCooldown
@@ -137,26 +240,54 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                     touch: touch,
                     maxRadius: touch.majorRadius,
                     startedDuringPencil: duringPencil,
-                    startedShortlyAfterPencil: shortlyAfter
+                    startedShortlyAfterPencil: shortlyAfter,
+                    coexistedWithPencil: duringPencil,
+                    lastUpdatedTime: now
                 )
+                if touch.majorRadius >= PalmTouchGate.pinchPalmMajorRadiusThreshold || activeDirectTouches.count > 2 {
+                    sawPalmContamination = true
+                }
             }
+        }
+        if sawPencil {
+            // Retroactively mark any resting palm that landed BEFORE Apple Pencil touched the glass!
+            poisonExistingDirectTouchesAsPalm()
+            onPencilTouchBegan?()
+        } else if sawPalmContamination {
+            onPinchContaminated?()
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesMoved(touches, with: event)
         let now = CACurrentMediaTime()
+        var sawPencil = false
+        var sawPalmContamination = false
         for touch in touches {
             let id = ObjectIdentifier(touch)
             if touch.type == .pencil {
-                activePencilTouches[id] = touch
+                activePencilTouches[id] = TrackedPencil(touch: touch, lastUpdatedTime: now)
+                lastPencilActivityTime = now
                 lastPencilEndTime = now
+                sawPencil = true
             } else if touch.type == .direct, var existing = activeDirectTouches[id] {
                 if touch.majorRadius > existing.maxRadius {
                     existing.maxRadius = touch.majorRadius
-                    activeDirectTouches[id] = existing
+                }
+                if !activePencilTouches.isEmpty {
+                    existing.coexistedWithPencil = true
+                }
+                existing.lastUpdatedTime = now
+                activeDirectTouches[id] = existing
+                if existing.maxRadius >= PalmTouchGate.pinchPalmMajorRadiusThreshold {
+                    sawPalmContamination = true
                 }
             }
+        }
+        if sawPencil {
+            poisonExistingDirectTouchesAsPalm()
+        } else if sawPalmContamination {
+            onPinchContaminated?()
         }
     }
 
@@ -209,9 +340,14 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     var onViewportSizeChanged: ((CGSize) -> Void)?
     var onTransformOrScrollTick: (() -> Void)?
     weak var trackedZoomView: UIView?
+    var expectedCanonicalSize: CGSize = .zero
     private var lastReportedSize: CGSize = .zero
     private var allowFingerDrawingMode: Bool = false
+    private(set) var isZoomLocked: Bool = false
     private let touchTracker = PalmAwareTouchTracker()
+    private var pencilHoverRecognizer: UIHoverGestureRecognizer?
+    private var pencilHoverActive: Bool = false
+    private var lastPencilHoverEventTime: CFTimeInterval = -1000.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -230,13 +366,27 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         showsHorizontalScrollIndicator = false
         decelerationRate = Self.goodNotesDecelerationRate
         contentInsetAdjustmentBehavior = .never
+        // Establish non-trivial zoom bounds before configuring gesture recognizers so UIKit
+        // instantiates `pinchGestureRecognizer` immediately in init.
+        minimumZoomScale = 0.2
+        maximumZoomScale = 4.0
 
+        touchTracker.onPencilTouchBegan = { [weak self] in
+            self?.cancelActiveViewportGestures(cancelPan: true, cancelPinch: true)
+        }
+        touchTracker.onPinchContaminated = { [weak self] in
+            self?.cancelActiveViewportGestures(cancelPan: false, cancelPinch: true)
+        }
         addGestureRecognizer(touchTracker)
 
-        // Strictly prevent Apple Pencil from ever triggering pan or pinch on the scroll container.
-        let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        panGestureRecognizer.allowedTouchTypes = directTouch
-        pinchGestureRecognizer?.allowedTouchTypes = directTouch
+        // Track Apple Pencil hover (iPad Pro / Air M-series) so resting a palm while hovering
+        // between words never triggers accidental 2-finger pinch-zoom explosions.
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(hover)
+        pencilHoverRecognizer = hover
+
+        enforceScrollAndGesturePolicy()
     }
 
     required init?(coder: NSCoder) {
@@ -249,15 +399,123 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         return state == .began || state == .changed
     }
 
+    /// True only when Apple Pencil is genuinely touching the glass (guards against a stuck
+    /// `drawingGestureRecognizer` permanently blocking finger scrolling after thick pencil strokes).
+    var isPencilCurrentlyActive: Bool {
+        let drawingActive = isActivelyDrawing
+        if touchTracker.isPencilTouching(isDrawingGestureActive: drawingActive) {
+            return true
+        }
+        if drawingActive && touchTracker.secondsSincePencilActivity() < 0.35 {
+            return true
+        }
+        return false
+    }
+
+    /// True while Apple Pencil is hovering within ~12mm above the screen (with staleness TTL so it can never stick).
+    var isPencilHovering: Bool {
+        guard pencilHoverActive else { return false }
+        if (CACurrentMediaTime() - lastPencilHoverEventTime) > 1.2 {
+            pencilHoverActive = false
+            return false
+        }
+        return true
+    }
+
+    @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
+        let now = CACurrentMediaTime()
+        switch recognizer.state {
+        case .began, .changed:
+            pencilHoverActive = true
+            lastPencilHoverEventTime = now
+            // If a resting palm just triggered a pinch while Pencil entered hover, abort it immediately.
+            cancelActiveViewportGestures(cancelPan: false, cancelPinch: true)
+        case .ended, .cancelled, .failed:
+            pencilHoverActive = false
+        default:
+            break
+        }
+    }
+
+    /// Cancels an in-flight palm-triggered pan or pinch gesture cleanly without permanently disabling it.
+    func cancelActiveViewportGestures(cancelPan: Bool, cancelPinch: Bool) {
+        if cancelPinch, let pinch = pinchGestureRecognizer,
+           pinch.state == .began || pinch.state == .changed {
+            pinch.isEnabled = false
+            pinch.isEnabled = !isZoomLocked
+        }
+        if cancelPan,
+           panGestureRecognizer.state == .began || panGestureRecognizer.state == .changed {
+            panGestureRecognizer.isEnabled = false
+            panGestureRecognizer.isEnabled = true
+        }
+    }
+
+    /// Re-asserts scroll/gesture invariants so PencilKit tool changes (including thick `.pencil` strokes)
+    /// can never silently disable scrolling or change finger pan touch requirements.
+    func enforceScrollAndGesturePolicy() {
+        if !isScrollEnabled {
+            isScrollEnabled = true
+        }
+        let targetPolicy: PKCanvasViewDrawingPolicy = allowFingerDrawingMode ? .anyInput : .pencilOnly
+        if drawingPolicy != targetPolicy {
+            drawingPolicy = targetPolicy
+        }
+        let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        panGestureRecognizer.allowedTouchTypes = directTouch
+        panGestureRecognizer.minimumNumberOfTouches = allowFingerDrawingMode ? 2 : 1
+        if !panGestureRecognizer.isEnabled {
+            panGestureRecognizer.isEnabled = true
+        }
+        if let pinch = pinchGestureRecognizer {
+            pinch.allowedTouchTypes = directTouch
+            pinch.isEnabled = !isZoomLocked
+        }
+    }
+
+    func applyTool(_ newTool: PKTool) {
+        tool = newTool
+        touchTracker.pruneStaleTouches(isDrawingGestureActive: false)
+        enforceScrollAndGesturePolicy()
+    }
+
+    func handleStrokeDidBegin() {
+        cancelActiveViewportGestures(cancelPan: true, cancelPinch: true)
+    }
+
+    func handleStrokeDidEnd() {
+        touchTracker.markPencilEnded()
+        enforceScrollAndGesturePolicy()
+    }
+
+    func setZoomLocked(_ locked: Bool) {
+        isZoomLocked = locked
+        if locked {
+            cancelActiveViewportGestures(cancelPan: false, cancelPinch: true)
+        }
+        enforceScrollAndGesturePolicy()
+    }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        let pencilActive = isActivelyDrawing || touchTracker.isPencilTouching
-        let directSnapshots = touchTracker.currentDirectTouchSnapshots()
+        let pencilActive = isPencilCurrentlyActive
+        let directSnapshots = touchTracker.currentDirectTouchSnapshots(in: self)
 
         if gestureRecognizer === pinchGestureRecognizer {
+            let span: CGFloat? = {
+                if gestureRecognizer.numberOfTouches == 2 {
+                    let p0 = gestureRecognizer.location(ofTouch: 0, in: self)
+                    let p1 = gestureRecognizer.location(ofTouch: 1, in: self)
+                    return hypot(p1.x - p0.x, p1.y - p0.y)
+                }
+                return touchTracker.currentDirectTouchSpan(in: self)
+            }()
             guard PalmTouchGate.shouldAllowPinch(
+                isZoomLocked: isZoomLocked,
                 isPencilActive: pencilActive,
+                isPencilHovering: isPencilHovering,
                 secondsSincePencilEnded: touchTracker.secondsSincePencilEnded(),
-                activeDirectTouches: directSnapshots
+                activeDirectTouches: directSnapshots,
+                touchSpan: span
             ) else {
                 return false
             }
@@ -265,6 +523,13 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         }
 
         if gestureRecognizer === panGestureRecognizer {
+            // Self-heal if PKCanvasView's drawingGestureRecognizer ever got stuck after a thick pencil stroke
+            // while no Apple Pencil touch is actually present on the glass.
+            if !pencilActive && isActivelyDrawing {
+                let wasEnabled = drawingGestureRecognizer.isEnabled
+                drawingGestureRecognizer.isEnabled = false
+                drawingGestureRecognizer.isEnabled = wasEnabled
+            }
             guard PalmTouchGate.shouldAllowPan(
                 isPencilActive: pencilActive,
                 allowFingerDrawing: allowFingerDrawingMode,
@@ -280,9 +545,17 @@ final class GoodNotesPKCanvasView: PKCanvasView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // Self-heal if PencilKit ever collapsed contentSize after a tool/stroke update.
+        let isViewportMoving = isDragging || isDecelerating || isZooming || isZoomBouncing
+        if !isActivelyDrawing && !isZooming && expectedCanonicalSize.width > 20 && expectedCanonicalSize.height > 20 {
+            let expectedW = expectedCanonicalSize.width * zoomScale
+            let expectedH = expectedCanonicalSize.height * zoomScale
+            if contentSize.width < expectedW - 2.0 || contentSize.height < expectedH - 2.0 {
+                contentSize = CGSize(width: max(contentSize.width, expectedW), height: max(contentSize.height, expectedH))
+            }
+        }
         // Avoid touching background CALayer or inspecting subviews while Apple Pencil
         // is actively mid-stroke (unless a finger pan/zoom is simultaneously moving the viewport).
-        let isViewportMoving = isDragging || isDecelerating || isZooming || isZoomBouncing
         if !isActivelyDrawing || isViewportMoving {
             onTransformOrScrollTick?()
         }
@@ -296,11 +569,7 @@ final class GoodNotesPKCanvasView: PKCanvasView {
 
     func updateFingerPolicy(allowFingerDrawing: Bool) {
         allowFingerDrawingMode = allowFingerDrawing
-        drawingPolicy = allowFingerDrawing ? .anyInput : .pencilOnly
-        panGestureRecognizer.minimumNumberOfTouches = allowFingerDrawing ? 2 : 1
-        let directTouch: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        panGestureRecognizer.allowedTouchTypes = directTouch
-        pinchGestureRecognizer?.allowedTouchTypes = directTouch
+        enforceScrollAndGesturePolicy()
     }
 
     /// Finds the exact UIView inside PKCanvasView that carries the zoomed PKDrawing coordinate space.
@@ -518,9 +787,11 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         canvas.minimumZoomScale = 0.2
         canvas.maximumZoomScale = 4.0
         canvas.zoomScale = 1.0
+        canvas.expectedCanonicalSize = initialRect.size
         canvas.contentSize = initialRect.size
         canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
-        canvas.tool = controller.currentPKTool(isDarkPaper: false)
+        canvas.setZoomLocked(controller.isZoomLocked)
+        canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
 
         let inkVisible = allowDrawing && controller.showOverlayInk
         canvas.drawingGestureRecognizer.isEnabled = inkVisible
@@ -535,6 +806,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         coord.lastDrawingRevision = drawingRevision
         coord.lastToolRevision = controller.toolRevision
         coord.lastAllowFinger = controller.allowFingerDrawing
+        coord.lastZoomLocked = controller.isZoomLocked
         coord.lastShowOverlay = inkVisible
         coord.lastToolPickerAttached = false
         coord.lastExternalZoom = externalZoomMultiplier
@@ -591,10 +863,15 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             coord.updateWritingPaperAppearance()
         }
 
-        // 3. Sync Pencil / Finger policy
+        // 3. Sync Pencil / Finger policy & Zoom Lock
         if coord.lastAllowFinger != controller.allowFingerDrawing {
             coord.lastAllowFinger = controller.allowFingerDrawing
             canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
+        }
+
+        if coord.lastZoomLocked != controller.isZoomLocked {
+            coord.lastZoomLocked = controller.isZoomLocked
+            canvas.setZoomLocked(controller.isZoomLocked)
         }
 
         // 4. Sync overlay ink visibility & drawing gesture enablement (always keep scrolling enabled!)
@@ -606,12 +883,13 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             coord.suppressDelegate = true
             canvas.drawing = shouldShowInk ? overlayDrawing : PKDrawing()
             coord.suppressDelegate = false
+            canvas.enforceScrollAndGesturePolicy()
         }
 
         // 5. Sync active custom pen / eraser tool (only when system PKToolPicker is closed)
         if !controller.showSystemToolPicker && coord.lastToolRevision != controller.toolRevision {
             coord.lastToolRevision = controller.toolRevision
-            canvas.tool = controller.currentPKTool(isDarkPaper: false)
+            canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
         }
 
         // 6. Sync external drawing load/clear (never serialize mid-stroke!)
@@ -674,6 +952,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         var lastDrawingRevision: Int = -1
         var lastToolRevision: Int = -1
         var lastAllowFinger: Bool = false
+        var lastZoomLocked: Bool = false
         var lastShowOverlay: Bool = true
         var lastToolPickerAttached: Bool = false
         var lastExternalZoom: CGFloat?
@@ -809,7 +1088,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         }
 
         func ensureHeightCovers(strokeMaxY: CGFloat) {
-            guard strokeMaxY > 1 else { return }
+            guard strokeMaxY.isFinite && strokeMaxY > 1 else { return }
             let threshold = parent.infiniteVerticalWriting ? 750.0 : 380.0
             guard strokeMaxY > documentHeight - threshold else { return }
             let step: CGFloat = parent.infiniteVerticalWriting ? 1000.0 : 600.0
@@ -844,6 +1123,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
                 updateWritingPaperAppearance()
             }
 
+            canvas.expectedCanonicalSize = CGSize(width: width, height: newHeight)
             canvas.contentSize = CGSize(width: width * currentZoom, height: newHeight * currentZoom)
             if preserveScrollPosition && !canvas.isDragging && !canvas.isDecelerating {
                 canvas.contentOffset = savedOffset
@@ -1149,11 +1429,16 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             // so rapid math/Chinese strokes never suffer main-thread SwiftUI diff hitches.
             pendingDrawingSyncWorkItem?.cancel()
             pendingDrawingSyncWorkItem = nil
+            (canvasView as? GoodNotesPKCanvasView)?.handleStrokeDidBegin()
             Task { @MainActor in
                 if parent.controller.activeCanvasID != "overlay" {
                     parent.controller.activeCanvasID = "overlay"
                 }
             }
+        }
+
+        public func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            (canvasView as? GoodNotesPKCanvasView)?.handleStrokeDidEnd()
         }
 
         public func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
@@ -1340,10 +1625,12 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         canvas.minimumZoomScale = 0.2
         canvas.maximumZoomScale = 4.0
         canvas.zoomScale = 1.0
+        canvas.expectedCanonicalSize = pageRect.size
         canvas.contentSize = pageRect.size
         canvas.drawing = drawing
         canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
-        canvas.tool = controller.currentPKTool(isDarkPaper: isDarkPaper)
+        canvas.setZoomLocked(controller.isZoomLocked)
+        canvas.applyTool(controller.currentPKTool(isDarkPaper: isDarkPaper))
 
         let coord = context.coordinator
         coord.hostView = host
@@ -1356,6 +1643,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         coord.lastDarkPaper = isDarkPaper
         coord.lastPaperStyle = controller.paperStyle
         coord.lastAllowFinger = controller.allowFingerDrawing
+        coord.lastZoomLocked = controller.isZoomLocked
         coord.lastToolPickerAttached = false
 
         canvas.onViewportSizeChanged = { [weak coord] newSize in
@@ -1397,9 +1685,14 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         }
 
+        if coord.lastZoomLocked != controller.isZoomLocked {
+            coord.lastZoomLocked = controller.isZoomLocked
+            canvas.setZoomLocked(controller.isZoomLocked)
+        }
+
         if !controller.showSystemToolPicker && (coord.lastToolRevision != controller.toolRevision || darkChanged) {
             coord.lastToolRevision = controller.toolRevision
-            canvas.tool = controller.currentPKTool(isDarkPaper: isDarkPaper)
+            canvas.applyTool(controller.currentPKTool(isDarkPaper: isDarkPaper))
         }
 
         if coord.lastDrawingRevision != drawingRevision {
@@ -1455,6 +1748,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         var lastDarkPaper: Bool = false
         var lastPaperStyle: ScratchpadPaperStyle = .grid
         var lastAllowFinger: Bool = false
+        var lastZoomLocked: Bool = false
         var lastToolPickerAttached: Bool = false
 
         private var currentFitScale: CGFloat = 1.0
@@ -1482,6 +1776,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             bg.bounds = rect
             paper.frame = rect
             paper.setNeedsDisplay()
+            canvas.expectedCanonicalSize = CGSize(width: Self.pageWidth, height: clamped)
             canvas.contentSize = CGSize(width: Self.pageWidth * currentZoom, height: clamped * currentZoom)
             if preserveScrollPosition && !canvas.isDragging && !canvas.isDecelerating {
                 canvas.contentOffset = savedOffset
@@ -1636,11 +1931,16 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
             pendingDrawingSyncWorkItem?.cancel()
             pendingDrawingSyncWorkItem = nil
+            (canvasView as? GoodNotesPKCanvasView)?.handleStrokeDidBegin()
             Task { @MainActor in
                 if parent.controller.activeCanvasID != "scratchpad" {
                     parent.controller.activeCanvasID = "scratchpad"
                 }
             }
+        }
+
+        func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+            (canvasView as? GoodNotesPKCanvasView)?.handleStrokeDidEnd()
         }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {

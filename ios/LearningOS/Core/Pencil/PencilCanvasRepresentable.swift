@@ -50,14 +50,16 @@ public enum PenInkKind: String, CaseIterable, Codable, Identifiable {
 
     public var widthRange: ClosedRange<Double> {
         switch self {
-        case .marker: return 6.0...36.0
-        default: return 0.6...16.0
+        case .marker: return 7.5...36.0
+        case .pencil: return 2.4...16.0
+        default: return 0.8...16.0
         }
     }
 
     public var quickWidthStops: [Double] {
         switch self {
         case .marker: return [10.0, 16.0, 22.0, 28.0, 34.0]
+        case .pencil: return [2.4, 4.0, 6.0, 9.0, 12.0]
         default: return [1.0, 1.8, 2.6, 3.8, 6.0]
         }
     }
@@ -176,7 +178,10 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
             baseColor = uiColor
         }
         let finalColor = opacity < 0.99 ? baseColor.withAlphaComponent(CGFloat(opacity)) : baseColor
-        return PKInkingTool(inkKind.pkInkType, color: finalColor, width: CGFloat(width))
+        let inkType = inkKind.pkInkType
+        let validRange = inkType.validWidthRange
+        let clampedWidth = min(validRange.upperBound, max(validRange.lowerBound, CGFloat(width)))
+        return PKInkingTool(inkType, color: finalColor, width: clampedWidth)
     }
 
     public static func normalizeHex(_ raw: String) -> String {
@@ -271,6 +276,7 @@ public enum PencilPresetStore {
     private static let paperStyleKey = "learningos.pencil.paper_style.v1"
     private static let exportDestinationKey = "learningos.pencil.draft_export_destination.v1"
     private static let exportIncludeQuestionKey = "learningos.pencil.draft_export_include_question.v1"
+    private static let zoomLockedKey = "learningos.pencil.zoom_locked.v1"
 
     public static func loadPresets(defaults: UserDefaults = .standard) -> [CustomPenPreset] {
         guard let data = defaults.data(forKey: presetsKey),
@@ -352,6 +358,14 @@ public enum PencilPresetStore {
     public static func saveDraftExportIncludeQuestion(_ include: Bool, defaults: UserDefaults = .standard) {
         defaults.set(include, forKey: exportIncludeQuestionKey)
     }
+
+    public static func loadZoomLocked(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: zoomLockedKey)
+    }
+
+    public static func saveZoomLocked(_ locked: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(locked, forKey: zoomLockedKey)
+    }
 }
 
 // MARK: - Unified Pencil Tool Controller
@@ -366,6 +380,7 @@ public final class PencilToolController {
     public var previousTool: ActivePencilTool = .vectorEraser
     public var bitmapEraserWidth: Double
     public var allowFingerDrawing: Bool = false
+    public var isZoomLocked: Bool
     public var showSystemToolPicker: Bool = false
     public var showOverlayInk: Bool = true
     public var paperStyle: ScratchpadPaperStyle
@@ -393,6 +408,7 @@ public final class PencilToolController {
         self.paperStyle = PencilPresetStore.loadPaperStyle(defaults: defaults)
         self.draftExportDestination = PencilPresetStore.loadDraftExportDestination(defaults: defaults)
         self.draftExportIncludeQuestion = PencilPresetStore.loadDraftExportIncludeQuestion(defaults: defaults)
+        self.isZoomLocked = PencilPresetStore.loadZoomLocked(defaults: defaults)
     }
 
     public var activePreset: CustomPenPreset? {
@@ -519,6 +535,17 @@ public final class PencilToolController {
     public func setDraftExportIncludeQuestion(_ include: Bool) {
         draftExportIncludeQuestion = include
         PencilPresetStore.saveDraftExportIncludeQuestion(include, defaults: defaults)
+    }
+
+    public func setZoomLocked(_ locked: Bool) {
+        guard isZoomLocked != locked else { return }
+        isZoomLocked = locked
+        PencilPresetStore.saveZoomLocked(locked, defaults: defaults)
+        emitToolSwitchFeedback(locked ? "已锁定画布缩放（防误触）" : "已解锁画布缩放")
+    }
+
+    public func toggleZoomLocked() {
+        setZoomLocked(!isZoomLocked)
     }
 
     /// Invoked by the single workspace-level UIPencilInteraction (Apple Pencil 2 / Pro Double-Tap).
@@ -740,14 +767,24 @@ public final class PencilToolPickerManager: NSObject, PKToolPickerObserver {
             activeController = nil
         }
         if let restoreTool {
-            canvas.tool = restoreTool
+            if let gnCanvas = canvas as? GoodNotesPKCanvasView {
+                gnCanvas.applyTool(restoreTool)
+            } else {
+                canvas.tool = restoreTool
+            }
+        } else if let gnCanvas = canvas as? GoodNotesPKCanvasView {
+            gnCanvas.enforceScrollAndGesturePolicy()
         }
     }
 
     public func toolPickerSelectedToolDidChange(_ toolPicker: PKToolPicker) {
         hasUserSelectedSystemTool = true
         guard let canvas = activeCanvas else { return }
-        canvas.tool = toolPicker.selectedTool
+        if let gnCanvas = canvas as? GoodNotesPKCanvasView {
+            gnCanvas.applyTool(toolPicker.selectedTool)
+        } else {
+            canvas.tool = toolPicker.selectedTool
+        }
     }
 
     public func toolPickerVisibilityDidChange(_ toolPicker: PKToolPicker) {
@@ -1459,7 +1496,11 @@ private struct PenPresetEditorPopover: View {
                 .onChange(of: draft.inkKind) { _, newKind in
                     let range = newKind.widthRange
                     if !range.contains(draft.width) {
-                        draft.width = newKind == .marker ? 18.0 : 1.8
+                        switch newKind {
+                        case .marker: draft.width = 18.0
+                        case .pencil: draft.width = 4.0
+                        default: draft.width = 1.8
+                        }
                     }
                     draft.opacity = newKind.defaultOpacity
                     commitLiveIfEditing()
@@ -1476,11 +1517,13 @@ private struct PenPresetEditorPopover: View {
                 Slider(
                     value: $draft.width,
                     in: draft.inkKind.widthRange,
-                    step: draft.inkKind == .marker ? 1.0 : 0.2
+                    step: draft.inkKind == .marker ? 1.0 : 0.2,
+                    onEditingChanged: { editing in
+                        if !editing {
+                            commitLiveIfEditing()
+                        }
+                    }
                 )
-                .onChange(of: draft.width) { _, _ in
-                    commitLiveIfEditing()
-                }
 
                 HStack(spacing: 6) {
                     ForEach(draft.inkKind.quickWidthStops, id: \.self) { stop in
@@ -1540,6 +1583,7 @@ private struct PenPresetEditorPopover: View {
             TextField("预设名称（如：0.5蓝细、大号红笔）", text: $draft.name)
                 .textFieldStyle(.roundedBorder)
                 .font(.caption)
+                .autocorrectionDisabled()
                 .onChange(of: draft.name) { _, _ in
                     commitLiveIfEditing()
                 }
@@ -1610,6 +1654,9 @@ private struct PenPresetEditorPopover: View {
         }
         .padding(14)
         .frame(width: 280)
+        .onDisappear {
+            commitLiveIfEditing()
+        }
     }
 
     private func commitLiveIfEditing() {
