@@ -233,3 +233,18 @@
 - 生产发布（`47.95.10.128`）：用户/学习数据备份位于 `/var/snap/docker/common/time-tracker-ha/backups/agent-push-id-search-20261201`（`verify-exit.txt=0`）；不可变薄叠加镜像 `time-tracker-ha:20261201-agent-push-id-search-00916ac` 切换成功且 `healthy`，`/accounts/login/` 200、匿名 API 403、`time-tracker-search-queue.timer` active；生产 PostgreSQL `hybrid_v1` 实测 `8859`/`#8859`/`id:1476`/`编号1476` 检索与 3 组 Agent 推送列表/详情接口全部通过。回滚脚本：`sh /var/snap/docker/common/time-tracker-ha/releases/agent-push-id-search-00916ac/rollback.sh`（保留旧镜像 `time-tracker-ha:20261129-ios-mobile-api-7cc19af`）。
 - 为用户 `eh` 推送 3 组数学线代「高次幂」专练至 Agent 推送（每组 5 题，共 15 题）：第 1 组（秩 1 与 $kE+B$ 幂零秒杀）、第 2 组（待定系数降次与数列递推）、第 3 组（不可对角化陷阱与综合降阶）。
 - 原生 IPA：GitHub Actions [46626151811](https://github.com/zsyeh/time-tracker/actions/runs/46626151811) 一次编译及模拟器单测通过；`LearningOS-v1.0.20-unsigned.ipa`（4.012 MiB，SHA-256 `d020c5fca7fb0df49b78bfd12ef23e3feb831994021c39ed2d564afe639acc60`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256 + `unzip -tq` 通过）。原 v1.0.19 IPA 保留。iPad/iPhone 实机交互待安装验证。
+
+
+## 2026-12-02：iOS v1.0.21 修复粗铅笔书写锁死滑动、手掌误触剧烈缩放并新增全屏「锁定缩放」开关
+
+- 功能提交：`2970172`（分支 `feat/ios-native-app`，仅改 iOS 客户端与 CI 版本，无后端或数据库变更）。
+- 粗铅笔写后画布无法滑动修复：
+  - `PalmAwareTouchTracker` 改为弱引用持有 `UITouch` 并增加窗口归属/阶段/TTL 过期清理与 `canvasViewDidEndUsingTool` 强制释放，防止残留触点永久锁死 `panGestureRecognizer`；
+  - `GoodNotesPKCanvasView` 新增 `applyTool`、`enforceScrollAndGesturePolicy`、`handleStrokeDidBegin/End`、异常卡死 `drawingGestureRecognizer` 自愈与 `expectedCanonicalSize` `contentSize` 防塌陷守护；
+  - `CustomPenPreset.makePKTool` 严格按 `PKInkingTool.InkType.validWidthRange` 钳制笔宽（`.pencil` 范围调整为 `2.4...16.0`），并优化笔刷弹窗滑块提交时机避免拖动时高频重复覆写 `canvas.tool`。
+- 写字画面乱跑（手掌误触缩放）修复 + 顶栏「锁定缩放」开关：
+  - `PalmAwareTouchTracker` 支持落笔时追认「先落掌后落笔」触点并立即打断进行中的掌触拖动/缩放；
+  - `GoodNotesPKCanvasView` 新增仅监听 Apple Pencil 的 `UIHoverGestureRecognizer`（悬停期间禁止捏合缩放并打断误触缩放）；
+  - `PalmTouchGate.shouldAllowPinch` 升级支持缩放锁定、0.55s 抬笔冷却、≥52pt 捏合掌面过滤、3+ 触点拦截与 <40pt 极近掌面接触点过滤（1 指滚动仍对正常手指完全放行）；
+  - `PencilToolController` 与 `FullscreenQuestionReaderView` 新增持久化「锁定缩放」开关（全屏顶栏默认开启、支持自定义隐藏与快捷键 `L`，老用户通过一次性迁移自动露出）。
+- 验证与交付：GitHub Actions [46701599166](https://github.com/zsyeh/time-tracker/actions/runs/46701599166) 一次编译及 22/22 iOS 模拟器单元测试通过（含新增 `testThickPencilToolAndZoomLockKeepCanvasScrollable` 与升级后的 `testGoodNotesCanvasScrollPhysicsAndPalmRejectionGate`）；`LearningOS-v1.0.21-unsigned.ipa`（4,214,699 bytes，版本 `1.0.21` / Build `22`，SHA-256 `c83ee904825fcb9b2aaa2ded7a1f7675a5803601cd2ff04c96158d2256e57f36`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 均通过）。原 v1.0.20 IPA 保留供回滚。iPad 实机手写与粗铅笔滑动待安装验证。
