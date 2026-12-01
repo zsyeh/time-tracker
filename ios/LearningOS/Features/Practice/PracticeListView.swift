@@ -60,6 +60,7 @@ public struct PracticeListView: View {
     @State private var isLoading: Bool = false
     @State private var showFilters: Bool = false
     @State private var showPreview: Bool = false
+    @State private var directQuestionUUID: String? = nil
     @State private var errorMessage: String?
 
     public init(
@@ -171,7 +172,9 @@ public struct PracticeListView: View {
                                     applySuggestion(sug)
                                 } label: {
                                     HStack(spacing: 4) {
-                                        if sug.kind == "document" {
+                                        if sug.kind == "question_id" {
+                                            Image(systemName: "number.circle.fill").font(.caption2)
+                                        } else if sug.kind == "document" {
                                             Image(systemName: "book.closed").font(.caption2)
                                         } else if sug.kind == "topic" {
                                             Image(systemName: "tag").font(.caption2)
@@ -222,7 +225,7 @@ public struct PracticeListView: View {
                 }
             }
         }
-        .searchable(text: $filters.query, prompt: workspace == .ei ? "搜索 892 题目、书目或考点" : "搜索数学题目、题号或章节")
+        .searchable(text: $filters.query, prompt: workspace == .ei ? "搜索 892 题目、ID编号、书目或考点" : "搜索数学题目、ID编号(如 8859)或章节")
         .onSubmit(of: .search) { Task { await loadQuestions(reset: true) } }
         .onChange(of: filters.query) { _, newVal in
             Task { await fetchSuggestions(newVal) }
@@ -230,6 +233,14 @@ public struct PracticeListView: View {
         .onChange(of: filters.status) { _, _ in Task { await loadQuestions(reset: true) } }
         .onChange(of: filters.onlyFavorite) { _, _ in Task { await loadQuestions(reset: true) } }
         .navigationTitle(workspace == .ei ? "892 题库练习" : "数学题库练习")
+        .navigationDestination(item: $directQuestionUUID) { qUUID in
+            QuestionWorkspaceView(
+                workspace: workspace,
+                questionUUID: qUUID,
+                sessionStore: sessionStore,
+                navigationContextParams: questionNavigationContext
+            )
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
@@ -286,6 +297,14 @@ public struct PracticeListView: View {
                 Text(q.titleText)
                     .font(.headline)
                     .lineLimit(1)
+                if let qid = q.questionId {
+                    Text("ID \(qid)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                }
                 if q.isFavorite == true {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
                 }
@@ -367,6 +386,11 @@ public struct PracticeListView: View {
     }
 
     private func applySuggestion(_ sug: SearchSuggestionItem) {
+        if sug.kind == "question_id", let qUUID = sug.filters?.questionUuid, !qUUID.isEmpty {
+            suggestions = []
+            directQuestionUUID = qUUID
+            return
+        }
         if sug.kind == "document", let docId = sug.filters?.document {
             filters.documentId = docId
             filters.topicId = nil
@@ -384,7 +408,8 @@ public struct PracticeListView: View {
 
     private func fetchSuggestions(_ q: String) async {
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { suggestions = []; return }
+        let isIdLike = !trimmed.isEmpty && (trimmed.allSatisfy(\.isNumber) || trimmed.hasPrefix("#") || trimmed.lowercased().hasPrefix("id:") || trimmed.lowercased().hasPrefix("id "))
+        guard trimmed.count >= 2 || isIdLike else { suggestions = []; return }
         try? await Task.sleep(for: .milliseconds(250))
         guard trimmed == filters.query.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         if let resp = try? await APIClient.shared.request(

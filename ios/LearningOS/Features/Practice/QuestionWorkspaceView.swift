@@ -17,6 +17,8 @@ public struct QuestionWorkspaceView: View {
     public var navigationContextParams: [URLQueryItem]
     public var collectionPreviewSource: String?
     public var collectionPreviewParams: [URLQueryItem]
+    public var orderedQuestionUUIDs: [String]?
+    public var orderedCollectionLabel: String?
 
     @State private var detail: QuestionDetail?
     @State private var questionImages: [UIImage] = []
@@ -108,7 +110,9 @@ public struct QuestionWorkspaceView: View {
         specialPracticeBanner: String? = nil,
         navigationContextParams: [URLQueryItem] = [],
         collectionPreviewSource: String? = nil,
-        collectionPreviewParams: [URLQueryItem] = []
+        collectionPreviewParams: [URLQueryItem] = [],
+        orderedQuestionUUIDs: [String]? = nil,
+        orderedCollectionLabel: String? = nil
     ) {
         self.workspace = workspace
         self._questionUUID = State(initialValue: questionUUID)
@@ -117,6 +121,17 @@ public struct QuestionWorkspaceView: View {
         self.navigationContextParams = navigationContextParams
         self.collectionPreviewSource = collectionPreviewSource
         self.collectionPreviewParams = collectionPreviewParams
+        self.orderedQuestionUUIDs = orderedQuestionUUIDs
+        self.orderedCollectionLabel = orderedCollectionLabel
+    }
+
+    private var orderedCursor: AgentPushOrderedCursor? {
+        guard let list = orderedQuestionUUIDs, !list.isEmpty else { return nil }
+        return AgentPushOrderedCursor(
+            orderedUUIDs: list,
+            currentUUID: questionUUID,
+            label: orderedCollectionLabel
+        )
     }
 
     private var draftScope: String {
@@ -124,11 +139,13 @@ public struct QuestionWorkspaceView: View {
     }
 
     private var activeBannerText: String? {
+        if let cursorBanner = orderedCursor?.bannerText { return cursorBanner }
         if let dynamic = previewPositionBanner, !dynamic.isEmpty { return dynamic }
         return specialPracticeBanner
     }
 
     private var nextModeShortLabel: String {
+        if orderedCursor != nil { return "本组顺序" }
         if collectionPreviewSource != nil { return "题单顺序" }
         switch sessionStore.nextQuestionMode {
         case "overdue": return "到期复习"
@@ -503,6 +520,21 @@ public struct QuestionWorkspaceView: View {
                 }
 
                 if let d = detail {
+                    if let qid = d.questionId {
+                        Button {
+                            UIPasteboard.general.string = String(qid)
+                            showToast("已复制题目 ID \(qid)")
+                        } label: {
+                            Text("ID \(qid)")
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     let docName = d.documentTitle ?? d.document ?? ""
                     let topicName = d.topicTitle ?? d.topic ?? ""
                     let subtitle = [docName, topicName].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -1900,6 +1932,9 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func preferredPreviousUUID() -> String? {
+        if let cursor = orderedCursor {
+            return cursor.previousUUID
+        }
         if collectionPreviewSource != nil && previewCursorLoaded {
             return previewPreviousUUID
         }
@@ -1913,6 +1948,9 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func preferredNextUUID() -> String? {
+        if let cursor = orderedCursor {
+            return cursor.nextUUID
+        }
         if collectionPreviewSource != nil && previewCursorLoaded {
             return previewNextUUID
         }
@@ -1926,8 +1964,8 @@ public struct QuestionWorkspaceView: View {
     }
 
     private func emptyNavigationMessage(direction: String) -> String {
-        if collectionPreviewSource != nil {
-            return direction == "prev" ? "已经是本题单第一题" : "已经是本题单最后一题"
+        if orderedCursor != nil || collectionPreviewSource != nil {
+            return direction == "prev" ? "已经是本组第一题" : "已经是本组最后一题"
         }
         switch sessionStore.nextQuestionMode {
         case "overdue":

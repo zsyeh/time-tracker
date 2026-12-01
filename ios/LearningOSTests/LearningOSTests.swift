@@ -878,4 +878,72 @@ final class LearningOSTests: XCTestCase {
         XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [flatThumb]))
         XCTAssertTrue(PalmTouchGate.shouldAllowPan(isPencilActive: false, allowFingerDrawing: false, activeDirectTouches: [palmDuringPencil, normalFinger]))
     }
+
+    func testAgentPushOrderedCursorNavigationAndBanner() {
+        let uuids = ["q-1", "q-2", "q-3"]
+
+        let first = AgentPushOrderedCursor(orderedUUIDs: uuids, currentUUID: "q-1", label: "高次幂第1组")
+        XCTAssertEqual(first.currentIndex, 0)
+        XCTAssertNil(first.previousUUID)
+        XCTAssertEqual(first.nextUUID, "q-2")
+        XCTAssertEqual(first.bannerText, "高次幂第1组 · 第 1 / 3 题")
+
+        let middle = AgentPushOrderedCursor(orderedUUIDs: uuids, currentUUID: "q-2", label: "高次幂第1组")
+        XCTAssertEqual(middle.previousUUID, "q-1")
+        XCTAssertEqual(middle.nextUUID, "q-3")
+        XCTAssertEqual(middle.bannerText, "高次幂第1组 · 第 2 / 3 题")
+
+        let last = AgentPushOrderedCursor(orderedUUIDs: uuids, currentUUID: "q-3", label: nil)
+        XCTAssertEqual(last.previousUUID, "q-2")
+        XCTAssertNil(last.nextUUID)
+        XCTAssertEqual(last.bannerText, "Agent 推送 · 第 3 / 3 题")
+
+        let missing = AgentPushOrderedCursor(orderedUUIDs: uuids, currentUUID: "unknown", label: "高次幂第1组")
+        XCTAssertNil(missing.currentIndex)
+        XCTAssertNil(missing.previousUUID)
+        XCTAssertNil(missing.nextUUID)
+        XCTAssertNil(missing.bannerText)
+    }
+
+    func testQuestionIdAndAgentPushDetailDecoding() throws {
+        let summaryData = Data("""
+        {"id":8859,"uuid":"64662603-c3b6-5c9b-8e5b-7e213ef1c9bc","display_label":"#078","document":"数二线代臻选题","state":"unattempted"}
+        """.utf8)
+        let summary = try JSONDecoder().decode(QuestionSummary.self, from: summaryData)
+        XCTAssertEqual(summary.questionId, 8859)
+        XCTAssertEqual(summary.uuid, "64662603-c3b6-5c9b-8e5b-7e213ef1c9bc")
+
+        let suggData = Data("""
+        {"query":"8859","results":[{"kind":"question_id","label":"ID 8859 · #078","query":"id:8859","filters":{"question_id":8859,"question_uuid":"64662603-c3b6-5c9b-8e5b-7e213ef1c9bc","document":27},"reason":"question_id"}]}
+        """.utf8)
+        let sugg = try JSONDecoder().decode(SearchSuggestionsResponse.self, from: suggData)
+        XCTAssertEqual(sugg.results.first?.kind, "question_id")
+        XCTAssertEqual(sugg.results.first?.filters?.questionId, 8859)
+        XCTAssertEqual(sugg.results.first?.filters?.questionUuid, "64662603-c3b6-5c9b-8e5b-7e213ef1c9bc")
+
+        let detailData = Data("""
+        {
+          "uuid":"p-1",
+          "key":"k-1",
+          "title":"高次幂 · 第1组",
+          "description":"待定系数降次专练",
+          "source":"agent",
+          "created_at":"2026-12-01T10:00:00Z",
+          "question_count":2,
+          "attempted_count":1,
+          "mastered_count":1,
+          "review_count":0,
+          "first_question":"q-1",
+          "next_unmastered_question":"q-2",
+          "items":[
+            {"position":1,"question_id":8859,"question_uuid":"q-1","label":"#078","document":"数二线代臻选题","topic":"高次幂","question_type":"large","state":"mastered","review_overdue":false,"is_favorite":false,"review_later":true},
+            {"position":2,"question_id":1476,"question_uuid":"q-2","label":"例题","document":"线性代数","topic":"高次幂","question_type":"large","state":"unattempted","review_overdue":false,"is_favorite":false,"review_later":false}
+          ]
+        }
+        """.utf8)
+        let groupDetail = try JSONDecoder().decode(AgentPushGroupDetail.self, from: detailData)
+        XCTAssertEqual(groupDetail.masteredCount, 1)
+        XCTAssertEqual(groupDetail.nextUnmasteredQuestion, "q-2")
+        XCTAssertEqual(groupDetail.items.map(\.questionId), [8859, 1476])
+    }
 }

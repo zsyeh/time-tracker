@@ -66,3 +66,40 @@ class SpecialPracticeTests(TestCase):
         self.assertEqual(QuestionAttempt.objects.count(),0)
         self.client.force_login(get_user_model().objects.create_user('no-share-access'))
         self.assertEqual(self.client.post(url,{},content_type='application/json').status_code,404)
+
+    def test_special_practice_detail_and_progress_counts(self):
+        a, b, c = self.question(1), self.question(2), self.question(3)
+        paper, _ = self.push([str(c.uuid), str(a.uuid), str(b.uuid)], key='agent-batch-1')
+        QuestionAttempt.objects.create(user=self.user, question=c, result='correct')
+        QuestionAttempt.objects.create(user=self.user, question=a, result='review')
+        self.client.force_login(self.user)
+        listing = self.client.get('/api/drill/special-practice/').json()['results']
+        self.assertEqual(listing[0]['attempted_count'], 2)
+        self.assertEqual(listing[0]['mastered_count'], 1)
+        self.assertEqual(listing[0]['review_count'], 1)
+        self.assertEqual(listing[0]['next_unmastered_question'], str(a.uuid))
+        detail_resp = self.client.get(f'/api/drill/special-practice/{paper.uuid}/')
+        self.assertEqual(detail_resp.status_code, 200)
+        detail = detail_resp.json()
+        self.assertEqual([item['question_id'] for item in detail['items']], [c.pk, a.pk, b.pk])
+        self.assertEqual([item['state'] for item in detail['items']], ['mastered', 'review', 'unattempted'])
+        self.assertEqual(detail['next_unmastered_question'], str(a.uuid))
+        # Owner and workspace isolation
+        self.assertEqual(self.client.get(f'/api/drill/special-practice/{paper.uuid}/', HTTP_X_LEARNING_WORKSPACE='ei').status_code, 404)
+        self.client.force_login(get_user_model().objects.create_user('other-agent-user'))
+        self.assertEqual(self.client.get(f'/api/drill/special-practice/{paper.uuid}/').status_code, 404)
+
+    def test_question_id_search_and_suggestions(self):
+        a, b = self.question(1), self.question(2)
+        self.client.force_login(self.user)
+        for query in (str(b.pk), f'#{b.pk}', f'id:{b.pk}', f'ID {b.pk}', f'编号{b.pk}'):
+            resp = self.client.get('/api/drill/questions/', {'q': query})
+            self.assertEqual(resp.status_code, 200, query)
+            rows = resp.json()['results']
+            self.assertGreaterEqual(len(rows), 1, query)
+            self.assertEqual(rows[0]['id'], b.pk, query)
+            self.assertEqual(rows[0]['uuid'], str(b.uuid), query)
+        sugg = self.client.get('/api/drill/search/suggestions/', {'q': str(b.pk)}).json()['results']
+        self.assertTrue(any(item['kind'] == 'question_id' and item['filters']['question_id'] == b.pk for item in sugg))
+        detail = self.client.get(f'/api/drill/questions/{b.uuid}/').json()
+        self.assertEqual(detail['id'], b.pk)

@@ -73,6 +73,7 @@ public struct QuestionAssetRef: Codable, Identifiable, Hashable {
 
 public struct QuestionSummary: Codable, Identifiable, Hashable {
     public var id: String { uuid }
+    public let questionId: Int?
     public let uuid: String
     public let displayLabel: String?
     public let sourceLabel: String?
@@ -100,6 +101,7 @@ public struct QuestionSummary: Codable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case uuid, label, document, topic, state
+        case questionId = "id"
         case displayLabel = "display_label"
         case sourceLabel = "source_label"
         case documentTitle = "document_title"
@@ -161,6 +163,14 @@ public struct QuestionListResponse: Codable {
 public struct SearchSuggestionFilters: Codable, Hashable {
     public let document: Int?
     public let topic: Int?
+    public let questionId: Int?
+    public let questionUuid: String?
+
+    enum CodingKeys: String, CodingKey {
+        case document, topic
+        case questionId = "question_id"
+        case questionUuid = "question_uuid"
+    }
 }
 
 public struct SearchSuggestionItem: Codable, Identifiable, Hashable {
@@ -235,6 +245,7 @@ public struct QuestionReviewPlan: Codable, Hashable {
 
 public struct QuestionDetail: Codable, Identifiable {
     public var id: String { uuid }
+    public let questionId: Int?
     public let uuid: String
     public let displayLabel: String?
     public let sourceLabel: String?
@@ -278,6 +289,7 @@ public struct QuestionDetail: Codable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case uuid, document, topic, note, markers
+        case questionId = "id"
         case displayLabel = "display_label"
         case sourceLabel = "source_label"
         case documentTitle = "document_title"
@@ -457,17 +469,112 @@ public struct SpecialPracticeListResponse: Codable {
 public struct SpecialPracticeItem: Codable, Identifiable, Hashable {
     public var id: String { uuid }
     public let uuid: String
+    public let key: String?
     public let title: String
     public let description: String?
+    public let source: String?
     public let createdAt: String?
     public let questionCount: Int
+    public let attemptedCount: Int?
+    public let masteredCount: Int?
+    public let reviewCount: Int?
     public let firstQuestion: String?
+    public let nextUnmasteredQuestion: String?
 
     enum CodingKeys: String, CodingKey {
-        case uuid, title, description
+        case uuid, key, title, description, source
         case createdAt = "created_at"
         case questionCount = "question_count"
+        case attemptedCount = "attempted_count"
+        case masteredCount = "mastered_count"
+        case reviewCount = "review_count"
         case firstQuestion = "first_question"
+        case nextUnmasteredQuestion = "next_unmastered_question"
+    }
+}
+
+public struct AgentPushGroupQuestionItem: Codable, Identifiable, Hashable {
+    public var id: String { "\(position)-\(questionUuid)" }
+    public let position: Int
+    public let questionId: Int
+    public let questionUuid: String
+    public let label: String
+    public let document: String
+    public let topic: String?
+    public let questionType: String?
+    public let state: String
+    public let reviewOverdue: Bool?
+    public let isFavorite: Bool?
+    public let reviewLater: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case position, label, document, topic, state
+        case questionId = "question_id"
+        case questionUuid = "question_uuid"
+        case questionType = "question_type"
+        case reviewOverdue = "review_overdue"
+        case isFavorite = "is_favorite"
+        case reviewLater = "review_later"
+    }
+}
+
+public struct AgentPushGroupDetail: Codable, Identifiable, Hashable {
+    public var id: String { uuid }
+    public let uuid: String
+    public let key: String?
+    public let title: String
+    public let description: String?
+    public let source: String?
+    public let createdAt: String?
+    public let questionCount: Int
+    public let attemptedCount: Int
+    public let masteredCount: Int
+    public let reviewCount: Int
+    public let firstQuestion: String?
+    public let nextUnmasteredQuestion: String?
+    public let items: [AgentPushGroupQuestionItem]
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, key, title, description, source, items
+        case createdAt = "created_at"
+        case questionCount = "question_count"
+        case attemptedCount = "attempted_count"
+        case masteredCount = "mastered_count"
+        case reviewCount = "review_count"
+        case firstQuestion = "first_question"
+        case nextUnmasteredQuestion = "next_unmastered_question"
+    }
+}
+
+public struct AgentPushOrderedCursor: Equatable {
+    public let orderedUUIDs: [String]
+    public let currentUUID: String
+    public let label: String?
+
+    public init(orderedUUIDs: [String], currentUUID: String, label: String? = nil) {
+        self.orderedUUIDs = orderedUUIDs
+        self.currentUUID = currentUUID
+        self.label = label
+    }
+
+    public var currentIndex: Int? {
+        orderedUUIDs.firstIndex(of: currentUUID)
+    }
+
+    public var previousUUID: String? {
+        guard let idx = currentIndex, idx > 0 else { return nil }
+        return orderedUUIDs[idx - 1]
+    }
+
+    public var nextUUID: String? {
+        guard let idx = currentIndex, idx + 1 < orderedUUIDs.count else { return nil }
+        return orderedUUIDs[idx + 1]
+    }
+
+    public var bannerText: String? {
+        guard let idx = currentIndex, !orderedUUIDs.isEmpty else { return nil }
+        let prefix = (label?.isEmpty == false) ? "\(label!) · " : "Agent 推送 · "
+        return "\(prefix)第 \(idx + 1) / \(orderedUUIDs.count) 题"
     }
 }
 

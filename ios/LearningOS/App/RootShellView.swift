@@ -10,6 +10,7 @@ public enum SidebarDestination: Hashable, Identifiable {
 
     // Shared Practice (Drill & EI)
     case practice(LearningWorkspace)
+    case agentPush(LearningWorkspace)
     case specialPractice(LearningWorkspace)
     case progress(LearningWorkspace)
     case heatmap(LearningWorkspace, String) // "" | "selected" | "core_selected"
@@ -116,6 +117,7 @@ public struct RootShellView: View {
                 case .drill:
                     // Exact Web Drill primary sidebar order: selected-heatmap, insight, progress, special-practice
                     Section("常用入口") {
+                        Label("Agent 推送", systemImage: "sparkles.rectangle.stack").tag(SidebarDestination.agentPush(.drill))
                         Label("数学严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.drill, "selected"))
                         Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.drill))
                         Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.drill))
@@ -135,6 +137,7 @@ public struct RootShellView: View {
                 case .ei:
                     // Exact Web EI primary sidebar order: core-heatmap, insight, progress, cockpit, special-practice
                     Section("常用入口") {
+                        Label("Agent 推送", systemImage: "sparkles.rectangle.stack").tag(SidebarDestination.agentPush(.ei))
                         Label("核心严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.ei, "core_selected"))
                         Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.ei))
                         Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.ei))
@@ -242,6 +245,7 @@ public struct RootShellView: View {
         case .timerIssues: TimerIssuesView()
         case .timerSearch: TimerGlobalSearchView()
         case .practice(let ws): PracticeListView(workspace: ws, sessionStore: sessionStore)
+        case .agentPush(let ws): AgentPushView(workspace: ws, sessionStore: sessionStore)
         case .specialPractice(let ws): SpecialPracticeView(workspace: ws, sessionStore: sessionStore)
         case .progress(let ws): PracticeProgressTrendsView(workspace: ws)
         case .heatmap(let ws, let col): DrillHeatmapView(workspace: ws, collection: col, sessionStore: sessionStore)
@@ -269,6 +273,9 @@ private struct WorkspaceHubView: View {
     var body: some View {
         List {
             Section("高频入口") {
+                hubRow("Agent 推送", icon: "sparkles.rectangle.stack", color: .indigo) {
+                    AgentPushView(workspace: workspace, sessionStore: sessionStore)
+                }
                 hubRow("题库练习", icon: "pencil.and.list.clipboard", color: .blue) {
                     PracticeListView(workspace: workspace, sessionStore: sessionStore)
                 }

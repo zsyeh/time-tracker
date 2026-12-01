@@ -9,6 +9,26 @@ class SearchQueryError(ValueError):
     code = 'SEARCH_QUERY_TOO_COMPLEX'
 
 
+_EXPLICIT_QID_RE = re.compile(r'^(?:q?id\s*[:=#\s]|q#|题号\s*[:：#]?|编号\s*[:：#]?)\s*#?(\d{1,9})$', re.IGNORECASE)
+_BARE_QID_RE = re.compile(r'^#?([1-9]\d{0,8})$')
+
+
+def parse_question_id_query(raw):
+    """Return (question_id, is_explicit) when query targets a numeric Question PK."""
+    text = str(raw or '').strip()
+    if not text:
+        return None, False
+    match = _EXPLICIT_QID_RE.match(text)
+    if match:
+        value = int(match.group(1))
+        return (value, True) if value > 0 else (None, False)
+    match = _BARE_QID_RE.match(text)
+    if match:
+        value = int(match.group(1))
+        return (value, False) if value > 0 else (None, False)
+    return None, False
+
+
 @dataclass(frozen=True)
 class Variant:
     keys: tuple

@@ -9,7 +9,7 @@ from copy import deepcopy
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, ImproperlyConfigured
 from django.db import connection, transaction
-from django.db.models import Count, Exists, F, OuterRef, Q, Subquery, Value
+from django.db.models import Case, Count, Exists, F, IntegerField, OuterRef, Q, Subquery, Value, When
 from django.db.models.expressions import RawSQL
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
@@ -19,7 +19,7 @@ from drill.exam_types import with_exam_type, filter_exam_type, type_group, GROUP
 from .index import aliases_hash, manifest_data, source_version
 from .normalize import compact, edit_distance
 from .postgres import SearchExpression
-from .query import parse_query, SearchQueryError, Variant
+from .query import parse_query, parse_question_id_query, SearchQueryError, Variant
 
 
 class SearchUnavailable(APIException):
@@ -75,18 +75,25 @@ def index_state(workspace, params, *, pin_version=True):
     return state, version, hybrid
 
 
-def legacy_membership(queryset, raw):
+def legacy_membership(queryset, raw, *, question_id=None, question_id_explicit=False):
+    if question_id and question_id_explicit:
+        return queryset.filter(pk=question_id)
     if not raw:
         return queryset
-    return queryset.filter(Q(source_label__icontains=raw)|Q(display_label__icontains=raw)|Q(prompt_text__icontains=raw)
-        |Q(similarity_topic__title__icontains=raw)|Q(similarity_topic__display_title__icontains=raw))
+    text_q = (
+        Q(source_label__icontains=raw) | Q(display_label__icontains=raw) | Q(prompt_text__icontains=raw)
+        | Q(similarity_topic__title__icontains=raw) | Q(similarity_topic__display_title__icontains=raw)
+    )
+    return queryset.filter(Q(pk=question_id) | text_q) if question_id else queryset.filter(text_q)
 
 
-def hybrid_membership(queryset, plan, workspace, *, ranked=False, materialize_candidates=True):
+def hybrid_membership(queryset, plan, workspace, *, ranked=False, materialize_candidates=True, question_id=None, question_id_explicit=False):
+    if question_id and question_id_explicit:
+        return queryset.filter(document__workspace=workspace, pk=question_id)
     if not plan.raw:
         return queryset
     if not plan.groups:
-        return queryset.none()
+        return queryset.filter(document__workspace=workspace, pk=question_id) if question_id else queryset.none()
     queryset = queryset.filter(document__workspace=workspace)
     if connection.vendor == 'postgresql' and materialize_candidates:
         # Evaluate the public candidate relation once per statement. OFFSET 0
@@ -98,9 +105,17 @@ def hybrid_membership(queryset, plan, workspace, *, ranked=False, materialize_ca
         candidates = QuestionSearchDocument.objects.filter(workspace=workspace,schema_version=1).alias(
             _matched=SearchExpression(plan,prefix='')).filter(_matched=True).order_by().values('question_id')
         sql,params=candidates.query.sql_with_params()
-        queryset=queryset.filter(pk__in=RawSQL(
+        candidate_q = Q(pk__in=RawSQL(
             'WITH search_candidates AS MATERIALIZED ('+sql+') '
             'SELECT question_id FROM search_candidates',params))
+        queryset=queryset.filter(Q(pk=question_id)|candidate_q) if question_id else queryset.filter(candidate_q)
+    elif question_id:
+        matched_ids = QuestionSearchDocument.objects.filter(
+            workspace=workspace, schema_version=1,
+        ).alias(_search_matches=SearchExpression(plan, prefix='')).filter(
+            _search_matches=True,
+        ).values('question_id')
+        queryset = queryset.filter(Q(pk=question_id) | Q(pk__in=matched_ids))
     else:
         # Navigation already has a narrow document/source or selected scope.
         # Its one-to-one projection join tests only those rows; repeatedly
@@ -210,12 +225,17 @@ def membership(queryset, request, workspace, *, expand=True, pin_version=True, m
     # A pagination pin protects list ordering, never the lifetime of a UUID.
     state,version,hybrid=index_state(workspace,request.query_params,pin_version=pin_version)
     plan=get_plan(request.query_params.get('q',''))
+    qid,qid_explicit=parse_question_id_query(plan.raw)
     queryset=apply_state_filters(queryset,request.query_params,request.user)
     if hybrid:
-        plan=expand_typos(queryset,plan,workspace) if expand else plan
-        queryset=hybrid_membership(queryset,plan,workspace,materialize_candidates=materialize_candidates)
+        if expand and not qid_explicit:
+            plan=expand_typos(queryset,plan,workspace)
+        queryset=hybrid_membership(
+            queryset,plan,workspace,materialize_candidates=materialize_candidates,
+            question_id=qid,question_id_explicit=qid_explicit,
+        )
     else:
-        queryset=legacy_membership(queryset,plan.raw)
+        queryset=legacy_membership(queryset,plan.raw,question_id=qid,question_id_explicit=qid_explicit)
     return queryset,plan,state,version,hybrid
 
 
@@ -345,9 +365,23 @@ def question_list_scope(request):
 
 def order_question_scope(queryset,plan,hybrid,sort):
     """The same stable relevance/source order for Practice and preview pages."""
+    qid,qid_explicit=parse_question_id_query(plan.raw)
+    if qid and qid_explicit:
+        return queryset.order_by('document_id','question_order','pk')
     if hybrid and plan.raw and sort=='relevance':
+        if qid:
+            return queryset.annotate(
+                _search_pk_match=Case(When(pk=qid,then=Value(1)),default=Value(0),output_field=IntegerField()),
+                _search_tier=SearchExpression(plan,'tier'),
+                _search_score=SearchExpression(plan,'score'),
+                _search_identifier=SearchExpression(plan,'identifier'),
+            ).order_by('-_search_pk_match','-_search_identifier','_search_tier','-_search_score','document_id','question_order','pk')
         return queryset.annotate(_search_tier=SearchExpression(plan,'tier'),_search_score=SearchExpression(plan,'score'),
             _search_identifier=SearchExpression(plan,'identifier')).order_by('-_search_identifier','_search_tier','-_search_score','document_id','question_order','pk')
+    if qid:
+        return queryset.annotate(
+            _search_pk_match=Case(When(pk=qid,then=Value(1)),default=Value(0),output_field=IntegerField()),
+        ).order_by('-_search_pk_match','document_id','question_order','pk')
     return queryset.order_by('document_id','question_order','pk')
 
 
@@ -372,6 +406,7 @@ def question_list_response(request):
         # are selected deliberately until a proven safe .only list avoids future N+1.
         hydrated={q.pk:q for q in question_progress(Question.objects.filter(pk__in=ids),request.user).select_related('document','similarity_topic')} if ids else {}
         response=paginator.get_paginated_response(QuestionSummarySerializer([hydrated[pk] for pk in ids],many=True).data)
+        qid,_=parse_question_id_query(plan.raw)
         if hybrid and plan.groups and ids:
             from .excerpts import search_match
             projections=QuestionSearchDocument.objects.filter(pk__in=ids).only(
@@ -379,6 +414,22 @@ def question_list_response(request):
             for pk,result in zip(ids,response.data['results']):
                 if pk in projections:
                     result['search_match']=search_match(plan,projections[pk])
+                if qid and pk==qid:
+                    label=f'ID {pk}'
+                    match_info=result.get('search_match')
+                    if match_info:
+                        if 'id' not in match_info['fields']:
+                            match_info['fields']=['id',*match_info['fields']]
+                        if not match_info['excerpt']:
+                            match_info['excerpt']=label
+                            match_info['highlights']=[[0,len(label)]]
+                    else:
+                        result['search_match']={'fields':['id'],'kind':'literal','excerpt':label,'highlights':[[0,len(label)]],'coverage':'metadata'}
+        elif qid and ids:
+            for pk,result in zip(ids,response.data['results']):
+                if pk==qid:
+                    label=f'ID {pk}'
+                    result['search_match']={'fields':['id'],'kind':'literal','excerpt':label,'highlights':[[0,len(label)]],'coverage':'metadata'}
         response.data.update(page=paginator.page.number,page_size=paginator.page_size,
             total_pages=(count+paginator.page_size-1)//paginator.page_size)
         response.data['type_statistics']=stats

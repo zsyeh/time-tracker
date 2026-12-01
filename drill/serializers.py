@@ -64,7 +64,7 @@ class QuestionSummarySerializer(serializers.ModelSerializer):
     class Meta:
         model = Question
         fields = (
-            'uuid', 'document', 'question_order', 'source_label', 'display_label',
+            'id', 'uuid', 'document', 'question_order', 'source_label', 'display_label',
             'topic', 'is_past_exam', 'source_category', 'source_category_label',
             'record_kind', 'exam_year', 'exam_variant', 'attempt_count',
             'latest_result', 'state', 'can_undo',

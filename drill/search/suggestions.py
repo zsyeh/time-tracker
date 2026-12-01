@@ -2,9 +2,10 @@ from django.conf import settings
 from django.db.models import Q
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from drill.models import QuestionSearchLexeme
+from drill.models import Question, QuestionSearchLexeme
 from .normalize import aliases, compact, edit_distance, HAN
 import re
+from .query import parse_question_id_query
 from .service import get_plan, index_state, read_snapshot, typo_candidates
 
 
@@ -20,6 +21,19 @@ class QuestionSearchSuggestionsView(APIView):
         with read_snapshot():
             _,version,hybrid=index_state(workspace,request.query_params)
             results=[]
+            qid,_=parse_question_id_query(plan.raw)
+            if qid:
+                question=Question.objects.filter(pk=qid,document__workspace=workspace,is_practiceable=True).select_related('document').first()
+                if question:
+                    doc_title=question.document.display_title or question.document.title
+                    q_label=question.display_label or question.source_label or str(question.uuid)[:8]
+                    results.append({
+                        'kind':'question_id',
+                        'label':f'ID {question.pk} · {q_label} ({doc_title})',
+                        'query':f'id:{question.pk}',
+                        'filters':{'question_id':question.pk,'question_uuid':str(question.uuid),'document':question.document_id},
+                        'reason':'question_id',
+                    })
             if plan.raw and hybrid and getattr(settings,'DRILL_SEARCH_SUGGESTIONS',True):
                 lexemes=QuestionSearchLexeme.objects.filter(workspace=workspace,kind__in=('book','topic'),term__startswith=plan.normalized).order_by('-document_frequency','term','target_key')[:limit]
                 seen=set()
