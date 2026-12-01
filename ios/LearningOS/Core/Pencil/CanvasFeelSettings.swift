@@ -87,7 +87,7 @@ public struct CanvasFeelConfig: Codable, Equatable, Hashable {
     public var defaultStrokeStabilization: Double
 
     public init(
-        scrollDecelerationRate: Double = 0.992,
+        scrollDecelerationRate: Double = 0.990,
         scrollDirectionMode: CanvasScrollDirectionMode = .autoHorizontalOnZoom,
         verticalBounceEnabled: Bool = true,
         minimumZoomPercent: Double = 40.0,
@@ -122,7 +122,7 @@ public struct CanvasFeelConfig: Codable, Equatable, Hashable {
         switch kind {
         case .responsiveBalanced:
             return CanvasFeelConfig(
-                scrollDecelerationRate: 0.992,
+                scrollDecelerationRate: 0.990,
                 scrollDirectionMode: .autoHorizontalOnZoom,
                 verticalBounceEnabled: true,
                 minimumZoomPercent: 40.0,
@@ -292,8 +292,9 @@ public enum StrokeRefinementEngine {
         if stab > 0.02 {
             let iterations = stab < 0.35 ? 1 : (stab < 0.72 ? 2 : 3)
             let alpha = CGFloat(min(0.46, stab * 0.46))
-            // Keep sharp intentional corners (> ~55° turning angle) intact so math notation stays crisp.
-            let cornerCosThreshold: CGFloat = 0.57
+            // Keep sharp intentional macro corners (> ~60° turning angle over a 2-step window) intact
+            // so math notation (`7`, `√`, `Σ`, `∠`) stays crisp while high-frequency tremor is damped cleanly.
+            let cornerCosThreshold: CGFloat = 0.48
             for _ in 0..<iterations {
                 var next = locations
                 for i in 1..<(locations.count - 1) {
@@ -301,8 +302,10 @@ public enum StrokeRefinementEngine {
                     let curr = locations[i]
                     let nxt = locations[i + 1]
 
-                    let v1 = CGVector(dx: curr.x - prev.x, dy: curr.y - prev.y)
-                    let v2 = CGVector(dx: nxt.x - curr.x, dy: nxt.y - curr.y)
+                    let macroPrev = locations[max(0, i - 2)]
+                    let macroNext = locations[min(locations.count - 1, i + 2)]
+                    let v1 = CGVector(dx: curr.x - macroPrev.x, dy: curr.y - macroPrev.y)
+                    let v2 = CGVector(dx: macroNext.x - curr.x, dy: macroNext.y - curr.y)
                     let len1 = hypot(v1.dx, v1.dy)
                     let len2 = hypot(v2.dx, v2.dy)
                     if len1 > 0.25 && len2 > 0.25 {

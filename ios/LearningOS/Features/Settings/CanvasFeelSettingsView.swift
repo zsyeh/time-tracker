@@ -69,8 +69,8 @@ public struct CanvasFeelSettingsView: View {
                         step: 0.001
                     )
                     HStack(spacing: 8) {
-                        dampingChip(title: "紧致 0.990", value: 0.990)
-                        dampingChip(title: "均衡 0.992", value: 0.992)
+                        dampingChip(title: "强阻尼 0.985", value: 0.985)
+                        dampingChip(title: "均衡 0.990", value: 0.990)
                         dampingChip(title: "丝滑 0.998", value: 0.998)
                     }
                     Text("数值越小停得越快（GoodNotes 风格），0.998 为系统原生惯性。")

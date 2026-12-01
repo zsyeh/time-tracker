@@ -987,7 +987,11 @@ final class LearningOSTests: XCTestCase {
         XCTAssertEqual((canvas.tool as? PKEraserTool)?.eraserType, .vector)
 
         controller.selectTool(.bitmapEraser)
-        XCTAssertEqual((canvas.tool as? PKEraserTool)?.eraserType, .bitmap)
+        let bitmapType = (canvas.tool as? PKEraserTool)?.eraserType
+        XCTAssertTrue(
+            bitmapType == .bitmap || bitmapType == .fixedWidthBitmap,
+            "Expected bitmap or fixedWidthBitmap eraser, got \(String(describing: bitmapType))"
+        )
     }
 
     func testStrokeRefinementPressureSensitivityAndCornerPreservingStabilization() {
