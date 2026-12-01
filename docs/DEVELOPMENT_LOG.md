@@ -264,3 +264,13 @@
   - 默认切回「跟手均衡」预设（冷却 `0.14s`、默认关闭悬停拦截、最小捏合指距 `0pt`），恢复丝滑跟手缩放；支持自由切换「跟手均衡 / 自由顺滑 / 严防误触」及微调滑动阻尼、允许滑动方向、最小/最大缩放比例、落笔打断开关、抬笔冷却、滑动/捏合掌触半径阈值、最小捏合指距、Apple Pencil 悬停防误触及 `zOffset` 悬停高度阈值；
   - 每支画笔预设与设置页均支持调节「压力灵敏度（0%–100%）」与 2 步宏观保角「笔画稳定性（0%–100%）」，并向后兼容旧版已保存预设 JSON。
 - 验证与交付：GitHub Actions [46711725855](https://github.com/zsyeh/time-tracker/actions/runs/46711725855) 编译及 26/26 项 iOS 模拟器单元测试全绿（含新增 `testNonFullscreenOneXScrollAndAlternatingZoomZeroDrift`、`testLiveToolWidthAndEraserSyncWithoutSwiftUIUpdate`、`testStrokeRefinementPressureSensitivityAndCornerPreservingStabilization`、`testCanvasFeelSettingsPresetsAndLegacyPresetDecoding`）；`LearningOS-v1.0.22-unsigned.ipa`（4,280,032 bytes，版本 `1.0.22` / Build `23`，SHA-256 `9d20cb27f54c0931e2c73c456bf2a0beb692a284dede788150659a7b95a8d76c`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 均通过）。原 v1.0.21 IPA 保留供回滚。iPad 实机交互待安装验证。
+
+
+## 2026-12-02：iOS v1.0.23 修复换笔或调整粗细后第一笔写完消失
+
+- 功能提交：`8b17aa4`（分支 `feat/ios-native-app`，仅改 iOS 客户端与 CI 版本，保留 `ios/project.yml` 已有 `SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: YES` 配置，无后端或数据库变更）。
+- 根因与修复：
+  - `PenPresetEditorPopover` 关闭（点画布空白或点「完成」）后，约 300ms 退场动画结束触发 `.onDisappear`，重复调用 `onLiveUpdate` 与异步 `reactivateCanvasesAfterPopover()`，此时用户往往正在书写或刚落笔第一笔；
+  - `GoodNotesPKCanvasView.applyTool` 原逻辑先执行 `touchTracker.clearActivePencilTouches()` 再判断 `!touchTracker.isPencilTouching(...)`，导致 `isActivelyDrawing` 为真时必触发 `drawingGestureRecognizer.isEnabled = false/true` 并覆写 `tool`，直接取消正在提交的第一笔；
+  - 修复方案：`GoodNotesPKCanvasView` 新增 `isStrokeInProgress` 守护与 `toolsAreEquivalent` 语义去重，落笔/书写期间绝不覆写 `canvas.tool`、不清空活跃笔触、不重置 `drawingGestureRecognizer` 或调用 `endEditing`，若有新工具变更则延迟至 `handleStrokeDidEnd()` 落笔结束后再无缝切换；`StudyPencilToolbar` 改为在弹窗关闭瞬间同步重激活画布、`.onDisappear` 仅静默持久化，`PencilToolController.updatePreset` 仅在预设实际变化时推进 `toolRevision`，`syncToolPicker` 改为 `@MainActor` 同步执行，`panGestureRecognizer` 自愈与 `flushPendingDrawingSync` 均避开活跃笔触与静止笔尖。
+- 验证与交付：GitHub Actions [46750249849](https://github.com/zsyeh/time-tracker/actions/runs/46750249849) 一次编译及 27/27 项 iOS 模拟器单元测试全绿（含新增 `testMidStrokeToolChangeAndPopoverReactivationNeverCancelActiveStroke`）；`LearningOS-v1.0.23-unsigned.ipa`（4,282,094 bytes，版本 `1.0.23` / Build `24`，SHA-256 `6a656d3f0ee5345b5bece5f31fe29f1964800a214b94def03fdf6fe1a679dd8a`）与 `.sha256` 已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 均通过）。原 v1.0.22 IPA 保留供回滚。iPad 实机手写待安装验证。
