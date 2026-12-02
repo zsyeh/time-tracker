@@ -141,6 +141,7 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
 
     var onPencilTouchBegan: (() -> Void)?
     var onPinchContaminated: (() -> Void)?
+    var onAnyTouchBegan: (() -> Void)?
     var feelConfig: CanvasFeelConfig = .preset(.responsiveBalanced)
 
     private var activePencilTouches: [ObjectIdentifier: TrackedPencil] = [:]
@@ -268,6 +269,9 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                 }
             }
         }
+        if !touches.isEmpty {
+            onAnyTouchBegan?()
+        }
         if sawPencil {
             // Retroactively mark any resting palm that landed BEFORE Apple Pencil touched the glass!
             poisonExistingDirectTouchesAsPalm()
@@ -359,6 +363,7 @@ final class GoodNotesPKCanvasView: PKCanvasView {
 
     var onViewportSizeChanged: ((CGSize) -> Void)?
     var onTransformOrScrollTick: (() -> Void)?
+    var onAnyTouchBegan: (() -> Void)?
     var expectedCanonicalSize: CGSize = .zero
     private(set) var feelConfig: CanvasFeelConfig = CanvasFeelSettingsStore.shared.config
     private var lastReportedSize: CGSize = .zero
@@ -404,6 +409,9 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         touchTracker.onPinchContaminated = { [weak self] in
             self?.cancelActiveViewportGestures(cancelPan: false, cancelPinch: true)
         }
+        touchTracker.onAnyTouchBegan = { [weak self] in
+            self?.onAnyTouchBegan?()
+        }
         addGestureRecognizer(touchTracker)
 
         // Track Apple Pencil hover + zOffset height so optional hover palm guard respects user's height threshold.
@@ -439,16 +447,22 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         return state == .began || state == .changed
     }
 
-    /// True whenever a stroke is actively in progress (gesture active, pencil physically on glass,
-    /// or inside the brief bridge window immediately after `canvasViewDidBeginUsingTool`).
+    /// True ONLY when a genuine, live stroke is currently in progress.
+    /// Distinguishes an actively tracked stroke from a stuck `drawingGestureRecognizer`
+    /// so self-healing in `applyTool` / `reactivateDrawingAfterPopover` is always reachable.
     var isStrokeInProgress: Bool {
-        if isActivelyDrawing {
+        let now = CACurrentMediaTime()
+        if isUsingTool && (now - lastToolBeginTime) < 0.60 {
             return true
         }
-        if touchTracker.isPencilTouching(isDrawingGestureActive: false) {
+        let drawingActive = isActivelyDrawing
+        if touchTracker.isPencilTouching(isDrawingGestureActive: drawingActive, now: now) {
             return true
         }
-        if isUsingTool && (CACurrentMediaTime() - lastToolBeginTime) < 0.60 {
+        if allowFingerDrawingMode && drawingActive {
+            return true
+        }
+        if drawingActive && touchTracker.secondsSincePencilActivity(now: now) < 0.45 {
             return true
         }
         return false
@@ -587,12 +601,22 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         }
     }
 
+    private func selfHealStuckDrawingGestureIfNeeded(targetEnabled: Bool) {
+        if !allowFingerDrawingMode
+            && isActivelyDrawing
+            && !touchTracker.isPencilTouching(isDrawingGestureActive: false)
+            && touchTracker.secondsSincePencilActivity() > 0.45 {
+            drawingGestureRecognizer.isEnabled = false
+            drawingGestureRecognizer.isEnabled = targetEnabled
+        }
+    }
+
     func applyTool(_ newTool: PKTool) {
         isUserInteractionEnabled = true
         // CRITICAL: Never mutate `PKCanvasView.tool`, clear active pencil touches, or toggle
         // `drawingGestureRecognizer.isEnabled` while a stroke is actively in progress (for example,
-        // from a delayed popover dismissal or async SwiftUI sync). Doing so mid-stroke cancels the
-        // live stroke in PencilKit and makes the first stroke after a tool/width change vanish.
+        // from an async SwiftUI sync). Doing so mid-stroke cancels the live stroke in PencilKit
+        // and makes the first stroke after a tool/width change vanish.
         if isStrokeInProgress {
             if !Self.toolsAreEquivalent(tool, newTool) {
                 pendingToolToApply = newTool
@@ -600,20 +624,11 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             return
         }
         pendingToolToApply = nil
-        if !Self.toolsAreEquivalent(tool, newTool) {
-            tool = newTool
-        }
         // Only prune genuinely ended/stale touches — NEVER wipe live touches before checking them!
         touchTracker.pruneStaleTouches(isDrawingGestureActive: isActivelyDrawing)
-        // Only self-heal a genuinely stuck drawingGestureRecognizer when no pencil touch is present
-        // and sufficient time has elapsed since the last pencil activity.
-        if !allowFingerDrawingMode
-            && isActivelyDrawing
-            && !touchTracker.isPencilTouching(isDrawingGestureActive: false)
-            && touchTracker.secondsSincePencilActivity() > 0.60 {
-            let wasEnabled = drawingGestureRecognizer.isEnabled
-            drawingGestureRecognizer.isEnabled = false
-            drawingGestureRecognizer.isEnabled = wasEnabled
+        selfHealStuckDrawingGestureIfNeeded(targetEnabled: drawingGestureRecognizer.isEnabled)
+        if !Self.toolsAreEquivalent(tool, newTool) {
+            tool = newTool
         }
         enforceScrollAndGesturePolicy()
     }
@@ -644,7 +659,11 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         enforceScrollAndGesturePolicy()
     }
 
-    func reactivateDrawingAfterPopover(shouldEnableDrawing: Bool, tool: PKTool) {
+    func reactivateDrawingAfterPopover(
+        shouldEnableDrawing: Bool,
+        tool: PKTool,
+        isActiveSurface: Bool = true
+    ) {
         isUserInteractionEnabled = true
         // If the user already put Apple Pencil on the glass and started writing Stroke #1,
         // NEVER resign window editing, reset touchTracker, or toggle drawingGestureRecognizer!
@@ -657,11 +676,20 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             }
             return
         }
-        // Resign any lingering TextField/Scribble focus from the popover so Apple Pencil immediately draws.
-        window?.endEditing(true)
         touchTracker.pruneStaleTouches(isDrawingGestureActive: false)
+        selfHealStuckDrawingGestureIfNeeded(targetEnabled: shouldEnableDrawing)
         setDrawingEnabled(shouldEnableDrawing)
         applyTool(tool)
+        // Reclaim first responder cleanly for the active drawing surface without ever resigning
+        // ourselves if we are already first responder (resigns any TextField/Scribble focus automatically).
+        if shouldEnableDrawing && isActiveSurface && window != nil && !isHidden {
+            if !isFirstResponder {
+                window?.endEditing(true)
+                _ = becomeFirstResponder()
+            }
+        } else if !isFirstResponder {
+            window?.endEditing(true)
+        }
     }
 
     func setZoomLocked(_ locked: Bool) {
@@ -958,6 +986,9 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         canvas.onTransformOrScrollTick = { [weak coord] in
             coord?.syncBackgroundTransform(animated: false)
         }
+        canvas.onAnyTouchBegan = { [weak coord] in
+            coord?.dismissFloatingPanelIfOpen()
+        }
 
         coord.rebuildContentIfNeeded(
             images: images,
@@ -1193,8 +1224,18 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             lastToolRevision = parent.controller.toolRevision
             canvas.reactivateDrawingAfterPopover(
                 shouldEnableDrawing: shouldShowInk,
-                tool: parent.controller.currentPKTool(isDarkPaper: false)
+                tool: parent.controller.currentPKTool(isDarkPaper: false),
+                isActiveSurface: parent.isActiveSurface
             )
+        }
+
+        func dismissFloatingPanelIfOpen() {
+            let controller = parent.controller
+            Task { @MainActor in
+                if controller.activeFloatingPanel != nil {
+                    controller.dismissFloatingPanel(reactivateCanvas: false)
+                }
+            }
         }
 
         func rebuildContentIfNeeded(
@@ -1719,6 +1760,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             pendingDrawingSyncWorkItem?.cancel()
             pendingDrawingSyncWorkItem = nil
             (canvasView as? GoodNotesPKCanvasView)?.handleStrokeDidBegin()
+            dismissFloatingPanelIfOpen()
             Task { @MainActor in
                 if parent.controller.activeCanvasID != "overlay" {
                     parent.controller.activeCanvasID = "overlay"
@@ -1967,6 +2009,9 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         }
         canvas.onTransformOrScrollTick = { [weak coord] in
             coord?.syncBackgroundTransform(animated: false)
+        }
+        canvas.onAnyTouchBegan = { [weak coord] in
+            coord?.dismissFloatingPanelIfOpen()
         }
 
         if controller.showSystemToolPicker {
@@ -2327,10 +2372,20 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
         }
 
+        func dismissFloatingPanelIfOpen() {
+            let controller = parent.controller
+            Task { @MainActor in
+                if controller.activeFloatingPanel != nil {
+                    controller.dismissFloatingPanel(reactivateCanvas: false)
+                }
+            }
+        }
+
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
             pendingDrawingSyncWorkItem?.cancel()
             pendingDrawingSyncWorkItem = nil
             (canvasView as? GoodNotesPKCanvasView)?.handleStrokeDidBegin()
+            dismissFloatingPanelIfOpen()
             Task { @MainActor in
                 if parent.controller.activeCanvasID != "scratchpad" {
                     parent.controller.activeCanvasID = "scratchpad"
@@ -2446,15 +2501,18 @@ public struct MultiPageScratchpadView: View {
                 )
 
                 if showInlineToolbar {
-                    StudyPencilToolbar(
-                        controller: controller,
-                        canUndo: canvasRef?.undoManager?.canUndo ?? true,
-                        canRedo: canvasRef?.undoManager?.canRedo ?? true,
-                        onUndo: { canvasRef?.undoManager?.undo() },
-                        onRedo: { canvasRef?.undoManager?.redo() },
-                        onClear: { clearCurrentPage() },
-                        showPaperPicker: true
-                    )
+                    VStack(spacing: 0) {
+                        PencilFloatingPanelOverlay(controller: controller, bottomPadding: 8)
+                        StudyPencilToolbar(
+                            controller: controller,
+                            canUndo: canvasRef?.undoManager?.canUndo ?? true,
+                            canRedo: canvasRef?.undoManager?.canRedo ?? true,
+                            onUndo: { canvasRef?.undoManager?.undo() },
+                            onRedo: { canvasRef?.undoManager?.redo() },
+                            onClear: { clearCurrentPage() },
+                            showPaperPicker: true
+                        )
+                    }
                 }
             }
         }

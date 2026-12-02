@@ -302,6 +302,17 @@ public enum ActivePencilTool: Equatable, Hashable, Codable {
     }
 }
 
+/// Non-modal floating inspector panels anchored above `StudyPencilToolbar`.
+/// Using an in-view floating card instead of a modal UIKit `.popover` avoids
+/// `UIPopoverPresentationController` dimming overlays and responder-chain hijacking
+/// over `PKCanvasView`, so Apple Pencil can write immediately after picking pen width.
+public enum PencilFloatingPanel: Equatable, Hashable {
+    case editPreset(String)
+    case addPreset
+    case bitmapEraserSize
+    case exportOptions
+}
+
 // MARK: - Persistent Custom Pen Preset Store
 
 public enum PencilPresetStore {
@@ -437,6 +448,7 @@ public final class PencilToolController {
     public var activeCanvasID: String = "overlay"
     public var toolRevision: Int = 0
     public var toolSwitchFeedback: String? = nil
+    public var activeFloatingPanel: PencilFloatingPanel? = nil
 
     private let defaults: UserDefaults
     private var lastDoubleTapTimestamp: CFAbsoluteTime = 0
@@ -474,11 +486,31 @@ public final class PencilToolController {
         }
     }
 
-    /// Re-activates mounted canvases immediately when a tool/width popover closes so Apple Pencil drawing,
+    /// Re-activates mounted canvases immediately when a tool/width panel closes so Apple Pencil drawing,
     /// eraser switching, and finger scrolling resume cleanly without interrupting an in-flight stroke.
     public func reactivateCanvasesAfterPopover() {
         for listener in canvasReactivationListeners.values {
             listener()
+        }
+    }
+
+    public func toggleFloatingPanel(_ panel: PencilFloatingPanel) {
+        if activeFloatingPanel == panel {
+            dismissFloatingPanel(reactivateCanvas: true)
+        } else {
+            activeFloatingPanel = panel
+        }
+    }
+
+    public func openFloatingPanel(_ panel: PencilFloatingPanel) {
+        activeFloatingPanel = panel
+    }
+
+    public func dismissFloatingPanel(reactivateCanvas: Bool = true) {
+        guard activeFloatingPanel != nil else { return }
+        activeFloatingPanel = nil
+        if reactivateCanvas {
+            reactivateCanvasesAfterPopover()
         }
     }
 
@@ -552,6 +584,7 @@ public final class PencilToolController {
         case .lasso:
             break
         }
+        activeFloatingPanel = nil
         showSystemToolPicker = false
         activeTool = tool
         toolRevision += 1
@@ -701,6 +734,7 @@ public final class PencilToolController {
 
     /// Toggles the native iOS PKToolPicker cleanly without fighting custom tool revisions.
     public func toggleSystemToolPicker() {
+        activeFloatingPanel = nil
         showSystemToolPicker.toggle()
         if !showSystemToolPicker {
             toolRevision += 1
@@ -1174,10 +1208,6 @@ public struct StudyPencilToolbar: View {
     public var showPaperPicker: Bool = false
     public var showFullscreenPaperPicker: Bool = false
 
-    @State private var editingPresetId: String? = nil
-    @State private var showAddPresetPopover: Bool = false
-    @State private var showEraserSizePopover: Bool = false
-    @State private var showExportOptionsPopover: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
@@ -1214,11 +1244,12 @@ public struct StudyPencilToolbar: View {
                 // Saved customizable pen presets
                 ForEach(controller.presets) { preset in
                     let selected = controller.activeTool == .preset(preset.id) && !controller.showSystemToolPicker
+                    let isEditingThisPreset = controller.activeFloatingPanel == .editPreset(preset.id)
                     let selectedFg: Color = (preset.adaptsToDarkPaper && colorScheme == .dark) ? .black : .white
 
                     Button {
                         if selected {
-                            editingPresetId = preset.id
+                            controller.toggleFloatingPanel(.editPreset(preset.id))
                         } else {
                             controller.selectPreset(id: preset.id)
                         }
@@ -1236,111 +1267,36 @@ public struct StudyPencilToolbar: View {
                             selected ? AnyShapeStyle(preset.swatchColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: isEditingThisPreset ? 2 : 0)
+                        )
                     }
                     .buttonStyle(.plain)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.4).onEnded { _ in
                             controller.selectPreset(id: preset.id)
-                            editingPresetId = preset.id
+                            controller.openFloatingPanel(.editPreset(preset.id))
                         }
                     )
-                    .popover(isPresented: Binding(
-                        get: { editingPresetId == preset.id },
-                        set: { presented in
-                            if !presented && editingPresetId == preset.id {
-                                editingPresetId = nil
-                                controller.reactivateCanvasesAfterPopover()
-                            }
-                        }
-                    )) {
-                        PenPresetEditorPopover(
-                            preset: preset,
-                            canDelete: controller.presets.count > 1,
-                            onLiveUpdate: { updated, persist in
-                                controller.updatePreset(updated, persist: persist)
-                            },
-                            onPersist: {
-                                controller.persistPresets()
-                            },
-                            onDismissPopover: {
-                                editingPresetId = nil
-                                controller.reactivateCanvasesAfterPopover()
-                            },
-                            onSaveAsNew: { newPreset in
-                                controller.addPreset(newPreset)
-                                editingPresetId = nil
-                                controller.reactivateCanvasesAfterPopover()
-                            },
-                            onDelete: {
-                                controller.deletePreset(id: preset.id)
-                                editingPresetId = nil
-                                controller.reactivateCanvasesAfterPopover()
-                            },
-                            onResetDefaults: {
-                                controller.resetDefaultPresets()
-                                editingPresetId = nil
-                                controller.reactivateCanvasesAfterPopover()
-                            }
-                        )
-                    }
                     .help("\(preset.name)（\(preset.formattedWidth)pt · 再次点击调粗细与颜色）")
                 }
 
                 // Quick add new custom pen preset
+                let isAddingPreset = controller.activeFloatingPanel == .addPreset
                 Button {
-                    showAddPresetPopover = true
+                    controller.toggleFloatingPanel(.addPreset)
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isAddingPreset ? .white : .secondary)
                         .frame(width: 28, height: 34)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(
+                            isAddingPreset ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
                 }
                 .buttonStyle(.plain)
-                .popover(isPresented: Binding(
-                    get: { showAddPresetPopover },
-                    set: { presented in
-                        if !presented && showAddPresetPopover {
-                            showAddPresetPopover = false
-                            controller.reactivateCanvasesAfterPopover()
-                        } else {
-                            showAddPresetPopover = presented
-                        }
-                    }
-                )) {
-                    let seed = controller.activePreset ?? CustomPenPreset.defaultPresets[0]
-                    PenPresetEditorPopover(
-                        preset: CustomPenPreset(
-                            name: "自定义笔 \(controller.presets.count + 1)",
-                            inkKind: seed.inkKind,
-                            colorHex: seed.colorHex,
-                            width: seed.width,
-                            opacity: seed.opacity,
-                            adaptsToDarkPaper: false,
-                            pressureSensitivity: seed.pressureSensitivity,
-                            strokeStabilization: seed.strokeStabilization
-                        ),
-                        isCreatingNew: true,
-                        canDelete: false,
-                        onLiveUpdate: { _, _ in },
-                        onPersist: {},
-                        onDismissPopover: {
-                            showAddPresetPopover = false
-                            controller.reactivateCanvasesAfterPopover()
-                        },
-                        onSaveAsNew: { created in
-                            controller.addPreset(created)
-                            showAddPresetPopover = false
-                            controller.reactivateCanvasesAfterPopover()
-                        },
-                        onDelete: {},
-                        onResetDefaults: {
-                            controller.resetDefaultPresets()
-                            showAddPresetPopover = false
-                            controller.reactivateCanvasesAfterPopover()
-                        }
-                    )
-                }
                 .help("新增并保存笔刷预设")
 
                 Divider().frame(height: 20)
@@ -1357,9 +1313,10 @@ public struct StudyPencilToolbar: View {
 
                 // Bitmap Eraser (tap again to adjust size)
                 let bitmapSelected = controller.activeTool == .bitmapEraser && !controller.showSystemToolPicker
+                let isEditingEraser = controller.activeFloatingPanel == .bitmapEraserSize
                 Button {
                     if bitmapSelected {
-                        showEraserSizePopover = true
+                        controller.toggleFloatingPanel(.bitmapEraserSize)
                     } else {
                         controller.selectTool(.bitmapEraser)
                     }
@@ -1372,49 +1329,12 @@ public struct StudyPencilToolbar: View {
                             bitmapSelected ? AnyShapeStyle(Color.pink) : AnyShapeStyle(Color.primary.opacity(0.06)),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: isEditingEraser ? 2 : 0)
+                        )
                 }
                 .buttonStyle(.plain)
-                .popover(isPresented: $showEraserSizePopover) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("像素橡皮大小")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text("\(Int(controller.bitmapEraserWidth.rounded())) pt")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { controller.bitmapEraserWidth },
-                                set: { controller.setBitmapEraserWidth($0) }
-                            ),
-                            in: 6...48,
-                            step: 1
-                        )
-                        HStack(spacing: 8) {
-                            ForEach([8.0, 16.0, 26.0, 38.0], id: \.self) { stop in
-                                Button {
-                                    controller.setBitmapEraserWidth(stop)
-                                } label: {
-                                    Text("\(Int(stop))")
-                                        .font(.caption.monospacedDigit().weight(.medium))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            abs(controller.bitmapEraserWidth - stop) < 1.5
-                                                ? AnyShapeStyle(Color.pink.opacity(0.18))
-                                                : AnyShapeStyle(Color.primary.opacity(0.06)),
-                                            in: RoundedRectangle(cornerRadius: 8)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .frame(width: 240)
-                }
                 .help("像素橡皮（再次点击调节橡皮大小）")
 
                 // Lasso
@@ -1502,41 +1422,14 @@ public struct StudyPencilToolbar: View {
                         Divider().frame(height: 16)
 
                         Button {
-                            showExportOptionsPopover = true
+                            controller.toggleFloatingPanel(.exportOptions)
                         } label: {
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(controller.activeFloatingPanel == .exportOptions ? Color.accentColor : .secondary)
                                 .frame(width: 22, height: 34)
                         }
                         .buttonStyle(.plain)
-                        .popover(isPresented: $showExportOptionsPopover) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("手写草稿导出设置")
-                                    .font(.subheadline.weight(.bold))
-
-                                Picker("导出方式", selection: Binding(
-                                    get: { controller.draftExportDestination },
-                                    set: { controller.setDraftExportDestination($0) }
-                                )) {
-                                    Text("复制到剪贴板").tag(DraftExportDestination.clipboard)
-                                    Text("保存到图库").tag(DraftExportDestination.photoLibrary)
-                                }
-                                .pickerStyle(.segmented)
-
-                                Toggle("导出时包含原题图", isOn: Binding(
-                                    get: { controller.draftExportIncludeQuestion },
-                                    set: { controller.setDraftExportIncludeQuestion($0) }
-                                ))
-                                .font(.caption)
-
-                                Text("开启后将把原题与下方手写推导合并为高清图，直接粘贴给 AI 批改更准确；关闭则仅导出手写笔迹。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(14)
-                            .frame(width: 260)
-                        }
                         .help("切换：复制到剪贴板 / 保存到图库")
                     }
                     .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1617,6 +1510,194 @@ public struct StudyPencilToolbar: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+// MARK: - Non-Modal Floating Inspector Overlay (Zero UIPopoverPresentationController / Zero Dimming View)
+
+/// Renders pen thickness/color, preset creation, eraser size, and export settings as a lightweight
+/// in-view floating card directly above `StudyPencilToolbar`.
+///
+/// Because it is NOT a modal UIKit `.popover`:
+/// - There is zero `_UIPopoverDimmingView` blocking Apple Pencil touches on the canvas.
+/// - Opening/closing never hijacks `PKCanvasView` first-responder focus or runs a 300ms modal teardown.
+/// - After picking pen thickness, putting Apple Pencil directly on the paper immediately draws Stroke #1
+///   while passively dismissing the floating card.
+public struct PencilFloatingPanelOverlay: View {
+    @Bindable public var controller: PencilToolController
+    public var bottomPadding: CGFloat
+
+    public init(controller: PencilToolController, bottomPadding: CGFloat = 10) {
+        self.controller = controller
+        self.bottomPadding = bottomPadding
+    }
+
+    public var body: some View {
+        if let panel = controller.activeFloatingPanel {
+            panelContent(for: panel)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(.regularMaterial)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.16), radius: 18, x: 0, y: 6)
+                .padding(.horizontal, 12)
+                .padding(.bottom, bottomPadding)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+        }
+    }
+
+    @ViewBuilder
+    private func panelContent(for panel: PencilFloatingPanel) -> some View {
+        switch panel {
+        case .editPreset(let presetId):
+            if let preset = controller.presets.first(where: { $0.id == presetId }) {
+                PenPresetEditorPopover(
+                    preset: preset,
+                    canDelete: controller.presets.count > 1,
+                    onLiveUpdate: { updated, persist in
+                        controller.updatePreset(updated, persist: persist)
+                    },
+                    onPersist: {
+                        controller.persistPresets()
+                    },
+                    onDismissPopover: {
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    },
+                    onSaveAsNew: { newPreset in
+                        controller.addPreset(newPreset)
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    },
+                    onDelete: {
+                        controller.deletePreset(id: preset.id)
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    },
+                    onResetDefaults: {
+                        controller.resetDefaultPresets()
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    }
+                )
+                .id("edit-\(preset.id)")
+            }
+
+        case .addPreset:
+            let seed = controller.activePreset ?? CustomPenPreset.defaultPresets[0]
+            PenPresetEditorPopover(
+                preset: CustomPenPreset(
+                    name: "自定义笔 \(controller.presets.count + 1)",
+                    inkKind: seed.inkKind,
+                    colorHex: seed.colorHex,
+                    width: seed.width,
+                    opacity: seed.opacity,
+                    adaptsToDarkPaper: false,
+                    pressureSensitivity: seed.pressureSensitivity,
+                    strokeStabilization: seed.strokeStabilization
+                ),
+                isCreatingNew: true,
+                canDelete: false,
+                onLiveUpdate: { _, _ in },
+                onPersist: {},
+                onDismissPopover: {
+                    controller.dismissFloatingPanel(reactivateCanvas: true)
+                },
+                onSaveAsNew: { created in
+                    controller.addPreset(created)
+                    controller.dismissFloatingPanel(reactivateCanvas: true)
+                },
+                onDelete: {},
+                onResetDefaults: {
+                    controller.resetDefaultPresets()
+                    controller.dismissFloatingPanel(reactivateCanvas: true)
+                }
+            )
+            .id("add-preset")
+
+        case .bitmapEraserSize:
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("像素橡皮大小")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int(controller.bitmapEraserWidth.rounded())) pt")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Button("完成") {
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+                Slider(
+                    value: Binding(
+                        get: { controller.bitmapEraserWidth },
+                        set: { controller.setBitmapEraserWidth($0) }
+                    ),
+                    in: 6...48,
+                    step: 1
+                )
+                HStack(spacing: 8) {
+                    ForEach([8.0, 16.0, 26.0, 38.0], id: \.self) { stop in
+                        Button {
+                            controller.setBitmapEraserWidth(stop)
+                        } label: {
+                            Text("\(Int(stop))")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(
+                                    abs(controller.bitmapEraserWidth - stop) < 1.5
+                                        ? AnyShapeStyle(Color.pink.opacity(0.18))
+                                        : AnyShapeStyle(Color.primary.opacity(0.06)),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(width: 260)
+
+        case .exportOptions:
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("手写草稿导出设置")
+                        .font(.subheadline.weight(.bold))
+                    Spacer()
+                    Button("完成") {
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+
+                Picker("导出方式", selection: Binding(
+                    get: { controller.draftExportDestination },
+                    set: { controller.setDraftExportDestination($0) }
+                )) {
+                    Text("复制到剪贴板").tag(DraftExportDestination.clipboard)
+                    Text("保存到图库").tag(DraftExportDestination.photoLibrary)
+                }
+                .pickerStyle(.segmented)
+
+                Toggle("导出时包含原题图", isOn: Binding(
+                    get: { controller.draftExportIncludeQuestion },
+                    set: { controller.setDraftExportIncludeQuestion($0) }
+                ))
+                .font(.caption)
+
+                Text("开启后将把原题与下方手写推导合并为高清图，直接粘贴给 AI 批改更准确；关闭则仅导出手写笔迹。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(width: 280)
+        }
     }
 }
 
@@ -1936,8 +2017,8 @@ private struct PenPresetEditorPopover: View {
             }
             .padding(14)
         }
-        .frame(width: 292)
-        .frame(maxHeight: 560)
+        .frame(width: 296)
+        .frame(maxHeight: 480)
         .onDisappear {
             // Only persist final draft state without re-triggering canvas reactivation or tool
             // resets (~300ms after popover close, when the user is already writing their first stroke!).

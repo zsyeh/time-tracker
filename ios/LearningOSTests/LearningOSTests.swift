@@ -1299,4 +1299,106 @@ final class LearningOSTests: XCTestCase {
         XCTAssertEqual(groupDetail.nextUnmasteredQuestion, "q-2")
         XCTAssertEqual(groupDetail.items.map(\.questionId), [8859, 1476])
     }
+
+    @MainActor
+    func testFloatingPenWidthPanelImmediateWriteAndFirstResponderRecovery() throws {
+        let suiteName = "learningos.test.floating_pen_panel.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = PencilToolController(defaults: defaults)
+        let window: UIWindow = {
+            if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                let w = UIWindow(windowScene: scene)
+                w.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+                return w
+            }
+            return UIWindow(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        }()
+        let hostVC = UIViewController()
+        window.rootViewController = hostVC
+        let canvas = GoodNotesPKCanvasView(frame: window.bounds)
+        let inactiveCanvas = GoodNotesPKCanvasView(frame: window.bounds)
+        let textField = UITextField(frame: CGRect(x: 20, y: 20, width: 200, height: 32))
+        hostVC.view.addSubview(canvas)
+        hostVC.view.addSubview(inactiveCanvas)
+        hostVC.view.addSubview(textField)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
+        inactiveCanvas.applyTool(controller.currentPKTool(isDarkPaper: false))
+
+        var reactivateCount = 0
+        let syncToken = controller.addCanvasSyncListener { [weak canvas] in
+            canvas?.applyTool(controller.currentPKTool(isDarkPaper: false))
+        }
+        let reactivateToken = controller.addCanvasReactivationListener { [weak canvas, weak inactiveCanvas] in
+            reactivateCount += 1
+            canvas?.reactivateDrawingAfterPopover(
+                shouldEnableDrawing: true,
+                tool: controller.currentPKTool(isDarkPaper: false),
+                isActiveSurface: true
+            )
+            inactiveCanvas?.reactivateDrawingAfterPopover(
+                shouldEnableDrawing: true,
+                tool: controller.currentPKTool(isDarkPaper: false),
+                isActiveSurface: false
+            )
+        }
+        defer {
+            controller.removeCanvasSyncListener(syncToken)
+            controller.removeCanvasReactivationListener(reactivateToken)
+        }
+
+        // 1. Open floating panel for active preset, adjust width, and immediately start writing (passive dismiss)
+        let preset = try XCTUnwrap(controller.activePreset)
+        controller.toggleFloatingPanel(.editPreset(preset.id))
+        XCTAssertEqual(controller.activeFloatingPanel, .editPreset(preset.id))
+
+        var edited = preset
+        edited.width = 3.8
+        controller.updatePreset(edited, persist: true)
+        XCTAssertEqual((canvas.tool as? PKInkingTool)?.width ?? 0, 3.8, accuracy: 0.05)
+
+        // Starting a stroke passively dismisses the floating panel WITHOUT triggering reactivation
+        canvas.handleStrokeDidBegin()
+        controller.dismissFloatingPanel(reactivateCanvas: false)
+        XCTAssertNil(controller.activeFloatingPanel)
+        XCTAssertEqual(reactivateCount, 0)
+        XCTAssertTrue(canvas.isStrokeInProgress)
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        canvas.handleStrokeDidEnd()
+        XCTAssertFalse(canvas.isStrokeInProgress)
+
+        // 2. Explicit close ("完成") resigns TextField focus and hands first responder to active canvas only
+        controller.openFloatingPanel(.editPreset(preset.id))
+        _ = textField.becomeFirstResponder()
+        XCTAssertTrue(textField.isFirstResponder)
+
+        edited.width = 6.0
+        controller.updatePreset(edited, persist: true)
+        controller.dismissFloatingPanel(reactivateCanvas: true)
+        XCTAssertNil(controller.activeFloatingPanel)
+        XCTAssertEqual(reactivateCount, 1)
+        XCTAssertFalse(textField.isFirstResponder)
+        XCTAssertTrue(canvas.isFirstResponder, "Active canvas must reclaim first responder after closing pen panel")
+        XCTAssertFalse(inactiveCanvas.isFirstResponder, "Inactive background canvas must not steal first responder")
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertEqual((canvas.tool as? PKInkingTool)?.width ?? 0, 6.0, accuracy: 0.05)
+
+        // 3. Switching to another tool or toggling system tool picker automatically closes any open panel
+        controller.openFloatingPanel(.bitmapEraserSize)
+        XCTAssertEqual(controller.activeFloatingPanel, .bitmapEraserSize)
+        controller.selectTool(.vectorEraser)
+        XCTAssertNil(controller.activeFloatingPanel)
+
+        controller.openFloatingPanel(.addPreset)
+        XCTAssertEqual(controller.activeFloatingPanel, .addPreset)
+        controller.toggleSystemToolPicker()
+        XCTAssertNil(controller.activeFloatingPanel)
+    }
 }

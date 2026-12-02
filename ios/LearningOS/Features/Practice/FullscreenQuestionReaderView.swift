@@ -285,6 +285,7 @@ public struct FullscreenQuestionReaderView: View {
                             if isEnabled(.answer) {
                                 Button {
                                     flushLiveDrawingIfNeeded()
+                                    pencilController.dismissFloatingPanel(reactivateCanvas: false)
                                     showAnswer.toggle()
                                 } label: {
                                     Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
@@ -490,6 +491,10 @@ public struct FullscreenQuestionReaderView: View {
                         showPaperPicker: true
                     )
                 }
+            }
+
+            if !showAnswer {
+                PencilFloatingPanelOverlay(controller: pencilController, bottomPadding: 54)
             }
 
             // In-fullscreen toast overlay so actions & Apple Pencil double-tap give instant feedback

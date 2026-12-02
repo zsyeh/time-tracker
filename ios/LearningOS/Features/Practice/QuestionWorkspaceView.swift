@@ -295,6 +295,7 @@ public struct QuestionWorkspaceView: View {
                     .keyboardShortcut("q", modifiers: [])
 
                     Button {
+                        pencilController.dismissFloatingPanel(reactivateCanvas: false)
                         showFullscreen = true
                     } label: {
                         Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -779,9 +780,15 @@ public struct QuestionWorkspaceView: View {
     @ViewBuilder
     private var mainCanvasSplit: some View {
         VStack(spacing: 0) {
-            questionScrollCanvas
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
+            ZStack(alignment: .bottom) {
+                questionScrollCanvas
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+
+                if hSizeClass == .regular || showCompactPencilBar {
+                    PencilFloatingPanelOverlay(controller: pencilController, bottomPadding: 10)
+                }
+            }
 
             // Flush-bottom docked GoodNotes-style pen bar (zero dead gap at bottom!)
             VStack(spacing: 0) {
