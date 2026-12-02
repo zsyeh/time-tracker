@@ -60,7 +60,19 @@ public struct PracticeListView: View {
     @State private var isLoading: Bool = false
     @State private var showFilters: Bool = false
     @State private var showPreview: Bool = false
-    @State private var directQuestionUUID: String? = nil
+    @State private var directQuestionUUID: String?
+    @State private var draftPresence = DraftPresenceStore.shared
+    @State private var onlyWithDraft: Bool = false
+
+    private var practiceDraftScope: String {
+        "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+    }
+
+    private var displayedQuestions: [QuestionSummary] {
+        guard onlyWithDraft else { return questions }
+        let set = draftPresence.draftUUIDs(for: practiceDraftScope)
+        return questions.filter { set.contains($0.uuid) }
+    }
     @State private var errorMessage: String?
 
     public init(
@@ -130,6 +142,13 @@ public struct PracticeListView: View {
                         quickFilterChip("待复习", active: filters.status == "review") { filters.status = "review" }
                         quickFilterChip("已掌握", active: filters.status == "mastered") { filters.status = "mastered" }
                         quickFilterChip("收藏", active: filters.onlyFavorite) { filters.onlyFavorite.toggle() }
+                        let draftCount = draftPresence.draftUUIDs(for: practiceDraftScope).count
+                        if draftCount > 0 {
+                            quickFilterChip("有草稿 \(draftCount)", active: onlyWithDraft) {
+                                Haptics.selection()
+                                onlyWithDraft.toggle()
+                            }
+                        }
                     }
                     .padding(.vertical, 2)
                 }
@@ -198,25 +217,28 @@ public struct PracticeListView: View {
                 }
             }
 
-            Section("共 \(totalCount) 题（按需打开缓存）") {
-                if questions.isEmpty && isLoading {
+            Section("共 \(onlyWithDraft ? displayedQuestions.count : totalCount) 题（按需打开缓存）") {
+                if displayedQuestions.isEmpty && isLoading {
                     ProgressView("正在加载题单…").frame(maxWidth: .infinity)
-                } else if questions.isEmpty {
+                } else if displayedQuestions.isEmpty {
                     ContentUnavailableView("无匹配题目", systemImage: "doc.text.magnifyingglass", description: Text("尝试调整筛选条件或下拉刷新"))
                 } else {
-                    ForEach(questions) { q in
+                    let orderedUUIDs: [String]? = onlyWithDraft ? displayedQuestions.map(\.uuid) : nil
+                    ForEach(displayedQuestions) { q in
                         NavigationLink {
                             QuestionWorkspaceView(
                                 workspace: workspace,
                                 questionUUID: q.uuid,
                                 sessionStore: sessionStore,
-                                navigationContextParams: questionNavigationContext
+                                navigationContextParams: questionNavigationContext,
+                                orderedQuestionUUIDs: orderedUUIDs,
+                                orderedCollectionLabel: onlyWithDraft ? "含草稿" : nil
                             )
                         } label: {
                             questionRow(q)
                         }
                     }
-                    if hasMore {
+                    if hasMore && !onlyWithDraft {
                         Button("加载下一页") {
                             Task { await loadQuestions(reset: false) }
                         }
@@ -258,8 +280,10 @@ public struct PracticeListView: View {
         }
         .refreshable { await loadQuestions(reset: true) }
         .task(id: workspace) {
+            async let draftsTask: Void = draftPresence.refresh(scope: practiceDraftScope)
             await loadCatalog()
             await loadQuestions(reset: true)
+            _ = await draftsTask
         }
         .sheet(isPresented: $showFilters) {
             PracticeFilterSheet(filters: $filters, catalog: catalog, workspace: workspace) {
@@ -289,10 +313,12 @@ public struct PracticeListView: View {
                 .foregroundStyle(active ? .white : .primary)
         }
         .buttonStyle(.plain)
+        .ipadHover()
     }
 
     private func questionRow(_ q: QuestionSummary) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let hasDraft = draftPresence.hasDraft(for: q.uuid, scope: practiceDraftScope)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 6) {
                 Text(q.titleText)
                     .font(.headline)
@@ -304,6 +330,12 @@ public struct PracticeListView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                }
+                if hasDraft {
+                    Image(systemName: "pencil.tip.crop.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .help("本题已有手写草稿")
                 }
                 if q.isFavorite == true {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)

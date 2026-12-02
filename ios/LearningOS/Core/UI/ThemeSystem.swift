@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Shanghai Calendar & Formatters
 
@@ -239,5 +240,86 @@ public struct OfflineStatusBanner: View {
             .padding(.vertical, 8)
             .background(.ultraThinMaterial)
         }
+    }
+}
+
+// MARK: - Haptic Feedback Engine
+
+@MainActor
+public enum Haptics {
+    private static let lightGenerator: UIImpactFeedbackGenerator = {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.prepare()
+        return gen
+    }()
+
+    private static let mediumGenerator: UIImpactFeedbackGenerator = {
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.prepare()
+        return gen
+    }()
+
+    private static let selectionGenerator: UISelectionFeedbackGenerator = {
+        let gen = UISelectionFeedbackGenerator()
+        gen.prepare()
+        return gen
+    }()
+
+    private static let notificationGenerator: UINotificationFeedbackGenerator = {
+        let gen = UINotificationFeedbackGenerator()
+        gen.prepare()
+        return gen
+    }()
+
+    public static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: "ux.haptics_enabled") as? Bool ?? true
+    }
+
+    public static func light() {
+        guard isEnabled else { return }
+        lightGenerator.impactOccurred()
+        lightGenerator.prepare()
+    }
+
+    public static func medium() {
+        guard isEnabled else { return }
+        mediumGenerator.impactOccurred()
+        mediumGenerator.prepare()
+    }
+
+    public static func selection() {
+        guard isEnabled else { return }
+        selectionGenerator.selectionChanged()
+        selectionGenerator.prepare()
+    }
+
+    public static func success() {
+        guard isEnabled else { return }
+        notificationGenerator.notificationOccurred(.success)
+        notificationGenerator.prepare()
+    }
+
+    public static func warning() {
+        guard isEnabled else { return }
+        notificationGenerator.notificationOccurred(.warning)
+        notificationGenerator.prepare()
+    }
+
+    public static func error() {
+        guard isEnabled else { return }
+        notificationGenerator.notificationOccurred(.error)
+        notificationGenerator.prepare()
+    }
+}
+
+// MARK: - iPadOS Pointer Hover Extensions
+
+public extension View {
+    func ipadHover(_ effect: HoverEffect = .highlight) -> some View {
+        self.hoverEffect(effect)
+    }
+
+    func ipadLiftHover() -> some View {
+        self.hoverEffect(.lift)
     }
 }

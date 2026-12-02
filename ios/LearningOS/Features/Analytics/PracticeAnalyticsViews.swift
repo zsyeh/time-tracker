@@ -8,6 +8,7 @@ public struct PracticeProgressTrendsView: View {
     public let workspace: LearningWorkspace
     @State private var trends: PracticeTrendsResponse?
     @State private var rangeDays: Int = 30
+    @State private var selectedDateLabel: String? = nil
     @State private var isLoading: Bool = false
 
     public init(workspace: LearningWorkspace) {
@@ -30,8 +31,14 @@ public struct PracticeProgressTrendsView: View {
 
                 if let t = trends {
                     if let goal = t.goal {
+                        let masteredCount = max(0, goal.covered - goal.review)
+                        let segments: [MasteryBarSegment] = [
+                            MasteryBarSegment(id: "mastered", label: "已掌握", count: masteredCount, color: Color(red: 0.20, green: 0.66, blue: 0.38)),
+                            MasteryBarSegment(id: "review", label: "待复习", count: goal.review, color: Color(red: 0.85, green: 0.56, blue: 0.04)),
+                            MasteryBarSegment(id: "remaining", label: "未做", count: goal.remaining, color: Color.secondary.opacity(0.32)),
+                        ]
                         AdaptiveGlassCard {
-                            VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 12) {
                                 HStack {
                                     Text(t.projectLabel ?? (workspace == .ei ? "892 刷题目标" : "数学严选目标"))
                                         .font(.headline)
@@ -39,7 +46,13 @@ public struct PracticeProgressTrendsView: View {
                                     Text("\(goal.covered) / \(goal.total) 题")
                                         .font(.subheadline.monospacedDigit().bold())
                                 }
-                                ProgressView(value: min(1.0, goal.coveragePercent / 100.0))
+                                MasteryDonutView(
+                                    segments: segments,
+                                    centerTitle: String(format: "%.0f%%", goal.coveragePercent),
+                                    centerSubtitle: "覆盖率",
+                                    diameter: 108,
+                                    showLegend: true
+                                )
                                 HStack(spacing: 14) {
                                     miniMetric("覆盖率", String(format: "%.1f%%", goal.coveragePercent))
                                     miniMetric("掌握率", String(format: "%.1f%%", goal.masteryPercent))
@@ -57,27 +70,54 @@ public struct PracticeProgressTrendsView: View {
 
                     AdaptiveGlassCard {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("每日刷题趋势（目标 \(t.dailyTarget) 题/天）").font(.headline)
+                            HStack {
+                                Text("每日刷题趋势（目标 \(t.dailyTarget) 题/天）").font(.headline)
+                                Spacer()
+                                if let sel = selectedDateLabel,
+                                   let pt = t.points.first(where: { String($0.date.suffix(5)) == sel }) {
+                                    HStack(spacing: 6) {
+                                        Text(pt.date).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                        Text("\(pt.value) 题")
+                                            .font(.caption.bold().monospacedDigit())
+                                            .foregroundStyle(pt.value >= t.dailyTarget ? .green : Color.accentColor)
+                                        if let ma = pt.ma7 {
+                                            Text(String(format: "MA7 %.1f", ma))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.10), in: Capsule())
+                                }
+                            }
                             Chart {
                                 ForEach(t.points) { pt in
+                                    let lbl = String(pt.date.suffix(5))
                                     BarMark(
-                                        x: .value("日期", String(pt.date.suffix(5))),
+                                        x: .value("日期", lbl),
                                         y: .value("题数", pt.value)
                                     )
-                                    .foregroundStyle(pt.value >= t.dailyTarget ? Color.green : Color.accentColor.opacity(0.65))
+                                    .foregroundStyle(
+                                        selectedDateLabel == lbl
+                                            ? Color.indigo
+                                            : (pt.value >= t.dailyTarget ? Color.green : Color.accentColor.opacity(0.65))
+                                    )
                                     .cornerRadius(3)
                                     if let ma = pt.ma7 {
                                         LineMark(
-                                            x: .value("日期", String(pt.date.suffix(5))),
+                                            x: .value("日期", lbl),
                                             y: .value("7日均线", ma)
                                         )
                                         .foregroundStyle(.orange)
+                                        .interpolationMethod(.catmullRom)
                                     }
                                 }
                                 RuleMark(y: .value("日目标", t.dailyTarget))
                                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                                     .foregroundStyle(.red)
                             }
+                            .chartXSelection(value: $selectedDateLabel)
                             .frame(height: 220)
                         }
                     }
@@ -163,8 +203,13 @@ public struct DrillHeatmapView: View {
     @State private var selectedCellNav: HeatmapCellDestination?
     @State private var selectedTopicNav: HeatmapTopicDestination?
     @State private var nextUnattemptedTarget: HeatmapCellDestination?
-    @State private var containerWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var containerWidth: CGFloat = 820
+    @State private var draftPresence = DraftPresenceStore.shared
     @State private var loadTask: Task<Void, Never>?
+
+    private var heatmapDraftScope: String {
+        "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+    }
 
     public init(workspace: LearningWorkspace, collection: String = "", sessionStore: AppSessionStore) {
         self.workspace = workspace
@@ -358,10 +403,14 @@ public struct DrillHeatmapView: View {
                         if hasOverdueCells {
                             highlightChip("逾期", key: "overdue")
                         }
+                        if !draftPresence.draftUUIDs(for: heatmapDraftScope).isEmpty {
+                            highlightChip("含草稿", key: "has_draft")
+                        }
                     }
                 }
 
                 if let hm = heatmap {
+                    let draftSet = draftPresence.draftUUIDs(for: heatmapDraftScope)
                     if let st = hm.statistics {
                         heatmapStatsBanner(st, totalOverride: hm.questionCount)
                     }
@@ -377,9 +426,11 @@ public struct DrillHeatmapView: View {
                         ForEach(hm.groups) { group in
                             HeatmapGroupSectionCard(
                                 group: group,
+                                workspace: workspace,
                                 availableWidth: gridWidth,
                                 highlightState: highlightState,
                                 showFormatColors: showFormatColors,
+                                draftUUIDs: draftSet,
                                 selectedPreview: selectedPreview?.documentId == group.documentId ? selectedPreview : nil,
                                 onTapCell: { cell in
                                     handleTapCell(cell, in: group)
@@ -413,6 +464,9 @@ public struct DrillHeatmapView: View {
             if newWidth > 100, abs(newWidth - containerWidth) > 2 {
                 containerWidth = newWidth
             }
+        }
+        .task(id: heatmapDraftScope) {
+            await draftPresence.refresh(scope: heatmapDraftScope)
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(collection == "selected" ? "数学严选热图" : (collection == "core_selected" ? "892 核心严选热图" : "知识热图"))
@@ -513,11 +567,30 @@ public struct DrillHeatmapView: View {
         let mastered = st.resolvedMastered
         let review = st.resolvedReview
         let unattempted = st.unattempted ?? max(0, total - attempted)
-        return HStack(spacing: 8) {
-            countTile("已做", "\(attempted)/\(total)", "\(Int(Double(attempted) * 100 / Double(total)))%", .blue)
-            countTile("已掌握", "\(mastered)/\(total)", "\(Int(Double(mastered) * 100 / Double(total)))%", Color(red: 0.20, green: 0.66, blue: 0.38))
-            countTile("未做", "\(unattempted)/\(total)", "\(Int(Double(unattempted) * 100 / Double(total)))%", .secondary)
-            countTile("待复习", "\(review)/\(total)", "\(Int(Double(review) * 100 / Double(total)))%", Color(red: 0.85, green: 0.56, blue: 0.04))
+        let segments: [MasteryBarSegment] = [
+            MasteryBarSegment(id: "mastered", label: "已掌握", count: mastered, color: Color(red: 0.20, green: 0.66, blue: 0.38)),
+            MasteryBarSegment(id: "review", label: "待复习", count: review, color: Color(red: 0.85, green: 0.56, blue: 0.04)),
+            MasteryBarSegment(id: "unattempted", label: "未做", count: unattempted, color: Color.secondary.opacity(0.32)),
+        ]
+        return VStack(spacing: 10) {
+            HStack(spacing: 14) {
+                MasteryDonutView(
+                    segments: segments,
+                    centerTitle: "\(Int(Double(mastered) * 100 / Double(total)))%",
+                    centerSubtitle: "掌握",
+                    diameter: 76,
+                    showLegend: false
+                )
+                .frame(width: 78)
+
+                HStack(spacing: 8) {
+                    countTile("已做", "\(attempted)/\(total)", "\(Int(Double(attempted) * 100 / Double(total)))%", .blue)
+                    countTile("已掌握", "\(mastered)/\(total)", "\(Int(Double(mastered) * 100 / Double(total)))%", Color(red: 0.20, green: 0.66, blue: 0.38))
+                    countTile("未做", "\(unattempted)/\(total)", "\(Int(Double(unattempted) * 100 / Double(total)))%", .secondary)
+                    countTile("待复习", "\(review)/\(total)", "\(Int(Double(review) * 100 / Double(total)))%", Color(red: 0.85, green: 0.56, blue: 0.04))
+                }
+            }
+            StackedMasteryBar(segments: segments, height: 7, showLegend: false)
         }
         .padding(12)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -598,9 +671,11 @@ public struct DrillHeatmapView: View {
 /// - O(1) coordinate hit-testing on tap + Web-exact inline question preview card
 private struct HeatmapGroupSectionCard: View {
     let group: HeatmapGroup
+    let workspace: LearningWorkspace
     let availableWidth: CGFloat
     let highlightState: String
     let showFormatColors: Bool
+    let draftUUIDs: Set<String>
     let selectedPreview: HeatmapSelectedPreview?
     let onTapCell: (HeatmapQuestionCell) -> Void
     let onOpenQuestion: (String) -> Void
@@ -633,6 +708,7 @@ private struct HeatmapGroupSectionCard: View {
                     availableWidth: availableWidth,
                     highlightState: highlightState,
                     showFormatColors: showFormatColors,
+                    draftUUIDs: draftUUIDs,
                     selectedUUID: selectedPreview?.cell.uuid,
                     onTapCell: onTapCell
                 )
@@ -679,63 +755,103 @@ private struct HeatmapGroupSectionCard: View {
             default: return nil
             }
         }()
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(cell.label ?? (cell.order.map { "第 \($0) 题" } ?? "题目"))
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    if let typeText {
-                        Text(typeText)
+        let hasDraft = draftUUIDs.contains(cell.uuid)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(cell.label ?? (cell.order.map { "第 \($0) 题" } ?? "题目"))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if hasDraft {
+                            Label("含草稿", systemImage: "pencil.tip.crop.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        if let typeText {
+                            Text(typeText)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(stateText)
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(.secondary)
                     }
-                    Text(stateText)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    let subtitle = [cell.coreTopic ?? cell.topic, cell.year.map { "\($0)\(cell.variant.map { " \($0)" } ?? "")" }, cell.attemptCount.map { "\($0) 次作答" }]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · ")
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                let subtitle = [cell.coreTopic ?? cell.topic, cell.year.map { "\($0)\(cell.variant.map { " \($0)" } ?? "")" }, cell.attemptCount.map { "\($0) 次作答" }]
-                    .compactMap { $0 }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " · ")
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("关闭", action: onDismissPreview)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button {
+                    onOpenQuestion(cell.uuid)
+                } label: {
+                    Text("打开题目 →")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .ipadHover()
             }
-            Spacer(minLength: 4)
-            Button("关闭", action: onDismissPreview)
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            Button {
-                onOpenQuestion(cell.uuid)
-            } label: {
-                Text("打开题目 →")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .buttonStyle(.plain)
+
+            HeatmapCachedQuestionThumbnail(workspace: workspace, questionUUID: cell.uuid)
         }
         .padding(10)
         .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
-/// Pure GPU-rendered textless heatmap grid (`1 SwiftUI Canvas` per book, O(1) tap hit-testing).
+private struct HeatmapCachedQuestionThumbnail: View {
+    let workspace: LearningWorkspace
+    let questionUUID: String
+    @State private var previewImage: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let img = previewImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 140, alignment: .leading)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6))
+            }
+        }
+        .task(id: questionUUID) {
+            previewImage = nil
+            let scope = "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
+            guard let detail = await SQLiteStore.shared.loadOpenedQuestion(scope: scope, uuid: questionUUID),
+                  let firstAsset = detail.questionAssets?.first,
+                  let uiImg = await MediaDiskCache.shared.cachedImage(assetID: firstAsset.id, workspace: workspace) else { return }
+            previewImage = uiImg
+        }
+    }
+}
+
+/// Pure GPU-rendered textless heatmap grid (`1 SwiftUI Canvas` per book, O(1) tap hit-testing + draft corner dots).
 private struct HeatmapCanvasMatrix: View {
     let cells: [HeatmapQuestionCell]
     let availableWidth: CGFloat
     let highlightState: String
     let showFormatColors: Bool
+    let draftUUIDs: Set<String>
     let selectedUUID: String?
     let onTapCell: (HeatmapQuestionCell) -> Void
 
@@ -815,6 +931,12 @@ private struct HeatmapCanvasMatrix: View {
                     ctx.fill(Path(roundedRect: stripeRect, cornerRadius: 1.5), with: .color(stripeColor.opacity(alpha)))
                 }
 
+                // Draw crisp 4.5pt orange corner indicator dot for questions that hold handwritten drafts
+                if draftUUIDs.contains(cell.uuid) {
+                    let dotRect = CGRect(x: rect.maxX - 6.0, y: rect.minY + 1.5, width: 4.5, height: 4.5)
+                    ctx.fill(Path(ellipseIn: dotRect), with: .color(Color.orange.opacity(alpha)))
+                }
+
                 if isSelected {
                     let outline = Path(roundedRect: rect.insetBy(dx: 0.75, dy: 0.75), cornerRadius: 4)
                     ctx.stroke(outline, with: .color(Color.accentColor), lineWidth: 2.2)
@@ -833,6 +955,7 @@ private struct HeatmapCanvasMatrix: View {
             guard localX <= cellSize + 2, localY <= cellSize + 2 else { return }
             let idx = row * cols + col
             guard idx >= 0, idx < cells.count else { return }
+            Haptics.selection()
             onTapCell(cells[idx])
         }
     }
@@ -843,6 +966,7 @@ private struct HeatmapCanvasMatrix: View {
         case "review": return cell.state == "review" && cell.reviewOverdue != true
         case "mastered": return cell.state == "mastered" || cell.state == "correct" || cell.state == "done"
         case "overdue": return cell.reviewOverdue == true
+        case "has_draft": return draftUUIDs.contains(cell.uuid)
         default: return true
         }
     }
@@ -908,13 +1032,7 @@ public struct DrillActivityView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 14), spacing: 3) {
-                    ForEach(block.days) { d in
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(d.level == 0 ? Color.primary.opacity(0.07) : Color.green.opacity(min(1.0, 0.2 + Double(d.level) * 0.1)))
-                            .frame(height: 15)
-                    }
-                }
+                GPUActivityCalendarView(activityDays: block.days, accentColor: .green)
             }
         }
     }
@@ -929,6 +1047,7 @@ public struct DiagnosticsDashboardView: View {
     @State private var rawJSON: JSONValue?
     @State private var dueQuestions: [QuestionSummary] = []
     @State private var days: Int = 30
+    @State private var selectedErrorCode: String? = nil
 
     public init(workspace: LearningWorkspace, sessionStore: AppSessionStore) {
         self.workspace = workspace
@@ -949,9 +1068,26 @@ public struct DiagnosticsDashboardView: View {
 
                 if let obj = rawJSON?.objectValue {
                     if let metrics = obj["metrics"]?.objectValue {
+                        let normRate: (String) -> Double = { key in
+                            let raw = metrics[key]?.doubleValue ?? 0
+                            return raw > 1.0 ? raw / 100.0 : raw
+                        }
+                        let firstAcc = normRate("first_independent_accuracy")
+                        let secondAcc = normRate("second_independent_accuracy")
+                        let methodStartPass = max(0, 1.0 - normRate("method_start_failure_rate"))
+                        let execStable = max(0, 1.0 - normRate("error_recurrence_rate"))
+
                         AdaptiveGlassCard {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("解题能力指标").font(.headline)
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text("K / M / E 三维能力仪与核心指标").font(.headline)
+                                KMERingsView(
+                                    knowledge: max(firstAcc, secondAcc),
+                                    method: methodStartPass,
+                                    execution: execStable,
+                                    size: 102,
+                                    showLabels: true
+                                )
+                                Divider()
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 130))], spacing: 10) {
                                     kpi("首轮独立率", pct(metrics["first_independent_accuracy"]))
                                     kpi("二刷独立率", pct(metrics["second_independent_accuracy"]))
@@ -964,19 +1100,34 @@ public struct DiagnosticsDashboardView: View {
                     }
 
                     if let errors = obj["error_distribution"]?.arrayValue, !errors.isEmpty {
+                        let paretoItems: [ErrorParetoItem] = errors.compactMap { item in
+                            guard let o = item.objectValue,
+                                  let code = o["code"]?.stringValue else { return nil }
+                            return ErrorParetoItem(
+                                code: code,
+                                label: o["label"]?.stringValue ?? code,
+                                count: o["count"]?.intValue ?? 0
+                            )
+                        }
                         AdaptiveGlassCard {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("错误码分布").font(.headline)
-                                ForEach(Array(errors.enumerated()), id: \.offset) { _, item in
-                                    let o = item.objectValue
-                                    HStack {
-                                        Text("\(o?["code"]?.stringValue ?? "") · \(o?["label"]?.stringValue ?? "")")
-                                            .font(.subheadline)
-                                        Spacer()
-                                        Text("\(o?["count"]?.intValue ?? 0)")
-                                            .font(.subheadline.bold().monospacedDigit())
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("错因分布帕累托图").font(.headline)
+                                    Spacer()
+                                    if let sel = selectedErrorCode {
+                                        Button("清除筛选 (\(sel))") {
+                                            selectedErrorCode = nil
+                                        }
+                                        .font(.caption2.weight(.semibold))
                                     }
                                 }
+                                ErrorParetoChart(
+                                    items: paretoItems,
+                                    selectedCode: selectedErrorCode,
+                                    onSelectCode: { code in
+                                        selectedErrorCode = (selectedErrorCode == code) ? nil : code
+                                    }
+                                )
                             }
                         }
                     }

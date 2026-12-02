@@ -207,12 +207,12 @@ public struct CustomPenPreset: Codable, Identifiable, Equatable, Hashable {
     }
 
     public func makePKTool(isDarkPaper: Bool = false) -> PKTool {
-        let baseColor: UIColor
-        if adaptsToDarkPaper && isDarkPaper {
-            baseColor = .white
-        } else {
-            baseColor = uiColor
-        }
+        // Keep canonical dark ink (`#111111`) for `adaptsToDarkPaper` presets instead of writing
+        // literal `.white` into `PKStroke` data. `GoodNotesPKCanvasView` explicitly sets
+        // `overrideUserInterfaceStyle = isEffectiveDark ? .dark : .light` so PencilKit renders
+        // `#111111` cleanly as white on dark paper while light-background PNG exports stay crisp black.
+        _ = isDarkPaper
+        let baseColor = uiColor
         let finalColor = opacity < 0.99 ? baseColor.withAlphaComponent(CGFloat(opacity)) : baseColor
         let inkType = inkKind.pkInkType
         let validRange = inkType.validWidthRange
@@ -300,6 +300,45 @@ public enum ActivePencilTool: Equatable, Hashable, Codable {
         if case .preset(let id) = self { return id }
         return nil
     }
+
+    public var isInkPreset: Bool {
+        presetId != nil
+    }
+}
+
+public extension Notification.Name {
+    static let learningOSPencilPresetsDidChange = Notification.Name("learningos.pencil.presetsDidChange")
+}
+
+public enum PencilToolbarDockPosition: String, CaseIterable, Codable, Identifiable, Sendable {
+    case bottom
+    case top
+    case leading
+    case trailing
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .bottom: return "停靠底部"
+        case .top: return "停靠顶部"
+        case .leading: return "停靠左侧"
+        case .trailing: return "停靠右侧"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .bottom: return "dock.arrow.down.rectangle"
+        case .top: return "dock.arrow.up.rectangle"
+        case .leading: return "sidebar.left"
+        case .trailing: return "sidebar.right"
+        }
+    }
+
+    public var isVertical: Bool {
+        self == .leading || self == .trailing
+    }
 }
 
 /// Non-modal floating inspector panels anchored above `StudyPencilToolbar`.
@@ -311,6 +350,8 @@ public enum PencilFloatingPanel: Equatable, Hashable {
     case addPreset
     case bitmapEraserSize
     case exportOptions
+    case shapePicker
+    case squeezePalette
 }
 
 // MARK: - Persistent Custom Pen Preset Store
@@ -323,7 +364,12 @@ public enum PencilPresetStore {
     private static let paperStyleKey = "learningos.pencil.paper_style.v1"
     private static let exportDestinationKey = "learningos.pencil.draft_export_destination.v1"
     private static let exportIncludeQuestionKey = "learningos.pencil.draft_export_include_question.v1"
+    private static let exportDarkEyeCareKey = "learningos.pencil.draft_export_dark_eyecare.v1"
     private static let zoomLockedKey = "learningos.pencil.zoom_locked.v1"
+    private static let scanEyeCareKey = "learningos.pencil.scan_eyecare_mode.v1"
+    private static let toolbarDockKey = "learningos.pencil.toolbar_dock.v1"
+    private static let toolbarCollapsedKey = "learningos.pencil.toolbar_collapsed.v1"
+    private static let lastShapeKindKey = "learningos.pencil.last_shape_kind.v1"
 
     public static func loadPresets(defaults: UserDefaults = .standard) -> [CustomPenPreset] {
         guard let data = defaults.data(forKey: presetsKey),
@@ -413,9 +459,73 @@ public enum PencilPresetStore {
     public static func saveZoomLocked(_ locked: Bool, defaults: UserDefaults = .standard) {
         defaults.set(locked, forKey: zoomLockedKey)
     }
+
+    public static func loadScanEyeCareMode(defaults: UserDefaults = .standard) -> ScanEyeCareMode {
+        if let raw = defaults.string(forKey: scanEyeCareKey),
+           let mode = ScanEyeCareMode(rawValue: raw) {
+            return mode
+        }
+        return .autoDark
+    }
+
+    public static func saveScanEyeCareMode(_ mode: ScanEyeCareMode, defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: scanEyeCareKey)
+    }
+
+    public static func loadDraftExportDarkEyeCare(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: exportDarkEyeCareKey)
+    }
+
+    public static func saveDraftExportDarkEyeCare(_ dark: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(dark, forKey: exportDarkEyeCareKey)
+    }
+
+    public static func loadToolbarDock(defaults: UserDefaults = .standard) -> PencilToolbarDockPosition {
+        if let raw = defaults.string(forKey: toolbarDockKey),
+           let dock = PencilToolbarDockPosition(rawValue: raw) {
+            return dock
+        }
+        return .bottom
+    }
+
+    public static func saveToolbarDock(_ dock: PencilToolbarDockPosition, defaults: UserDefaults = .standard) {
+        defaults.set(dock.rawValue, forKey: toolbarDockKey)
+    }
+
+    public static func loadToolbarCollapsed(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: toolbarCollapsedKey)
+    }
+
+    public static func saveToolbarCollapsed(_ collapsed: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(collapsed, forKey: toolbarCollapsedKey)
+    }
+
+    public static func loadLastShapeKind(defaults: UserDefaults = .standard) -> ShapeToolKind {
+        if let raw = defaults.string(forKey: lastShapeKindKey),
+           let kind = ShapeToolKind(rawValue: raw) {
+            return kind
+        }
+        return .autoDetect
+    }
+
+    public static func saveLastShapeKind(_ kind: ShapeToolKind, defaults: UserDefaults = .standard) {
+        defaults.set(kind.rawValue, forKey: lastShapeKindKey)
+    }
 }
 
 // MARK: - Unified Pencil Tool Controller
+
+private final class NotificationObserverBox: @unchecked Sendable {
+    private let token: NSObjectProtocol
+
+    init(token: NSObjectProtocol) {
+        self.token = token
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(token)
+    }
+}
 
 @MainActor
 @Observable
@@ -445,14 +555,54 @@ public final class PencilToolController {
     public var paperStyle: ScratchpadPaperStyle
     public var draftExportDestination: DraftExportDestination
     public var draftExportIncludeQuestion: Bool
-    public var activeCanvasID: String = "overlay"
+    public var draftExportDarkEyeCare: Bool
+    public var scanEyeCareMode: ScanEyeCareMode
+    public var toolbarDock: PencilToolbarDockPosition
+    public var isToolbarCollapsed: Bool {
+        didSet {
+            if oldValue != isToolbarCollapsed {
+                PencilPresetStore.saveToolbarCollapsed(isToolbarCollapsed, defaults: defaults)
+            }
+        }
+    }
+    /// Alias for `toolbarDock` for ergonomic cross-module access.
+    public var toolbarDockPosition: PencilToolbarDockPosition {
+        get { toolbarDock }
+        set { setToolbarDock(newValue) }
+    }
+    /// When non-nil, Apple Pencil draws deterministic or instant-snap vector shapes inheriting the active pen's color & width.
+    public var activeShapeMode: ShapeToolKind? = nil {
+        didSet {
+            if oldValue != activeShapeMode {
+                toolRevision += 1
+                notifyCanvasListeners()
+            }
+        }
+    }
+    public var lastShapeKind: ShapeToolKind
+    public var activeCanvasID: String = "overlay" {
+        didSet {
+            if oldValue != activeCanvasID, let state = undoStateByCanvasID[activeCanvasID] {
+                if activeCanUndo != state.canUndo { activeCanUndo = state.canUndo }
+                if activeCanRedo != state.canRedo { activeCanRedo = state.canRedo }
+            }
+        }
+    }
+    public var activeCanUndo: Bool = false
+    public var activeCanRedo: Bool = false
+    public private(set) var hasReportedUndoState: Bool = false
     public var toolRevision: Int = 0
     public var toolSwitchFeedback: String? = nil
     public var activeFloatingPanel: PencilFloatingPanel? = nil
 
     private let defaults: UserDefaults
     private var lastDoubleTapTimestamp: CFAbsoluteTime = 0
+    private var lastSqueezeTimestamp: CFAbsoluteTime = 0
     private var feedbackDismissTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var presetsNotificationBox: NotificationObserverBox?
+    @ObservationIgnored
+    private var undoStateByCanvasID: [String: (canUndo: Bool, canRedo: Bool)] = [:]
     @ObservationIgnored
     private var canvasSyncListeners: [UUID: @MainActor () -> Void] = [:]
     @ObservationIgnored
@@ -528,7 +678,72 @@ public final class PencilToolController {
         self.paperStyle = PencilPresetStore.loadPaperStyle(defaults: defaults)
         self.draftExportDestination = PencilPresetStore.loadDraftExportDestination(defaults: defaults)
         self.draftExportIncludeQuestion = PencilPresetStore.loadDraftExportIncludeQuestion(defaults: defaults)
+        self.draftExportDarkEyeCare = PencilPresetStore.loadDraftExportDarkEyeCare(defaults: defaults)
+        self.scanEyeCareMode = PencilPresetStore.loadScanEyeCareMode(defaults: defaults)
+        self.toolbarDock = PencilPresetStore.loadToolbarDock(defaults: defaults)
+        self.isToolbarCollapsed = PencilPresetStore.loadToolbarCollapsed(defaults: defaults)
+        self.lastShapeKind = PencilPresetStore.loadLastShapeKind(defaults: defaults)
         self.isZoomLocked = PencilPresetStore.loadZoomLocked(defaults: defaults)
+
+        if defaults === UserDefaults.standard {
+            let token = NotificationCenter.default.addObserver(
+                forName: .learningOSPencilPresetsDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.reloadPresetsFromStore()
+                }
+            }
+            self.presetsNotificationBox = NotificationObserverBox(token: token)
+        }
+    }
+
+    public func reloadPresetsFromStore() {
+        let reloaded = PencilPresetStore.loadPresets(defaults: defaults)
+        guard !reloaded.isEmpty else { return }
+        presets = reloaded
+        if !reloaded.contains(where: { $0.id == lastInkPresetId }), let firstId = reloaded.first?.id {
+            lastInkPresetId = firstId
+        }
+        if case .preset(let activeId) = activeTool, !reloaded.contains(where: { $0.id == activeId }), let firstId = reloaded.first?.id {
+            activeTool = .preset(firstId)
+        }
+        toolRevision += 1
+        notifyCanvasListeners()
+    }
+
+    public func updateUndoState(canvasID: String, canUndo: Bool, canRedo: Bool) {
+        undoStateByCanvasID[canvasID] = (canUndo: canUndo, canRedo: canRedo)
+        hasReportedUndoState = true
+        if canvasID == activeCanvasID || activeCanvasID.isEmpty || undoStateByCanvasID.count == 1 {
+            if activeCanUndo != canUndo { activeCanUndo = canUndo }
+            if activeCanRedo != canRedo { activeCanRedo = canRedo }
+        }
+    }
+
+    /// Returns the active ink color and canonical width for live hover rings and geometric shape synthesis.
+    public func currentInkVisualStyle(isEffectiveDark: Bool) -> (color: UIColor, width: CGFloat, inkType: PKInkingTool.InkType, opacity: CGFloat) {
+        let preset = activePreset
+            ?? presets.first(where: { $0.id == lastInkPresetId })
+            ?? presets.first
+            ?? CustomPenPreset.defaultPresets[0]
+        let baseColor: UIColor = (preset.adaptsToDarkPaper && isEffectiveDark) ? .white : preset.uiColor
+        let validRange = preset.inkKind.pkInkType.validWidthRange
+        let clampedWidth = min(validRange.upperBound, max(validRange.lowerBound, CGFloat(preset.width)))
+        return (baseColor, clampedWidth, preset.inkKind.pkInkType, CGFloat(preset.opacity))
+    }
+
+    public func currentShapePKInk() -> (ink: PKInk, width: CGFloat, opacity: CGFloat) {
+        let preset = activePreset
+            ?? presets.first(where: { $0.id == lastInkPresetId })
+            ?? presets.first
+            ?? CustomPenPreset.defaultPresets[0]
+        let inkType = preset.inkKind.pkInkType
+        let validRange = inkType.validWidthRange
+        let clampedWidth = min(validRange.upperBound, max(validRange.lowerBound, CGFloat(preset.width)))
+        let finalColor = preset.opacity < 0.99 ? preset.uiColor.withAlphaComponent(CGFloat(preset.opacity)) : preset.uiColor
+        return (PKInk(inkType, color: finalColor), clampedWidth, CGFloat(preset.opacity))
     }
 
     public var activePreset: CustomPenPreset? {
@@ -581,14 +796,99 @@ public final class PencilToolController {
             PencilPresetStore.saveActivePresetId(id, defaults: defaults)
         case .vectorEraser, .bitmapEraser:
             lastEraserTool = tool
+            activeShapeMode = nil
         case .lasso:
-            break
+            activeShapeMode = nil
         }
         activeFloatingPanel = nil
         showSystemToolPicker = false
         activeTool = tool
         toolRevision += 1
         notifyCanvasListeners()
+    }
+
+    public func selectPresetByIndex(_ index: Int) {
+        guard presets.indices.contains(index) else { return }
+        activeShapeMode = nil
+        selectPreset(id: presets[index].id)
+        emitToolSwitchFeedback("画笔：\(presets[index].name)")
+    }
+
+    public func toggleShapeMode() {
+        if activeShapeMode != nil {
+            activeShapeMode = nil
+            emitToolSwitchFeedback("已切回自由手写")
+        } else {
+            if !activeTool.isInkPreset {
+                selectTool(.preset(resolvedLastInkPresetId()))
+            }
+            activeShapeMode = lastShapeKind
+            emitToolSwitchFeedback("图形模式：\(lastShapeKind.title)")
+        }
+    }
+
+    public func selectShapeKind(_ kind: ShapeToolKind) {
+        lastShapeKind = kind
+        PencilPresetStore.saveLastShapeKind(kind, defaults: defaults)
+        if !activeTool.isInkPreset {
+            selectTool(.preset(resolvedLastInkPresetId()))
+        }
+        activeShapeMode = kind
+        emitToolSwitchFeedback("图形工具：\(kind.title)")
+    }
+
+    public func selectShapeMode(_ kind: ShapeToolKind?) {
+        if let kind {
+            selectShapeKind(kind)
+        } else if activeShapeMode != nil {
+            activeShapeMode = nil
+            emitToolSwitchFeedback("已切回自由手写")
+        }
+    }
+
+    public func setScanEyeCareMode(_ mode: ScanEyeCareMode) {
+        guard scanEyeCareMode != mode else { return }
+        scanEyeCareMode = mode
+        PencilPresetStore.saveScanEyeCareMode(mode, defaults: defaults)
+        toolRevision += 1
+        notifyCanvasListeners()
+        emitToolSwitchFeedback("题图显示：\(mode.title)")
+    }
+
+    public func cycleScanEyeCareMode() {
+        let all = ScanEyeCareMode.allCases
+        let idx = all.firstIndex(of: scanEyeCareMode) ?? 0
+        setScanEyeCareMode(all[(idx + 1) % all.count])
+    }
+
+    public func setDraftExportDarkEyeCare(_ dark: Bool) {
+        draftExportDarkEyeCare = dark
+        PencilPresetStore.saveDraftExportDarkEyeCare(dark, defaults: defaults)
+    }
+
+    public func setToolbarDock(_ dock: PencilToolbarDockPosition) {
+        toolbarDock = dock
+        PencilPresetStore.saveToolbarDock(dock, defaults: defaults)
+        emitToolSwitchFeedback(dock.title)
+    }
+
+    public func setToolbarDockPosition(_ dock: PencilToolbarDockPosition) {
+        setToolbarDock(dock)
+    }
+
+    public func setToolbarCollapsed(_ collapsed: Bool) {
+        if collapsed {
+            dismissFloatingPanel(reactivateCanvas: true)
+        }
+        isToolbarCollapsed = collapsed
+    }
+
+    public func toggleToolbarCollapsed() {
+        setToolbarCollapsed(!isToolbarCollapsed)
+    }
+
+    public func emitShapeFeedback(_ message: String) {
+        emitToolSwitchFeedback(message)
     }
 
     public func updatePreset(_ updated: CustomPenPreset, persist: Bool = true) {
@@ -703,7 +1003,7 @@ public final class PencilToolController {
 
         let action = actionOverride ?? UIPencilInteraction.preferredTapAction
         switch action {
-        case .ignore:
+        case .ignore, .runSystemShortcut:
             return
         case .switchEraser:
             toggleEraser()
@@ -714,7 +1014,9 @@ public final class PencilToolController {
             emitToolSwitchFeedback("已切换：\(activeToolTitle)")
         case .showColorPalette, .showInkAttributes:
             toggleSystemToolPicker()
-        default:
+        case .showContextualPalette:
+            toggleFloatingPanel(.squeezePalette)
+        @unknown default:
             toggleEraser()
         }
     }
@@ -727,7 +1029,12 @@ public final class PencilToolController {
     }
 
     private func toggleEraser() {
-        let target: ActivePencilTool = activeTool.isEraser ? .preset(resolvedLastInkPresetId()) : lastEraserTool
+        let target: ActivePencilTool
+        if activeTool.isEraser {
+            target = previousTool.isEraser ? .preset(resolvedLastInkPresetId()) : previousTool
+        } else {
+            target = lastEraserTool
+        }
         selectTool(target)
         emitToolSwitchFeedback("已切换：\(activeToolTitle)")
     }
@@ -743,9 +1050,41 @@ public final class PencilToolController {
         emitToolSwitchFeedback(showSystemToolPicker ? "已打开系统工具板" : "已关闭系统工具板")
     }
 
-    /// Invoked by Apple Pencil Pro Squeeze gesture.
-    public func handlePencilProSqueeze() {
-        toggleSystemToolPicker()
+    /// Invoked by Apple Pencil Pro Squeeze gesture, honoring system `UIPencilInteraction.preferredSqueezeAction`.
+    public func handlePencilProSqueeze(
+        actionOverride: UIPencilPreferredAction? = nil,
+        bypassDebounce: Bool = false
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if !bypassDebounce && (now - lastSqueezeTimestamp) < 0.18 {
+            return
+        }
+        lastSqueezeTimestamp = now
+
+        let action: UIPencilPreferredAction
+        if let override = actionOverride {
+            action = override
+        } else if #available(iOS 17.5, *) {
+            action = UIPencilInteraction.preferredSqueezeAction
+        } else {
+            action = .showColorPalette
+        }
+
+        switch action {
+        case .ignore, .runSystemShortcut:
+            return
+        case .switchEraser:
+            toggleEraser()
+        case .switchPrevious:
+            let fallback: ActivePencilTool = activeTool.isEraser ? .preset(resolvedLastInkPresetId()) : lastEraserTool
+            let target = (previousTool != activeTool) ? previousTool : fallback
+            selectTool(target)
+            emitToolSwitchFeedback("已切换：\(activeToolTitle)")
+        case .showContextualPalette, .showColorPalette, .showInkAttributes:
+            toggleFloatingPanel(.squeezePalette)
+        @unknown default:
+            toggleFloatingPanel(.squeezePalette)
+        }
     }
 
     private func emitToolSwitchFeedback(_ message: String) {
@@ -991,6 +1330,7 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
         let canvas = PKCanvasView()
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
+        canvas.overrideUserInterfaceStyle = isDarkPaper ? .dark : .light
         canvas.drawing = drawing
         canvas.delegate = context.coordinator
         canvas.drawingPolicy = controller.allowFingerDrawing ? .anyInput : .pencilOnly
@@ -1082,6 +1422,7 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
                 if drawingState != .began && drawingState != .changed {
                     lastToolRevision = controller.toolRevision
                     lastDarkPaper = parent.isDarkPaper
+                    canvas.overrideUserInterfaceStyle = parent.isDarkPaper ? .dark : .light
                     if !GoodNotesPKCanvasView.toolsAreEquivalent(canvas.tool, nextTool) {
                         canvas.tool = nextTool
                     }
@@ -1115,6 +1456,7 @@ public struct PencilCanvasRepresentable: UIViewRepresentable {
             parent.onDrawingChanged?(updated)
         }
 
+        @MainActor
         func syncToolPicker(visible: Bool, for canvas: PKCanvasView) {
             if visible {
                 PencilToolPickerManager.shared.attach(canvas: canvas, controller: parent.controller)
@@ -1203,10 +1545,12 @@ public struct StudyPencilToolbar: View {
     public var onClear: () -> Void
     public var onClearSecondary: (() -> Void)? = nil
     public var onExportDraft: (() -> Void)? = nil
+    public var dragItemProvider: (() -> NSItemProvider)? = nil
     public var primaryClearTitle: String = "清空题面批注"
     public var secondaryClearTitle: String = "清空当前草稿页"
     public var showPaperPicker: Bool = false
     public var showFullscreenPaperPicker: Bool = false
+    public var allowDockingControls: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1219,10 +1563,12 @@ public struct StudyPencilToolbar: View {
         onClear: @escaping () -> Void,
         onClearSecondary: (() -> Void)? = nil,
         onExportDraft: (() -> Void)? = nil,
+        dragItemProvider: (() -> NSItemProvider)? = nil,
         primaryClearTitle: String = "清空题面批注",
         secondaryClearTitle: String = "清空当前草稿页",
         showPaperPicker: Bool = false,
-        showFullscreenPaperPicker: Bool = false
+        showFullscreenPaperPicker: Bool = false,
+        allowDockingControls: Bool = false
     ) {
         self.controller = controller
         self.canUndo = canUndo
@@ -1232,262 +1578,476 @@ public struct StudyPencilToolbar: View {
         self.onClear = onClear
         self.onClearSecondary = onClearSecondary
         self.onExportDraft = onExportDraft
+        self.dragItemProvider = dragItemProvider
         self.primaryClearTitle = primaryClearTitle
         self.secondaryClearTitle = secondaryClearTitle
         self.showPaperPicker = showPaperPicker
         self.showFullscreenPaperPicker = showFullscreenPaperPicker
+        self.allowDockingControls = allowDockingControls
     }
 
     public var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                // Saved customizable pen presets
-                ForEach(controller.presets) { preset in
-                    let selected = controller.activeTool == .preset(preset.id) && !controller.showSystemToolPicker
-                    let isEditingThisPreset = controller.activeFloatingPanel == .editPreset(preset.id)
-                    let selectedFg: Color = (preset.adaptsToDarkPaper && colorScheme == .dark) ? .black : .white
-
-                    Button {
-                        if selected {
-                            controller.toggleFloatingPanel(.editPreset(preset.id))
-                        } else {
-                            controller.selectPreset(id: preset.id)
-                        }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: preset.inkKind.systemImage)
-                                .font(.system(size: 13, weight: .semibold))
-                            Circle()
-                                .fill(selected ? selectedFg : preset.swatchColor)
-                                .frame(width: preset.previewDotDiameter, height: preset.previewDotDiameter)
-                        }
-                        .foregroundStyle(selected ? selectedFg : preset.swatchColor)
-                        .frame(width: 36, height: 34)
-                        .background(
-                            selected ? AnyShapeStyle(preset.swatchColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.accentColor, lineWidth: isEditingThisPreset ? 2 : 0)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.4).onEnded { _ in
-                            controller.selectPreset(id: preset.id)
-                            controller.openFloatingPanel(.editPreset(preset.id))
-                        }
-                    )
-                    .help("\(preset.name)（\(preset.formattedWidth)pt · 再次点击调粗细与颜色）")
+        if allowDockingControls && controller.isToolbarCollapsed {
+            collapsedPillButton
+        } else if allowDockingControls && controller.toolbarDock.isVertical {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 6) {
+                    toolbarItems(isVertical: true)
                 }
+                .padding(.vertical, 10)
+                .padding(.horizontal, 5)
+            }
+            .frame(width: 48)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
+            )
+            .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
+            .padding(8)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    toolbarItems(isVertical: false)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity)
+            .background {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea(edges: controller.toolbarDock == .top ? .top : .bottom)
+            }
+            .overlay(alignment: controller.toolbarDock == .top ? .bottom : .top) {
+                Divider()
+            }
+        }
+    }
 
-                // Quick add new custom pen preset
-                let isAddingPreset = controller.activeFloatingPanel == .addPreset
+    private var collapsedPillButton: some View {
+        let swatch = controller.activePreset?.swatchColor ?? Color.accentColor
+        return Button {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                controller.isToolbarCollapsed = false
+            }
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 42, height: 42)
+                Circle()
+                    .strokeBorder(swatch, lineWidth: 2.5)
+                    .frame(width: 42, height: 42)
+                Image(systemName: controller.activeShapeMode?.systemImage ?? controller.activePreset?.inkKind.systemImage ?? "pencil.tip")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(swatch)
+            }
+            .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 4)
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.lift)
+        .contextMenu {
+            ForEach(PencilToolbarDockPosition.allCases) { pos in
                 Button {
-                    controller.toggleFloatingPanel(.addPreset)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(isAddingPreset ? .white : .secondary)
-                        .frame(width: 28, height: 34)
-                        .background(
-                            isAddingPreset ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("新增并保存笔刷预设")
-
-                Divider().frame(height: 20)
-
-                // Vector Eraser
-                toolIconButton(
-                    systemImage: "eraser.fill",
-                    tint: .pink,
-                    selected: controller.activeTool == .vectorEraser && !controller.showSystemToolPicker,
-                    help: "整笔橡皮"
-                ) {
-                    controller.selectTool(.vectorEraser)
-                }
-
-                // Bitmap Eraser (tap again to adjust size)
-                let bitmapSelected = controller.activeTool == .bitmapEraser && !controller.showSystemToolPicker
-                let isEditingEraser = controller.activeFloatingPanel == .bitmapEraserSize
-                Button {
-                    if bitmapSelected {
-                        controller.toggleFloatingPanel(.bitmapEraserSize)
-                    } else {
-                        controller.selectTool(.bitmapEraser)
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        controller.setToolbarDock(pos)
+                        controller.isToolbarCollapsed = false
                     }
                 } label: {
-                    Image(systemName: "eraser")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(bitmapSelected ? .white : .pink)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            bitmapSelected ? AnyShapeStyle(Color.pink) : AnyShapeStyle(Color.primary.opacity(0.06)),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.accentColor, lineWidth: isEditingEraser ? 2 : 0)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("像素橡皮（再次点击调节橡皮大小）")
-
-                // Lasso
-                toolIconButton(
-                    systemImage: "lasso",
-                    tint: .indigo,
-                    selected: controller.activeTool == .lasso && !controller.showSystemToolPicker,
-                    help: "套索移动"
-                ) {
-                    controller.selectTool(.lasso)
-                }
-
-                Divider().frame(height: 20)
-
-                Button {
-                    controller.toggleSystemToolPicker()
-                } label: {
-                    Image(systemName: "paintpalette")
-                        .font(.subheadline)
-                        .foregroundStyle(controller.showSystemToolPicker ? .white : .primary)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            controller.showSystemToolPicker ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("系统完整 Apple Pencil 工具板")
-
-                Button {
-                    controller.allowFingerDrawing.toggle()
-                } label: {
-                    Image(systemName: controller.allowFingerDrawing ? "hand.draw.fill" : "applepencil.tip")
-                        .font(.subheadline)
-                        .foregroundStyle(controller.allowFingerDrawing ? .white : .primary)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            controller.allowFingerDrawing ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(controller.allowFingerDrawing ? "当前：单指书写、双指滑动缩放" : "当前：Apple Pencil 书写、单指滑动、双指缩放")
-
-                if showPaperPicker || showFullscreenPaperPicker {
-                    Menu {
-                        ForEach(ScratchpadPaperStyle.allCases) { style in
-                            Button {
-                                controller.setPaperStyle(style)
-                            } label: {
-                                if controller.paperStyle == style {
-                                    Label("\(style.title)（当前）", systemImage: "checkmark")
-                                } else {
-                                    Label(style.title, systemImage: style.systemImage)
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: controller.paperStyle.systemImage)
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .frame(width: 34, height: 34)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .help("切换画布背景纸（方格 / 点阵 / 横线 / 空白）")
-                }
-
-                if let onExportDraft {
-                    HStack(spacing: 0) {
-                        Button(action: onExportDraft) {
-                            HStack(spacing: 4) {
-                                Image(systemName: controller.draftExportDestination.systemImage)
-                                    .font(.caption.weight(.semibold))
-                                Text(controller.draftExportDestination.shortLabel)
-                                    .font(.caption2.weight(.semibold))
-                            }
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.leading, 9)
-                            .padding(.trailing, 5)
-                            .frame(height: 34)
-                        }
-                        .buttonStyle(.plain)
-                        .help("一键\(controller.draftExportDestination.title)（方便粘贴给 AI）")
-
-                        Divider().frame(height: 16)
-
-                        Button {
-                            controller.toggleFloatingPanel(.exportOptions)
-                        } label: {
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(controller.activeFloatingPanel == .exportOptions ? Color.accentColor : .secondary)
-                                .frame(width: 22, height: 34)
-                        }
-                        .buttonStyle(.plain)
-                        .help("切换：复制到剪贴板 / 保存到图库")
-                    }
-                    .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-
-                Divider().frame(height: 20)
-
-                Button(action: onUndo) {
-                    Image(systemName: "arrow.uturn.backward")
-                        .frame(width: 32, height: 34)
-                }
-                .disabled(!canUndo)
-
-                Button(action: onRedo) {
-                    Image(systemName: "arrow.uturn.forward")
-                        .frame(width: 32, height: 34)
-                }
-                .disabled(!canRedo)
-
-                if let onClearSecondary {
-                    Menu {
-                        Button(role: .destructive, action: onClear) {
-                            Label(primaryClearTitle, systemImage: "doc.text")
-                        }
-                        Button(role: .destructive, action: onClearSecondary) {
-                            Label(secondaryClearTitle, systemImage: "square.and.pencil")
-                        }
-                    } label: {
-                        Image(systemName: "trash")
-                            .foregroundStyle(.red)
-                            .frame(width: 32, height: 34)
-                    }
-                    .help("清空笔迹")
-                } else {
-                    Menu {
-                        Button(role: .destructive, action: onClear) {
-                            Label("确认清空当前页笔迹", systemImage: "trash")
-                        }
-                    } label: {
-                        Image(systemName: "trash")
-                            .foregroundStyle(.red)
-                            .frame(width: 32, height: 34)
-                    }
-                    .help("清空当前页笔迹")
+                    Label(pos.title, systemImage: pos.systemImage)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity)
-        .background {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea(edges: .bottom)
+        .padding(12)
+        .help("展开手写工具栏")
+    }
+
+    @ViewBuilder
+    private func toolbarItems(isVertical: Bool) -> some View {
+        // Saved customizable pen presets
+        ForEach(controller.presets) { preset in
+            let selected = controller.activeTool == .preset(preset.id) && !controller.showSystemToolPicker && controller.activeShapeMode == nil
+            let isEditingThisPreset = controller.activeFloatingPanel == .editPreset(preset.id)
+            let selectedFg: Color = (preset.adaptsToDarkPaper && colorScheme == .dark) ? .black : .white
+
+            Button {
+                if selected {
+                    controller.toggleFloatingPanel(.editPreset(preset.id))
+                } else {
+                    controller.activeShapeMode = nil
+                    controller.selectPreset(id: preset.id)
+                }
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: preset.inkKind.systemImage)
+                        .font(.system(size: 13, weight: .semibold))
+                    Circle()
+                        .fill(selected ? selectedFg : preset.swatchColor)
+                        .frame(width: preset.previewDotDiameter, height: preset.previewDotDiameter)
+                }
+                .foregroundStyle(selected ? selectedFg : preset.swatchColor)
+                .frame(width: 36, height: 34)
+                .background(
+                    selected ? AnyShapeStyle(preset.swatchColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: isEditingThisPreset ? 2 : 0)
+                )
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.4).onEnded { _ in
+                    controller.activeShapeMode = nil
+                    controller.selectPreset(id: preset.id)
+                    controller.openFloatingPanel(.editPreset(preset.id))
+                }
+            )
+            .help("\(preset.name)（\(preset.formattedWidth)pt · 再次点击调粗细与颜色）")
         }
-        .overlay(alignment: .top) {
-            Divider()
+
+        // Quick add new custom pen preset
+        let isAddingPreset = controller.activeFloatingPanel == .addPreset
+        Button {
+            controller.toggleFloatingPanel(.addPreset)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(isAddingPreset ? .white : .secondary)
+                .frame(width: isVertical ? 36 : 28, height: 34)
+                .background(
+                    isAddingPreset ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .help("新增并保存笔刷预设")
+
+        toolbarDivider(isVertical: isVertical)
+
+        // Smart Shapes & Engineering Diagram Tool (inherits active pen color & width)
+        let shapeSelected = controller.activeShapeMode != nil && !controller.showSystemToolPicker
+        let isPickingShape = controller.activeFloatingPanel == .shapePicker
+        Button {
+            if shapeSelected {
+                controller.toggleFloatingPanel(.shapePicker)
+            } else {
+                controller.toggleShapeMode()
+            }
+        } label: {
+            Image(systemName: (controller.activeShapeMode ?? controller.lastShapeKind).systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(shapeSelected ? .white : Color.teal)
+                .frame(width: 34, height: 34)
+                .background(
+                    shapeSelected ? AnyShapeStyle(Color.teal) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: isPickingShape ? 2 : 0)
+                )
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.35).onEnded { _ in
+                controller.openFloatingPanel(.shapePicker)
+            }
+        )
+        .help("几何图形工具（\((controller.activeShapeMode ?? controller.lastShapeKind).title) · 再次点击或长按切换图形）")
+
+        // Vector Eraser
+        toolIconButton(
+            systemImage: "eraser.fill",
+            tint: .pink,
+            selected: controller.activeTool == .vectorEraser && !controller.showSystemToolPicker,
+            help: "整笔橡皮"
+        ) {
+            controller.selectTool(.vectorEraser)
+        }
+
+        // Bitmap Eraser (tap again to adjust size)
+        let bitmapSelected = controller.activeTool == .bitmapEraser && !controller.showSystemToolPicker
+        let isEditingEraser = controller.activeFloatingPanel == .bitmapEraserSize
+        Button {
+            if bitmapSelected {
+                controller.toggleFloatingPanel(.bitmapEraserSize)
+            } else {
+                controller.selectTool(.bitmapEraser)
+            }
+        } label: {
+            Image(systemName: "eraser")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(bitmapSelected ? .white : .pink)
+                .frame(width: 34, height: 34)
+                .background(
+                    bitmapSelected ? AnyShapeStyle(Color.pink) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: isEditingEraser ? 2 : 0)
+                )
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .help("像素橡皮（再次点击调节橡皮大小）")
+
+        // Lasso
+        toolIconButton(
+            systemImage: "lasso",
+            tint: .indigo,
+            selected: controller.activeTool == .lasso && !controller.showSystemToolPicker,
+            help: "套索移动"
+        ) {
+            controller.selectTool(.lasso)
+        }
+
+        toolbarDivider(isVertical: isVertical)
+
+        Button {
+            controller.toggleSystemToolPicker()
+        } label: {
+            Image(systemName: "paintpalette")
+                .font(.subheadline)
+                .foregroundStyle(controller.showSystemToolPicker ? .white : .primary)
+                .frame(width: 34, height: 34)
+                .background(
+                    controller.showSystemToolPicker ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .help("系统完整 Apple Pencil 工具板")
+
+        Button {
+            controller.allowFingerDrawing.toggle()
+        } label: {
+            Image(systemName: controller.allowFingerDrawing ? "hand.draw.fill" : "applepencil.tip")
+                .font(.subheadline)
+                .foregroundStyle(controller.allowFingerDrawing ? .white : .primary)
+                .frame(width: 34, height: 34)
+                .background(
+                    controller.allowFingerDrawing ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .help(controller.allowFingerDrawing ? "当前：单指书写、双指滑动缩放" : "当前：Apple Pencil 书写、单指滑动、双指缩放")
+
+        if showPaperPicker || showFullscreenPaperPicker {
+            Menu {
+                Section("演算纸背景") {
+                    ForEach(ScratchpadPaperStyle.allCases) { style in
+                        Button {
+                            controller.setPaperStyle(style)
+                        } label: {
+                            if controller.paperStyle == style {
+                                Label("\(style.title)（当前）", systemImage: "checkmark")
+                            } else {
+                                Label(style.title, systemImage: style.systemImage)
+                            }
+                        }
+                    }
+                }
+                Section("题图深色护眼反色") {
+                    ForEach(ScanEyeCareMode.allCases) { mode in
+                        Button {
+                            controller.setScanEyeCareMode(mode)
+                        } label: {
+                            if controller.scanEyeCareMode == mode {
+                                Label("\(mode.title)（当前）", systemImage: "checkmark")
+                            } else {
+                                Label(mode.title, systemImage: mode.systemImage)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: controller.scanEyeCareMode == .alwaysDark ? "moon.stars.fill" : controller.paperStyle.systemImage)
+                    .font(.subheadline)
+                    .foregroundStyle(controller.scanEyeCareMode == .alwaysDark ? Color.indigo : .primary)
+                    .frame(width: 34, height: 34)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .hoverEffect(.highlight)
+            .help("切换背景纸与暗色护眼反色")
+        } else {
+            Menu {
+                Section("题图深色护眼反色") {
+                    ForEach(ScanEyeCareMode.allCases) { mode in
+                        Button {
+                            controller.setScanEyeCareMode(mode)
+                        } label: {
+                            if controller.scanEyeCareMode == mode {
+                                Label("\(mode.title)（当前）", systemImage: "checkmark")
+                            } else {
+                                Label(mode.title, systemImage: mode.systemImage)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: controller.scanEyeCareMode.systemImage)
+                    .font(.subheadline)
+                    .foregroundStyle(controller.scanEyeCareMode == .off ? .primary : Color.indigo)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        controller.scanEyeCareMode == .off
+                            ? AnyShapeStyle(Color.primary.opacity(0.06))
+                            : AnyShapeStyle(Color.indigo.opacity(0.14)),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+            }
+            .hoverEffect(.highlight)
+            .help("切换题图深色护眼反色（\(controller.scanEyeCareMode.title)）")
+        }
+
+        if let onExportDraft {
+            let exportPill = HStack(spacing: 0) {
+                Button(action: onExportDraft) {
+                    HStack(spacing: 4) {
+                        Image(systemName: controller.draftExportDestination.systemImage)
+                            .font(.caption.weight(.semibold))
+                        if !isVertical {
+                            Text(controller.draftExportDestination.shortLabel)
+                                .font(.caption2.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.leading, isVertical ? 8 : 9)
+                    .padding(.trailing, isVertical ? 8 : 5)
+                    .frame(height: 34)
+                }
+                .buttonStyle(.plain)
+                .help("一键\(controller.draftExportDestination.title)（长按可直接拖至分屏 GoodNotes / 备忘录）")
+
+                if !isVertical {
+                    Divider().frame(height: 16)
+
+                    Button {
+                        controller.toggleFloatingPanel(.exportOptions)
+                    } label: {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(controller.activeFloatingPanel == .exportOptions ? Color.accentColor : .secondary)
+                            .frame(width: 22, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换：复制到剪贴板 / 保存到图库 / 护眼导出")
+                }
+            }
+            .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .hoverEffect(.highlight)
+
+            if let dragItemProvider {
+                exportPill.onDrag { dragItemProvider() }
+            } else {
+                exportPill
+            }
+        }
+
+        toolbarDivider(isVertical: isVertical)
+
+        let effectiveCanUndo = controller.hasReportedUndoState ? controller.activeCanUndo : canUndo
+        let effectiveCanRedo = controller.hasReportedUndoState ? controller.activeCanRedo : canRedo
+
+        Button(action: onUndo) {
+            Image(systemName: "arrow.uturn.backward")
+                .frame(width: 32, height: 34)
+        }
+        .hoverEffect(.highlight)
+        .disabled(!effectiveCanUndo)
+
+        Button(action: onRedo) {
+            Image(systemName: "arrow.uturn.forward")
+                .frame(width: 32, height: 34)
+        }
+        .hoverEffect(.highlight)
+        .disabled(!effectiveCanRedo)
+
+        if let onClearSecondary {
+            Menu {
+                Button(role: .destructive, action: onClear) {
+                    Label(primaryClearTitle, systemImage: "doc.text")
+                }
+                Button(role: .destructive, action: onClearSecondary) {
+                    Label(secondaryClearTitle, systemImage: "square.and.pencil")
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.red)
+                    .frame(width: 32, height: 34)
+            }
+            .hoverEffect(.highlight)
+            .help("清空笔迹")
+        } else {
+            Menu {
+                Button(role: .destructive, action: onClear) {
+                    Label("确认清空当前页笔迹", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.red)
+                    .frame(width: 32, height: 34)
+            }
+            .hoverEffect(.highlight)
+            .help("清空当前页笔迹")
+        }
+
+        if allowDockingControls {
+            toolbarDivider(isVertical: isVertical)
+            Menu {
+                Section("工具栏停靠位置") {
+                    ForEach(PencilToolbarDockPosition.allCases) { pos in
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                controller.setToolbarDock(pos)
+                            }
+                        } label: {
+                            if controller.toolbarDock == pos {
+                                Label("\(pos.title)（当前）", systemImage: "checkmark")
+                            } else {
+                                Label(pos.title, systemImage: pos.systemImage)
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                        controller.isToolbarCollapsed = true
+                    }
+                } label: {
+                    Label("收起为悬浮笔尖圆钮", systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+            } label: {
+                Image(systemName: controller.toolbarDock.systemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 34)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .hoverEffect(.highlight)
+            .help("停靠位置与收起工具栏")
+        }
+    }
+
+    @ViewBuilder
+    private func toolbarDivider(isVertical: Bool) -> some View {
+        if isVertical {
+            Divider().frame(width: 22)
+        } else {
+            Divider().frame(height: 20)
         }
     }
 
@@ -1691,12 +2251,181 @@ public struct PencilFloatingPanelOverlay: View {
                 ))
                 .font(.caption)
 
-                Text("开启后将把原题与下方手写推导合并为高清图，直接粘贴给 AI 批改更准确；关闭则仅导出手写笔迹。")
+                Toggle("使用深色护眼纸底导出", isOn: Binding(
+                    get: { controller.draftExportDarkEyeCare },
+                    set: { controller.setDraftExportDarkEyeCare($0) }
+                ))
+                .font(.caption)
+
+                Text("默认白底黑字方便 AI 批改识别；开启深色护眼底则导出夜间观感图。长按导出胶囊可直接拖入分屏 GoodNotes / 备忘录。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
             .padding(14)
-            .frame(width: 280)
+            .frame(width: 290)
+
+        case .shapePicker:
+            let feelStore = CanvasFeelSettingsStore.shared
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("几何图形与学科制图", systemImage: "shapes")
+                        .font(.subheadline.weight(.bold))
+                    Spacer()
+                    if controller.activeShapeMode != nil {
+                        Button("退回手写") {
+                            controller.activeShapeMode = nil
+                            controller.dismissFloatingPanel(reactivateCanvas: true)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    }
+                    Button("完成") {
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                    ForEach(ShapeToolKind.allCases) { kind in
+                        let isSelected = controller.activeShapeMode == kind
+                        Button {
+                            controller.selectShapeKind(kind)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: kind.systemImage)
+                                    .font(.system(size: 16, weight: .semibold))
+                                Text(kind.shortTitle)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? .white : .primary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSelected ? AnyShapeStyle(Color.teal) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                    }
+                }
+
+                Divider()
+
+                Toggle("15° / 45° / 90° 角度吸附", isOn: Binding(
+                    get: { feelStore.config.shapeAngleSnapEnabled },
+                    set: { feelStore.config.shapeAngleSnapEnabled = $0 }
+                ))
+                .font(.caption)
+
+                Toggle("吸附 28pt 方格纸网格", isOn: Binding(
+                    get: { feelStore.config.shapeGridSnapEnabled },
+                    set: { feelStore.config.shapeGridSnapEnabled = $0 }
+                ))
+                .font(.caption)
+
+                Toggle("自由手写停顿 0.38s 自动成形", isOn: Binding(
+                    get: { feelStore.config.holdToShapeEnabled },
+                    set: { feelStore.config.holdToShapeEnabled = $0 }
+                ))
+                .font(.caption)
+            }
+            .padding(14)
+            .frame(width: 310)
+
+        case .squeezePalette:
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Apple Pencil 快捷盘", systemImage: "applepencil.gen2")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("关闭") {
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    }
+                    .font(.caption2.weight(.semibold))
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(controller.presets.prefix(5)) { preset in
+                        let active = controller.activeTool == .preset(preset.id) && controller.activeShapeMode == nil
+                        Button {
+                            controller.activeShapeMode = nil
+                            controller.selectPreset(id: preset.id)
+                            controller.dismissFloatingPanel(reactivateCanvas: true)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Circle()
+                                    .fill(preset.swatchColor)
+                                    .frame(width: 22, height: 22)
+                                    .overlay(
+                                        Circle().strokeBorder(active ? Color.accentColor : Color.clear, lineWidth: 2.5)
+                                    )
+                                Text(preset.name.prefix(2))
+                                    .font(.caption2)
+                                    .foregroundStyle(.primary)
+                            }
+                            .frame(width: 44, height: 44)
+                            .background(active ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        controller.toggleShapeMode()
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    } label: {
+                        Label("图形", systemImage: "shapes")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(controller.activeShapeMode != nil ? Color.teal.opacity(0.22) : Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        controller.selectTool(.vectorEraser)
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    } label: {
+                        Label("整笔擦", systemImage: "eraser.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(controller.activeTool == .vectorEraser ? Color.pink.opacity(0.22) : Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        controller.selectTool(.lasso)
+                        controller.dismissFloatingPanel(reactivateCanvas: true)
+                    } label: {
+                        Label("套索", systemImage: "lasso")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(controller.activeTool == .lasso ? Color.indigo.opacity(0.22) : Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        controller.cycleScanEyeCareMode()
+                    } label: {
+                        Label(controller.scanEyeCareMode.shortTitle, systemImage: controller.scanEyeCareMode.systemImage)
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(12)
+            .frame(width: 300)
         }
     }
 }

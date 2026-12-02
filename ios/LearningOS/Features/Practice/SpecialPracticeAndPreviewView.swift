@@ -369,7 +369,10 @@ public struct CollectionPreviewView: View {
                 }
             }
         }
-        .task { await loadChunk(newOffset: 0, mode: .reset, locate: locateUUID) }
+        .task {
+            await DraftPresenceStore.shared.refresh(scopeKey: "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)")
+            await loadChunk(newOffset: 0, mode: .reset, locate: locateUUID)
+        }
     }
 
     private enum ChunkMode {
@@ -482,6 +485,11 @@ private struct PreviewEntryCard: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.accentColor, in: Capsule())
+                }
+                if DraftPresenceStore.shared.hasDraft(for: entry.questionUuid, scope: "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)") {
+                    Image(systemName: "pencil.tip.crop.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
                 Spacer()
                 QuestionStateBadge(state: entry.state ?? "unattempted", overdue: entry.reviewOverdue == true)

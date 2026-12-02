@@ -258,7 +258,40 @@ public struct CanvasFeelSettingsView: View {
                 Text("防手掌误触与触摸阈值")
             }
 
-            // 4. GoodNotes-style default pen feel
+            // 4. Smart Shapes, Hover Preview & Multi-Finger Gestures
+            Section {
+                Toggle("一笔停顿自动变几何图形（Hold-to-Shape）", isOn: Binding(
+                    get: { store.config.holdToShapeEnabled },
+                    set: { store.config.holdToShapeEnabled = $0 }
+                ))
+
+                if store.config.holdToShapeEnabled {
+                    Toggle("直线与箭头 15°/45°/90° 角度吸附", isOn: Binding(
+                        get: { store.config.shapeAngleSnapEnabled },
+                        set: { store.config.shapeAngleSnapEnabled = $0 }
+                    ))
+                    Toggle("图形端点对齐 28pt 方格网格", isOn: Binding(
+                        get: { store.config.shapeGridSnapEnabled },
+                        set: { store.config.shapeGridSnapEnabled = $0 }
+                    ))
+                }
+
+                Toggle("Apple Pencil 悬停笔尖尺寸预览环", isOn: Binding(
+                    get: { store.config.hoverPreviewRingEnabled },
+                    set: { store.config.hoverPreviewRingEnabled = $0 }
+                ))
+
+                Toggle("双指轻点撤销 / 三指轻点重做", isOn: Binding(
+                    get: { store.config.multiFingerTapUndoEnabled },
+                    set: { store.config.multiFingerTapUndoEnabled = $0 }
+                ))
+            } header: {
+                Text("智能图形、悬停光标与快捷手势")
+            } footer: {
+                Text("画直线、箭头/冲激 δ(t)、直角导线、矩形、圆/椭圆、三角形或二维坐标轴后停顿约 0.38 秒自动规整为原生矢量图形；停顿后可继续拖动微调，撤销第 1 步可还原为原手写笔迹。")
+            }
+
+            // 5. GoodNotes-style default pen feel
             Section {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -350,7 +383,8 @@ public struct CanvasFeelSettingsView: View {
             presets[idx].strokeStabilization = store.config.defaultStrokeStabilization
         }
         PencilPresetStore.savePresets(presets)
-        flashBanner("已同步压感 \(Int((store.config.defaultPressureSensitivity * 100).rounded()))% / 稳定性 \(Int((store.config.defaultStrokeStabilization * 100).rounded()))% 到全部画笔（重开做题页生效或直接在底栏微调）")
+        NotificationCenter.default.post(name: .learningOSPencilPresetsDidChange, object: nil)
+        flashBanner("已实时同步压感 \(Int((store.config.defaultPressureSensitivity * 100).rounded()))% / 稳定性 \(Int((store.config.defaultStrokeStabilization * 100).rounded()))% 到全部画笔")
     }
 
     private func flashBanner(_ text: String) {

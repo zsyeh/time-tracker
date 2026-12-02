@@ -321,6 +321,11 @@ public struct AgentPushGroupDetailView: View {
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
                                             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                                        if DraftPresenceStore.shared.hasDraft(for: item.questionUuid, scope: "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)") {
+                                            Image(systemName: "pencil.tip.crop.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
+                                        }
                                         if item.isFavorite == true {
                                             Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
                                         }
@@ -367,7 +372,10 @@ public struct AgentPushGroupDetailView: View {
             }
         }
         .refreshable { await load() }
-        .task(id: summary.uuid) { await load() }
+        .task(id: summary.uuid) {
+            await DraftPresenceStore.shared.refresh(scopeKey: "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)")
+            await load()
+        }
         .onAppear {
             if detail != nil {
                 Task { await load() }

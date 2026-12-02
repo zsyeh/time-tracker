@@ -386,56 +386,182 @@ public struct SignalFormulaReviewView: View {
 
 public struct EICockpitView: View {
     @State private var cockpit: EICockpitResponse?
+    @State private var selectedCourseIndex: Int? = nil
 
     public init() {}
 
     public var body: some View {
-        List {
-            if let cp = cockpit {
-                Section("892 考纲总览") {
-                    LabeledContent("整体覆盖率", value: String(format: "%.1f%%", cp.coveragePercent))
-                    LabeledContent("到期复习知识点", value: "\(cp.dueCount)")
-                    HStack {
-                        gradeBadge("A", cp.counts["A"] ?? 0, .green)
-                        gradeBadge("B", cp.counts["B"] ?? 0, .blue)
-                        gradeBadge("C", cp.counts["C"] ?? 0, .orange)
-                        gradeBadge("D", cp.counts["D"] ?? 0, .red)
-                    }
-                }
+        ScrollViewReader { proxy in
+            List {
+                if let cp = cockpit {
+                    Section("892 考纲总览") {
+                        LabeledContent("整体覆盖率", value: String(format: "%.1f%%", cp.coveragePercent))
+                        LabeledContent("到期复习知识点", value: "\(cp.dueCount)")
+                        HStack {
+                            gradeBadge("A", cp.counts["A"] ?? 0, .green)
+                            gradeBadge("B", cp.counts["B"] ?? 0, .blue)
+                            gradeBadge("C", cp.counts["C"] ?? 0, .orange)
+                            gradeBadge("D", cp.counts["D"] ?? 0, .red)
+                        }
 
-                ForEach(cp.courses) { course in
-                    Section("\(course.label) · 覆盖 \(Int(course.coveragePercent.rounded()))%") {
-                        ForEach(course.topics) { topic in
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(topic.title).font(.subheadline)
-                                    if let qc = topic.questionCount {
-                                        Text("\(qc) 题").font(.caption2).foregroundStyle(.secondary)
+                        StackedMasteryBar(
+                            segments: gradeSegments(counts: cp.counts, totalTopics: nil),
+                            height: 10,
+                            showLegend: true,
+                            showPercentages: true
+                        )
+                        .padding(.vertical, 4)
+
+                        if cp.courses.count >= 3 {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("五科考纲雷达（覆盖率 vs A+B 掌握）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                PolygonRadarChart(
+                                    axes: cp.courses.map { course in
+                                        RadarAxisItem(
+                                            id: course.code,
+                                            label: course.label,
+                                            shortLabel: shortCourseName(course.label),
+                                            detail: "覆盖 \(Int(course.coveragePercent.rounded()))%"
+                                        )
+                                    },
+                                    series: [
+                                        RadarSeries(
+                                            name: "覆盖率",
+                                            color: .blue,
+                                            values: cp.courses.map(\.coveragePercent)
+                                        ),
+                                        RadarSeries(
+                                            name: "A+B 掌握",
+                                            color: .green,
+                                            values: cp.courses.map { courseABMasteryPercent($0) }
+                                        ),
+                                    ],
+                                    maxValue: 100,
+                                    selectedAxisIndex: selectedCourseIndex,
+                                    onSelectAxis: { idx in
+                                        guard idx >= 0, idx < cp.courses.count else { return }
+                                        selectedCourseIndex = idx
+                                        let targetId = "course-\(cp.courses[idx].code)"
+                                        withAnimation(.snappy) {
+                                            proxy.scrollTo(targetId, anchor: .top)
+                                        }
                                     }
-                                }
-                                Spacer()
-                                if let tid = topic.resolvedTopicId {
-                                    Menu(topic.grade ?? "未评") {
-                                        ForEach(["A", "B", "C", "D"], id: \.self) { g in
-                                            Button("评为 \(g)") {
-                                                Task { await updateTopicGrade(topicId: tid, grade: g) }
+                                )
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+
+                    ForEach(Array(cp.courses.enumerated()), id: \.element.id) { cIdx, course in
+                        let abPct = Int(courseABMasteryPercent(course).rounded())
+                        Section("\(course.label) · 覆盖 \(Int(course.coveragePercent.rounded()))% · A+B \(abPct)%") {
+                            StackedMasteryBar(
+                                segments: gradeSegments(counts: course.counts, totalTopics: course.topics.count),
+                                height: 9,
+                                showLegend: true,
+                                showPercentages: false
+                            )
+                            .padding(.vertical, 4)
+                            .id("course-\(course.code)")
+                            .listRowBackground(
+                                selectedCourseIndex == cIdx
+                                    ? Color.accentColor.opacity(0.08)
+                                    : Color(uiColor: .secondarySystemGroupedBackground)
+                            )
+
+                            ForEach(course.topics) { topic in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(topic.title).font(.subheadline)
+                                        HStack(spacing: 8) {
+                                            if let qc = topic.questionCount {
+                                                Text("\(qc) 题").font(.caption2).foregroundStyle(.secondary)
+                                            }
+                                            if topic.due == true {
+                                                Text("到期复习")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.orange)
                                             }
                                         }
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+                                    Spacer()
+                                    if let tid = topic.resolvedTopicId {
+                                        Menu(topic.grade ?? "未评") {
+                                            ForEach(["A", "B", "C", "D"], id: \.self) { g in
+                                                Button("评为 \(g)") {
+                                                    Haptics.success()
+                                                    Task { await updateTopicGrade(topicId: tid, grade: g) }
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(gradeTint(topic.grade))
+                                        .controlSize(.mini)
+                                        .ipadHover()
+                                    }
                                 }
+                                .ipadHover()
                             }
                         }
                     }
+                } else {
+                    ProgressView("加载 892 考纲驾驶舱…").frame(maxWidth: .infinity)
                 }
-            } else {
-                ProgressView("加载 892 考纲驾驶舱…").frame(maxWidth: .infinity)
+            }
+            .navigationTitle("892 驾驶舱")
+            .refreshable { await load() }
+            .task { await load() }
+        }
+    }
+
+    private func shortCourseName(_ label: String) -> String {
+        if label.contains("电路") { return "电路" }
+        if label.contains("信号") { return "信号" }
+        if label.contains("模拟") || label.contains("模电") { return "模电" }
+        if label.contains("数字") || label.contains("数电") { return "数电" }
+        if label.contains("通信") { return "通信" }
+        return String(label.prefix(4))
+    }
+
+    private func courseABMasteryPercent(_ course: EICockpitCourse) -> Double {
+        let a = course.counts["A"] ?? 0
+        let b = course.counts["B"] ?? 0
+        let c = course.counts["C"] ?? 0
+        let d = course.counts["D"] ?? 0
+        let denom = max(1, max(course.topics.count, a + b + c + d))
+        return Double(a + b) / Double(denom) * 100.0
+    }
+
+    private func gradeSegments(counts: [String: Int], totalTopics: Int?) -> [MasteryBarSegment] {
+        let a = counts["A"] ?? 0
+        let b = counts["B"] ?? 0
+        let c = counts["C"] ?? 0
+        let d = counts["D"] ?? 0
+        var segs = [
+            MasteryBarSegment(id: "A", label: "A", count: a, color: .green),
+            MasteryBarSegment(id: "B", label: "B", count: b, color: .blue),
+            MasteryBarSegment(id: "C", label: "C", count: c, color: .orange),
+            MasteryBarSegment(id: "D", label: "D", count: d, color: .red),
+        ]
+        if let totalTopics {
+            let unrated = max(0, totalTopics - (a + b + c + d))
+            if unrated > 0 {
+                segs.append(MasteryBarSegment(id: "U", label: "未评", count: unrated, color: .secondary.opacity(0.35)))
             }
         }
-        .navigationTitle("892 驾驶舱")
-        .refreshable { await load() }
-        .task { await load() }
+        return segs
+    }
+
+    private func gradeTint(_ grade: String?) -> Color {
+        switch grade {
+        case "A": return .green
+        case "B": return .blue
+        case "C": return .orange
+        case "D": return .red
+        default: return .secondary
+        }
     }
 
     private func gradeBadge(_ g: String, _ count: Int, _ color: Color) -> some View {
