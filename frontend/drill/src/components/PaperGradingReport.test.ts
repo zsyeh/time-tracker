@@ -46,6 +46,9 @@ describe('paper grading report',()=>{
   expect(host.textContent).toContain('译码器定义')
   expect(host.querySelector('.review-original-question')?.hasAttribute('open')).toBe(true)
   expect(host.querySelector('.review-original-answer')?.hasAttribute('open')).toBe(true)
+  // Color-coded score bar (<60% for 12.3/30 = 41% => rate-low) and lost-points badge (-17.7 分)
+  expect(host.querySelector('.subjects .score-track i')?.classList.contains('rate-low')).toBe(true)
+  expect(host.querySelector('.lost-points-badge')?.textContent).toBe('-17.7 分')
  })
 })
 

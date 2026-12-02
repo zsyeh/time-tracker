@@ -22,4 +22,6 @@ it('keeps one-click A/B/C/D saving and exposes selection and disclosure state', 
  expect(vi.mocked(api).mock.calls.find((call) => call[1]?.method === 'PATCH')).toEqual(['/api/drill/cockpit/topics/1/', { method: 'PATCH', body: JSON.stringify({ grade: 'B', reviewed: true }) }])
  expect(host.querySelector('.cockpit-recommend')?.textContent).toContain('Long actionable recommendation')
  expect(host.querySelector('.topic-due')).not.toBeNull()
+ expect(host.querySelectorAll('.mastery-stacked-bar b')).toHaveLength(5)
+ expect(host.querySelector('.mastery-legend')?.textContent).toContain('未覆盖')
 })

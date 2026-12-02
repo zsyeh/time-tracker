@@ -31,6 +31,7 @@ import { buildListContext, parseListContext, previewLocation, previewQuestionLoc
 import { armQuestionEntryCopy, takeQuestionEntryCopy } from '../lib/questionEntryCopy'
 import { getPreviewAnchor, getPreviewSession } from '../lib/collectionPreview'
 import StudyTimerGuard from '../components/StudyTimerGuard.vue'
+import { canvasFit, cycleScanFilter, scanFilter, scanFilterClass, scanFilterLabel, toggleCanvasFit } from '../lib/readerUiPreferences'
 
 const props = defineProps<{ uuid: string }>()
 const { t } = useUiPreferences()
@@ -224,6 +225,52 @@ const readerPreparing = ref(false)
 const rejectedReaderCache = new Set<string>()
 let readerSequence = 0
 const readerDocument = ref<{ uuid: string; key: string; title: string; images: Array<{ src: string; width: number; height: number }>; markdown: string }>({ uuid: '', key: '', title: '', images: [], markdown: '' })
+const splitOriginalAnswer = ref<QuestionDetail | null>(null)
+const hasSplitAnswer = computed(() => Boolean(question.value && (question.value.has_answer || question.value.answer_markdown || question.value.original_source?.has_answer)))
+const readerSplitProps = computed(() => {
+  const current = question.value
+  if (!current || !hasSplitAnswer.value || readerDocument.value.uuid !== props.uuid) {
+    return { canSplit: false, title: '', images: [] as Array<{ src: string; width: number; height: number }>, markdown: '' }
+  }
+  if (readerKind.value === 'question') {
+    const answerSource = (current.answer_assets.length || current.answer_markdown) ? current : splitOriginalAnswer.value
+    const assets = answerSource?.answer_assets || []
+    return {
+      canSplit: true,
+      title: `${typeText('参考答案', 'Answer')} · ${current.display_label}`,
+      images: assets.map(asset => ({ src: imageUrl(asset.url), width: asset.width, height: asset.height })),
+      markdown: answerSource?.answer_markdown || '',
+    }
+  }
+  const qAssets = questionAssets(current)
+  return {
+    canSplit: true,
+    title: `${typeText('题目', 'Question')} · ${current.display_label}`,
+    images: qAssets.map(asset => ({ src: imageUrl(asset.url), width: asset.width, height: asset.height })),
+    markdown: !qAssets.length ? current.prompt_text : '',
+  }
+})
+async function onReaderSplitChange(active: boolean) {
+  if (!active || !question.value) return
+  answerViewedThisRound.value = true
+  const current = question.value
+  if (
+    readerKind.value === 'question'
+    && !current.answer_assets.length
+    && !current.answer_markdown
+    && current.original_source?.has_answer
+    && !splitOriginalAnswer.value
+    && originalAnswerReader.value
+  ) {
+    const uuid = current.uuid
+    try {
+      const original = await originalAnswerReader.value.readFullscreenAnswer()
+      if (props.uuid === uuid && question.value?.uuid === uuid) splitOriginalAnswer.value = original
+    } catch {
+      // OriginalAnswer component surfaces error inline if needed.
+    }
+  }
+}
 function isReaderOpen() { return Boolean(questionReader.value?.isOpen) }
 function showReaderDocument(value: QuestionDetail, kind: ReaderKind = 'question', original?: QuestionDetail) {
   readerKind.value = kind
@@ -1401,6 +1448,7 @@ watch(() => [route.query.entry, route.query.list], () => {
   }
 })
 watch(() => props.uuid, (_uuid, previousUuid) => {
+  splitOriginalAnswer.value = null
   loadController?.abort()
   operationSequence += 1
   saving.value = false
@@ -1491,7 +1539,7 @@ onBeforeRouteLeave(() => {
 <template>
   <section class="page question-page">
     <StudyTimerGuard ref="studyTimerGuard" :workspace="runtimeWorkspace" v-model:mode="studyTimerMode" :context="props.uuid" />
-    <FullscreenReader ref="questionReader" hide-trigger :controls="readerControls" :content-key="readerDocument.key" :position-label="readerDocument.uuid === props.uuid ? specialPracticeLabel : ''" :title="[readerDocument.uuid === props.uuid ? specialPracticeLabel : '', readerDocument.title].filter(Boolean).join(' · ')" :images="readerDocument.images" :markdown="readerDocument.markdown" :prepare="prepareReader" :pending="readerNavigating && readerDocument.uuid !== props.uuid" :syncing="readerNavigating && readerDocument.uuid === props.uuid" :retryable="!question && !!error && pendingFullscreenTarget === props.uuid" @retry="load" @action="readerAction" @closed="readerClosed">
+    <FullscreenReader ref="questionReader" hide-trigger :controls="readerControls" :content-key="readerDocument.key" :position-label="readerDocument.uuid === props.uuid ? specialPracticeLabel : ''" :title="[readerDocument.uuid === props.uuid ? specialPracticeLabel : '', readerDocument.title].filter(Boolean).join(' · ')" :images="readerDocument.images" :markdown="readerDocument.markdown" :can-split="readerSplitProps.canSplit" :secondary-title="readerSplitProps.title" :secondary-images="readerSplitProps.images" :secondary-markdown="readerSplitProps.markdown" :prepare="prepareReader" :pending="readerNavigating && readerDocument.uuid !== props.uuid" :syncing="readerNavigating && readerDocument.uuid === props.uuid" :retryable="!question && !!error && pendingFullscreenTarget === props.uuid" @retry="load" @action="readerAction" @closed="readerClosed" @split-change="onReaderSplitChange">
       <template #timer><span :title="timingOmitted ? typeText('本次未记录用时','Duration omitted') : timingFinalized ? uiText('计时已保存') : uiText('本题用时')">{{ readerDocument.uuid !== props.uuid ? '…' : timingOmitted ? '—' : timingCountdown ? `${timingCountdown}s` : formattedQuestionTime }}</span></template>
       <template #recovery>
         <div v-if="timerSyncStatus==='offline'||timerSyncStatus==='conflict'||timingRecoveryResult||pendingAttemptResult" class="timing-recovery in-reader" role="status">
@@ -1546,11 +1594,13 @@ onBeforeRouteLeave(() => {
           </nav>
           <div class="asset-toolbar question-asset-toolbar">
             <button type="button" class="fullscreen-trigger inline-fullscreen-trigger" :title="typeText('题目全屏', 'Question full screen')" :aria-label="typeText('题目全屏', 'Question full screen')" @click="openReader('question')"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4" /></svg></button>
+            <button v-if="!question.source_context && questionAssets(question).length" type="button" class="canvas-fit-toggle" :class="{ active: canvasFit === 'width' }" :aria-pressed="canvasFit === 'width'" :title="typeText('切换适应整屏 / 适应页宽', 'Toggle fit screen / fit width')" @click="toggleCanvasFit">{{ canvasFit === 'fit' ? typeText('适应整屏', 'Fit screen') : typeText('适应页宽', 'Fit width') }}</button>
+            <button v-if="questionAssets(question).length || question.source_context" type="button" class="scan-filter-toggle" :class="{ active: scanFilter !== 'off' }" :data-scan-filter="scanFilter" :title="typeText('切换扫描图护眼滤镜：原图 / 柔和纸面 / 深色反色', 'Cycle scan filter: Original / Soft paper / Dark invert')" @click="cycleScanFilter">{{ scanFilterLabel(scanFilter) }}</button>
             <button v-if="questionAssets(question).length" class="copy-question-image" type="button" :disabled="imageCopyState === 'copying'" @click="copyQuestionImages">{{ imageCopyState === 'copying' ? uiText("正在复制…") : imageCopyState === 'copied' ? uiText("已复制题图 ✓") : uiText("复制题图") }}</button>
             <span v-if="imageCopyMessage" :class="{ error: imageCopyState === 'fallback' }">{{ uiText(imageCopyMessage) }}</span>
             <template v-if="imageCopyState === 'fallback'"><button type="button" @click="shareQuestionImage">{{ uiText("系统分享") }}</button><button type="button" @click="downloadQuestionImage">{{ uiText("下载 PNG") }}</button></template>
           </div>
-          <article class="question-canvas" :class="{ 'source-canvas': question.source_context, 'individual-source-canvas': question.original_source, 'fit-question-images': !question.source_context && questionAssets(question).length > 0 }">
+          <article class="question-canvas" :class="[scanFilterClass(scanFilter), { 'source-canvas': question.source_context, 'individual-source-canvas': question.original_source, 'fit-question-images': !question.source_context && questionAssets(question).length > 0 && canvasFit === 'fit', 'fit-width-images': !question.source_context && questionAssets(question).length > 0 && canvasFit === 'width' }]">
             <SourcePaperViewer v-if="question.source_context" ref="sourceViewer" :question="question" @select="selectSourceQuestion" />
             <template v-else>
               <template v-for="asset in questionAssets(question)" :key="asset.id">
@@ -1577,7 +1627,7 @@ onBeforeRouteLeave(() => {
             </button>
             <button type="button" class="fullscreen-trigger inline-fullscreen-trigger" :title="typeText('答案全屏', 'Answer full screen')" :aria-label="typeText('答案全屏', 'Answer full screen')" @click="openReader('answer')"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4" /></svg></button>
             </div>
-            <div v-if="answerOpen" class="answer-canvas">
+            <div v-if="answerOpen" class="answer-canvas" :class="scanFilterClass(scanFilter)">
               <div v-if="question.answer_assets.length" class="asset-toolbar answer-asset-toolbar">
                 <button type="button" @click="downloadAssets('answer', question.answer_assets)">{{ uiText("保存答案图片") }}</button>
               </div>
@@ -1705,7 +1755,14 @@ onBeforeRouteLeave(() => {
 .diagnosis-status.error { color: var(--danger); }
 .diagnosis-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
 .diagnosis-actions button, .independence-flags button, .method-note-link { min-height: 36px; padding: 8px; border: 0; border-radius: 6px; color: var(--text-secondary); background: transparent; font-size: 13px; cursor: pointer; }
-.diagnosis-actions button:hover, .independence-flags button:hover, .method-note-link:hover { background: var(--surface-hover, var(--bg-sidebar)); }
+.diagnosis-actions button:active, .independence-flags button:active, .method-note-link:active, .attempt-history > button:active, .question-save-actions button:active:not(:disabled), .question-topbar button:active:not(:disabled) { background: var(--surface-selected, var(--bg-surface-active)); }
+.scan-filter-toggle.active, .canvas-fit-toggle.active { color: var(--text-primary); border-color: var(--accent); background: var(--surface-selected, var(--bg-surface-active)); }
+@media (hover: hover) {
+  .diagnosis-actions button:hover, .independence-flags button:hover, .method-note-link:hover { background: var(--surface-hover, var(--bg-sidebar)); }
+  .attempt-history > button:hover { background: var(--surface-hover, var(--bg-sidebar)); }
+  .question-save-actions button:hover:not(:disabled) { background: var(--surface-hover, var(--bg-sidebar)); }
+  .question-topbar button:hover:not(:disabled) { background: var(--surface-hover, var(--bg-sidebar)); }
+}
 .diagnosis-body { display: grid; gap: 4px; min-width: 0; }
 .independence-flags { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .independence-flags button.active { color: var(--text-primary); background: var(--surface-selected, var(--bg-surface-active)); }
@@ -1720,7 +1777,6 @@ onBeforeRouteLeave(() => {
 .diagnosis-body > footer small { font-size: 12px; }
 .attempt-history { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 .attempt-history > button { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; min-height: 52px; padding: 8px; border: 0; border-radius: 6px; color: var(--text-primary); background: transparent; text-align: left; cursor: pointer; }
-.attempt-history > button:hover { background: var(--surface-hover, var(--bg-sidebar)); }
 .attempt-history > button span { display: grid; gap: 4px; }
 .attempt-history > button span:last-child { text-align: right; }
 .attempt-history p, .attempt-history small { margin: 4px 0; color: var(--text-secondary); font-size: 12px; }
@@ -1746,9 +1802,7 @@ onBeforeRouteLeave(() => {
 .method-restart input { min-width: 0; padding: 8px; color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 6px; }
 .question-save-actions button { border: 0; color: var(--text-secondary); background: transparent; font-size: 13px; }
 .question-save-actions button.active, .question-save-actions button + button.active { border: 0; color: var(--text-primary); background: var(--surface-selected, var(--bg-surface-active)); }
-.question-save-actions button:hover:not(:disabled) { background: var(--surface-hover, var(--bg-sidebar)); }
 .question-topbar button { border: 0; background: transparent; font-size: 13px; }
-.question-topbar button:hover:not(:disabled) { background: var(--surface-hover, var(--bg-sidebar)); }
 .note-field, .note-field textarea { font-size: 14px; }
 .note-field summary { border: 0; background: transparent; }
 .note-field summary small, .note-controls small { font-size: 12px; }

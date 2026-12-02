@@ -37,6 +37,32 @@ const title = computed(() => isEi ? uiText("EI 专业课 · 解题能力") : uiT
 
 function percentage(value: number | null) { return value === null ? '—' : `${value}%` }
 function dailyRate(correct: number, sample: number) { return sample ? Math.round(correct * 1000 / sample) / 10 : null }
+const trendHeading = computed(() => {
+  if (customStart.value && customEnd.value && data.value?.range) {
+    return `${data.value.range.start} — ${data.value.range.end} ${uiText("独立正确率趋势")}`
+  }
+  return `${uiText("最近")} ${days.value} ${uiText("天独立正确率趋势")}`
+})
+const maxErrorCount = computed(() => Math.max(1, ...(data.value?.error_distribution.map(row => row.count) || [])))
+const totalErrorCount = computed(() => (data.value?.error_distribution.reduce((sum, row) => sum + row.count, 0) || 0))
+function errorBarWidth(count: number) {
+  return count > 0 ? `${Math.round((count / maxErrorCount.value) * 100)}%` : '0%'
+}
+function errorShare(count: number) {
+  if (!totalErrorCount.value || count <= 0) return '0%'
+  return `${Math.round((count / totalErrorCount.value) * 100)}%`
+}
+function bulletTone(value: number | null, invert = false) {
+  if (value === null) return 'tone-empty'
+  if (invert) {
+    if (value >= 40) return 'tone-low'
+    if (value >= 20) return 'tone-mid'
+    return 'tone-high'
+  }
+  if (value >= 70) return 'tone-high'
+  if (value >= 50) return 'tone-mid'
+  return 'tone-low'
+}
 
 function option(): EChartsCoreOption {
   const payload = data.value!
@@ -202,19 +228,24 @@ watch(uiLanguage, () => { void renderChart() })
           <button @click="openErrors(['B2','B3'])"><small>{{ uiText("方法启动失败率") }}</small><strong>{{ percentage(data.metrics.method_start_failure_rate.value) }}</strong><span>{{ uiText("诊断样本") }} {{ data.metrics.method_start_failure_rate.sample }} {{ uiText("· 查看题目 →") }}</span></button>
           <article><small>{{ uiText("错误复发率") }}</small><strong>{{ percentage(data.metrics.error_recurrence_rate.value) }}</strong><span>{{ uiText("可比较题目") }} {{ data.metrics.error_recurrence_rate.sample }}</span></article>
         </div>
-        <h3>{{ uiText("最近 7 天独立正确率趋势") }}</h3>
+        <h3>{{ trendHeading }}</h3>
         <div ref="chartElement" class="ability-chart" role="img" :aria-label="uiText('首次与二次独立正确率趋势图')" />
       </section>
 
       <div class="diagnostic-grid">
         <section class="error-distribution">
           <header><div><h2>{{ uiText("错误分布") }}</h2></div><small>{{ uiText("只统计有明确主错误的作答") }}</small></header>
-          <button v-for="row in data.error_distribution" :key="row.code" :disabled="!row.count" @click="openErrors([row.code])"><b>{{ row.code }}</b><span><i :style="{ width: `${Math.min(100, row.count * 10)}%` }" /></span><strong>{{ row.count }}</strong></button>
+          <button v-for="row in data.error_distribution" :key="row.code" :disabled="!row.count" @click="openErrors([row.code])"><b>{{ row.code }}</b><span><i :style="{ width: errorBarWidth(row.count) }" /></span><strong>{{ row.count }}<small v-if="row.count"> ({{ errorShare(row.count) }})</small></strong></button>
         </section>
         <section class="course-table">
           <header><div><h2>{{ isEi ? uiText("五大学科能力对比") : uiText("题册能力对比") }}</h2></div></header>
           <div class="course-row heading"><span>{{ uiText("学科 / 题册") }}</span><span>{{ uiText("首次独立") }}</span><span>{{ uiText("方法失败") }}</span><span>{{ uiText("重做通过") }}</span></div>
-          <div v-for="course in data.courses" :key="course.code" class="course-row"><strong>{{ course.label }}</strong><span>{{ percentage(course.first_independent_accuracy) }}<small>n={{ course.first_sample }}</small></span><span>{{ percentage(course.method_failure_rate) }}</span><span>{{ percentage(course.redo_pass_rate) }}<small>n={{ course.redo_sample }}</small></span></div>
+          <div v-for="course in data.courses" :key="course.code" class="course-row">
+            <strong>{{ course.label }}</strong>
+            <span><em>{{ percentage(course.first_independent_accuracy) }}<small>n={{ course.first_sample }}</small></em><i class="metric-bullet" aria-hidden="true"><b :class="bulletTone(course.first_independent_accuracy)" :style="{ width: `${Math.min(100, Math.max(0, course.first_independent_accuracy ?? 0))}%` }" /></i></span>
+            <span><em>{{ percentage(course.method_failure_rate) }}</em><i class="metric-bullet" aria-hidden="true"><b :class="bulletTone(course.method_failure_rate, true)" :style="{ width: `${Math.min(100, Math.max(0, course.method_failure_rate ?? 0))}%` }" /></i></span>
+            <span><em>{{ percentage(course.redo_pass_rate) }}<small>n={{ course.redo_sample }}</small></em><i class="metric-bullet" aria-hidden="true"><b :class="bulletTone(course.redo_pass_rate)" :style="{ width: `${Math.min(100, Math.max(0, course.redo_pass_rate ?? 0))}%` }" /></i></span>
+          </div>
           <p v-if="!data.courses.length">{{ uiText("当前周期还没有带诊断信息的有效作答。") }}</p>
         </section>
       </div>
@@ -265,16 +296,26 @@ watch(uiLanguage, () => { void renderChart() })
 .error-distribution,.course-table { min-width:0; padding:20px 0; border:0; border-top:1px solid var(--border-subtle); border-radius:0; background:transparent; }
 .error-distribution>header,.course-table>header { display:flex; justify-content:space-between; align-items:end; gap:8px; margin-bottom:16px; }
 .error-distribution>header small { color:var(--text-secondary); font-size:12px; }
-.error-distribution>button { width:100%; min-height:42px; display:grid; grid-template-columns:34px 1fr 34px; align-items:center; gap:8px; padding:8px 0; border:0; border-top:1px solid var(--border-subtle); color:var(--text-primary); background:transparent; text-align:left; cursor:pointer; font-size:13px; }
-.error-distribution>button:hover:not(:disabled) { color:var(--accent); }
+.error-distribution>button { width:100%; min-height:42px; display:grid; grid-template-columns:34px minmax(0,1fr) auto; align-items:center; gap:8px; padding:8px 0; border:0; border-top:1px solid var(--border-subtle); color:var(--text-primary); background:transparent; text-align:left; cursor:pointer; font-size:13px; }
 .error-distribution>button:disabled { cursor:default; opacity:.45; }
-.error-distribution>button span { height:5px; border-radius:4px; background:var(--border-default); overflow:hidden; }
-.error-distribution>button i { display:block; height:100%; min-width:2px; background:var(--review); }
-.error-distribution>button strong { text-align:right; font-variant-numeric:tabular-nums; }
+.error-distribution>button span { height:6px; border-radius:4px; background:var(--border-default); overflow:hidden; }
+.error-distribution>button i { display:block; height:100%; min-width:2px; background:var(--review); transition:width .2s ease; }
+.error-distribution>button strong { min-width:68px; text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.error-distribution>button strong small { color:var(--text-secondary); font-weight:400; font-size:11px; }
 .course-row { display:grid; grid-template-columns:1.5fr repeat(3,1fr); align-items:center; gap:8px; padding:12px 3px; border-top:1px solid var(--border-subtle); font-size:13px; font-variant-numeric:tabular-nums; }
 .course-row.heading { border:0; color:var(--text-secondary); font-size:12px; }
-.course-row>span { display:grid; gap:2px; }
+.course-row>span { display:grid; gap:4px; min-width:0; }
+.course-row>span em { font-style:normal; display:flex; align-items:baseline; gap:4px; flex-wrap:wrap; }
 .course-row small { color:var(--text-secondary); font-size:12px; }
+.metric-bullet { display:block; height:5px; width:100%; border-radius:3px; background:var(--border-subtle); overflow:hidden; }
+.metric-bullet b { display:block; height:100%; border-radius:3px; transition:width .2s ease; }
+.metric-bullet b.tone-high { background:var(--mastered, #2e7d32); }
+.metric-bullet b.tone-mid { background:var(--review, #c69b46); }
+.metric-bullet b.tone-low { background:var(--danger, #c62828); }
+.metric-bullet b.tone-empty { background:transparent; }
+@media (hover: hover) {
+  .error-distribution>button:hover:not(:disabled) { color:var(--accent); }
+}
 .course-table>p,.diagnostic-notice { color:var(--text-secondary); font-size:12px; }
 .diagnostic-notice { margin:12px 2px; }
 .secondary-analysis { grid-template-columns:repeat(2,minmax(0,1fr)); }

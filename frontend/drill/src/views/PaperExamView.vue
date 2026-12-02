@@ -44,6 +44,16 @@ const remaining = computed(() => {
 })
 const clock = computed(() => `${Math.floor(remaining.value / 3600)}:${String(Math.floor(remaining.value / 60) % 60).padStart(2, '0')}:${String(remaining.value % 60).padStart(2, '0')}`)
 const images = computed(() => (answer.value ? item.value?.question.answer_assets : item.value?.question.question_assets)?.map(asset => ({ src: withWorkspacePrefix(asset.url), width: asset.width, height: asset.height })) || [])
+const canSplitReader = computed(() => canRevealAnswers.value && Boolean(item.value?.question.answer_assets?.length || item.value?.question.answer_markdown))
+const secondaryReaderImages = computed(() => {
+  if (!canSplitReader.value || !item.value) return []
+  const assets = answer.value ? item.value.question.question_assets : item.value.question.answer_assets
+  return (assets || []).map(asset => ({ src: withWorkspacePrefix(asset.url), width: asset.width, height: asset.height }))
+})
+const secondaryReaderMarkdown = computed(() => {
+  if (!canSplitReader.value || !item.value) return ''
+  return answer.value ? '' : (item.value.question.answer_markdown || '')
+})
 function practiceLocation() {
   return item.value ? previewQuestionLocation(context.value, { entry_id: `paper:${item.value.id}`, question_uuid: item.value.question.uuid, index: index.value }) : '/papers'
 }
@@ -207,7 +217,7 @@ onUnmounted(() => { removeShortcuts?.();window.clearInterval(timer); window.clea
         <div class="positions" aria-label="选择题号"><button v-for="(entry, n) in paper.items" :key="entry.position" :class="{ active: index === n, flagged: entry.question.mastery_state === 'review' || entry.user_answer.startsWith('不会做：') }" :aria-current="index === n ? 'step' : undefined" :disabled="replacing" @click="move(n)">{{ entry.position }}</button></div>
         <button :disabled="replacing || index === paper.items.length - 1" @click="move(index + 1)">下一题</button>
       </footer>
-      <FullscreenReader ref="reader" hide-trigger :title="`第 ${item.position} 题 · ${answer ? '答案' : '题目'}`" :images="images" :content-key="`${item.question.uuid}-${answer}`">
+      <FullscreenReader ref="reader" hide-trigger :title="`第 ${item.position} 题 · ${answer ? '答案' : '题目'}`" :images="images" :can-split="canSplitReader" :secondary-title="`第 ${item.position} 题 · ${answer ? '题目' : '答案'}`" :secondary-images="secondaryReaderImages" :secondary-markdown="secondaryReaderMarkdown" :content-key="`${item.question.uuid}-${answer}`">
         <template #timer><span :title="canRevealAnswers ? '考试已结束' : '考试剩余时间'">{{ canRevealAnswers ? '已结束' : clock }}</span></template>
         <template #actions><button :disabled="replacing || index === 0" @click="move(index - 1)">上一题</button><button :disabled="replacing || index === paper.items.length - 1" @click="move(index + 1)">下一题</button><button data-action="favorite" :aria-pressed="!!item.question.is_favorite" :disabled="favoriteSaving || replacing" @click="toggleFavorite">{{ item.question.is_favorite ? '已收藏' : '收藏' }}</button><button :disabled="replacing || sharing || favoriteSaving" @click="replaceQuestion">{{ replacing ? '更换中…' : '更换本题' }}</button></template>
         <template #recovery><p v-if="replaceError || error" class="replacement-feedback" role="alert">{{ replaceError || error }}</p></template>
