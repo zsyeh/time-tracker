@@ -712,7 +712,8 @@ public struct SprintBurndownAndStackedChart: View {
         .chartXSelection(value: $selectedDayNum)
         .chartYAxisLabel("剩余小时")
         .chartXAxis {
-            AxisMarks(values: .stride(by: Double(max(1, maxDay / 5)))) { value in
+            let xTicks = Array(stride(from: 0, through: maxDay, by: max(1, maxDay / 5)))
+            AxisMarks(values: xTicks) { value in
                 AxisGridLine()
                 AxisValueLabel {
                     if let v = value.as(Int.self) {
@@ -722,6 +723,38 @@ public struct SprintBurndownAndStackedChart: View {
             }
         }
         .frame(height: 196)
+    }
+
+    @ViewBuilder
+    private func stackedCallout(sel: Int, day: SprintDayPayload) -> some View {
+        let creditedText: String = LearningTime.formatMinutes(day.creditedMinutes)
+        let actualText: String = LearningTime.formatMinutes(day.actualMinutes)
+        let extraText: String = LearningTime.formatMinutes(day.extraMinutes)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("D\(sel) · \(day.date ?? "")")
+                    .font(.caption2.bold())
+                if day.complete {
+                    Text("达标")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.green)
+                }
+            }
+            Text("净学 \(creditedText) · 实际 \(actualText)")
+                .font(.caption2.monospacedDigit())
+            if day.extraMinutes > 0 {
+                Text("含额外计时 +\(extraText)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+        )
     }
 
     private func stackedChartView() -> some View {
@@ -757,31 +790,7 @@ public struct SprintBurndownAndStackedChart: View {
                         spacing: 4,
                         overflowResolution: .init(x: .fit(to: .chart), y: .disabled)
                     ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
-                                Text("D\(sel) · \(day.date ?? "")")
-                                    .font(.caption2.bold())
-                                if day.complete {
-                                    Text("达标")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.green)
-                                }
-                            }
-                            Text("净学 \(LearningTime.formatMinutes(day.creditedMinutes)) · 实际 \(LearningTime.formatMinutes(day.actualMinutes))")
-                                .font(.caption2.monospacedDigit())
-                            if day.extraMinutes > 0 {
-                                Text("含额外计时 +\(LearningTime.formatMinutes(day.extraMinutes))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
-                        )
+                        stackedCallout(sel: sel, day: day)
                     }
             }
         }
@@ -797,7 +806,8 @@ public struct SprintBurndownAndStackedChart: View {
         .chartXScale(domain: 1...maxDay)
         .chartXSelection(value: $selectedDayNum)
         .chartXAxis {
-            AxisMarks(values: .stride(by: Double(max(1, maxDay / 5)))) { value in
+            let xTicks = Array(stride(from: 1, through: maxDay, by: max(1, maxDay / 5)))
+            AxisMarks(values: xTicks) { value in
                 AxisGridLine()
                 AxisValueLabel {
                     if let v = value.as(Int.self) {

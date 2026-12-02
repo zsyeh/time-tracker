@@ -224,7 +224,8 @@ public struct PapersListView: View {
             .chartXScale(domain: 1...max(2, points.count))
             .chartXSelection(value: $selectedTrendIndex)
             .chartXAxis {
-                AxisMarks(values: .stride(by: Double(max(1, points.count / 5)))) { val in
+                let xTicks = Array(stride(from: 1, through: max(2, points.count), by: max(1, points.count / 5)))
+                AxisMarks(values: xTicks) { val in
                     AxisGridLine()
                     AxisValueLabel {
                         if let i = val.as(Int.self) {
