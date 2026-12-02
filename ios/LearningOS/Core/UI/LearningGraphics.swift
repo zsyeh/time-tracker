@@ -712,7 +712,7 @@ public struct SprintBurndownAndStackedChart: View {
         .chartXSelection(value: $selectedDayNum)
         .chartYAxisLabel("剩余小时")
         .chartXAxis {
-            AxisMarks(values: .stride(by: max(1, maxDay / 5))) { value in
+            AxisMarks(values: .stride(by: Double(max(1, maxDay / 5)))) { value in
                 AxisGridLine()
                 AxisValueLabel {
                     if let v = value.as(Int.self) {
@@ -797,7 +797,7 @@ public struct SprintBurndownAndStackedChart: View {
         .chartXScale(domain: 1...maxDay)
         .chartXSelection(value: $selectedDayNum)
         .chartXAxis {
-            AxisMarks(values: .stride(by: max(1, maxDay / 5))) { value in
+            AxisMarks(values: .stride(by: Double(max(1, maxDay / 5)))) { value in
                 AxisGridLine()
                 AxisValueLabel {
                     if let v = value.as(Int.self) {

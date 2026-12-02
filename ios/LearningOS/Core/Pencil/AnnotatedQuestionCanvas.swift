@@ -960,7 +960,9 @@ final class GoodNotesPKCanvasView: PKCanvasView {
 
         let delay = feelConfig.shapeRecognitionConfig.holdDurationSeconds
         let work = DispatchWorkItem { [weak self] in
-            self?.triggerHoldToShapeSnap()
+            MainActor.assumeIsolated {
+                self?.triggerHoldToShapeSnap()
+            }
         }
         holdTimerWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
