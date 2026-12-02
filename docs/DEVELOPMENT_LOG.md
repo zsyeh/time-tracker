@@ -278,7 +278,7 @@
 
 ## 2026-12-03：Learning OS 全端 iPadOS 体验、手写智能图形、数据可视化与 UX 深度升级（iOS v1.0.25 + Web 热上线）
 
-- 功能提交：`f178ca1`（Web 端 iPadOS 触控阅读器、题答分屏、暗色扫描件护眼与统计图形）、`433a3ae` + `f8444c5`（iOS `v1.0.25` / Build `26` 全套手写/图形/iPadOS 原生交互与可视化升级；分支 `feat/ios-native-app`，零数据库迁移、不修改题库或既有学习记录）。
+- 功能提交：`f178ca1`（Web 端 iPadOS 触控阅读器、题答分屏、暗色扫描件护眼与统计图形）、`433a3ae` + `f8444c5` + `34e7fe7`（iOS `v1.0.25` / Build `26` 全套手写/图形/iPadOS 原生交互、可视化与显式整数 X 轴刻度修复；分支 `feat/ios-native-app`，零数据库迁移、不修改题库或既有学习记录）。
 - **iPadOS 原生手写与几何图形 (`ios/LearningOS/Core/Pencil/`)**：
   - 新增 `ShapeRecognitionEngine.swift`：支持自由手写停顿 0.38s「一笔成形（Hold-to-Shape）」与工具栏独立图形制图模式（自动识别/直线/箭头与冲激 $\delta(t)$/虚线/直角电路导线/矩形/圆与椭圆/三角形/二维坐标轴），内置 15°/45°/90° 角度吸附、28pt 方格吸附、实时 `shapeGhostLayer` 橡皮筋预览、三重点 B 样条锁角原生矢量 `PKStroke` 合成，以及 2 阶撤销（撤销第 1 步还原原始手写笔迹，第 2 步移除）；
   - 新增 `ScanEyeCareFilter.swift`：基于 CoreImage 智能反色 + 180° 色相回旋 + 柔光灰底（`#1C1C1E`）滤镜，兼顾夜间护眼与红/蓝彩墨保真，并显式设置 `PKCanvasView.overrideUserInterfaceStyle` 根治深色模式下白底白墨与导出隐形缺陷；支持「深色护眼纸底导出」开关；
@@ -291,5 +291,5 @@
   - `FullscreenReader.vue` / `QuestionView.vue`：新增双指捏合焦点缩放（50%–350%）、双击 100%↔200% 切换、本地持久化（`learning.reader-ui.v1`，不改账号偏好白名单）暗色扫描件三档护眼（原图/柔和纸面/深色反色）、宽屏 `>=900px` 题答左右分屏（快捷键 `S`，严格遵守考试答案锁）与内联长图适应页宽滚动切换；
   - 数据图形与触控：升级 `SprintProgressPanel.vue` 语义分科双色条与 20 天每日冲刺条、`EiCockpitView.vue` 五段堆叠条、`DiagnosticDashboardView.vue` 归一化错误占比与动态周期标题、`PaperGradingReport.vue` 得分率配色与失分徽标，以及 `pointer: coarse` 触控热区提升与 `@media (hover: hover)` 防粘滞高亮。
 - **验证与双端交付**：
-  - iOS 原生 IPA：GitHub Actions [46954452622](https://github.com/zsyeh/time-tracker/actions/runs/46954452622)（3m57s）一次性通过 `XcodeGen`、全部 iOS 18 模拟器单元测试（含新增智能图形识别与矢量合成、双/三指防误触门控、旧版手感 JSON 兼容、护眼滤镜与 Pencil Pro Squeeze 单测）与 Release 归档；`LearningOS-v1.0.25-unsigned.ipa`（4,749,565 bytes，版本 `1.0.25` / Build `26`，SHA-256 `4c865a030b38737a2ad720d3318880a00552a645e968ed68d8f61e266e990e0c`）已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 全部通过）。原 `v1.0.24` IPA 保留供回滚。
+  - iOS 原生 IPA：GitHub Actions [46954981282](https://github.com/zsyeh/time-tracker/actions/runs/46954981282)（`34e7fe7`，7m36s）通过 `XcodeGen`、全部 iOS 18 模拟器单元测试（含新增智能图形识别与矢量合成、双/三指防误触门控、旧版手感 JSON 兼容、护眼滤镜与 Pencil Pro Squeeze 单测）与 Release 归档；`LearningOS-v1.0.25-unsigned.ipa`（4,750,179 bytes，版本 `1.0.25` / Build `26`，SHA-256 `1b9c891ad286881238aba7b407f66a3c192f5a6111fc6c45cf845149dd5f3b1d`）已上传 `Apple:LearningOS-IPA/` 并经 iCloud 回读校验（SHA-256、`unzip -tq` 与 `Info.plist` 全部通过）。原 `v1.0.24` IPA 保留供回滚。
   - Web 生产发布（`47.95.10.128`）：Vitest 全量 88/88 文件、485/485 用例通过（19.67s），Timer + Drill 双入口 `vue-tsc` 与串行 Vite 构建通过；用户/学习数据与 Schema 备份完成校验（`/var/snap/docker/common/time-tracker-ha/backups/ux-graphics-20261203/user-data.dump`，7.0M，`verify-exit.txt=0`）；不可变叠加镜像 `time-tracker-ha:20261203-ux-graphics-f8444c5` 上线且 `healthy`，`/accounts/login/` 200、匿名 API 403、`time-tracker-search-queue.timer` active，线上 `/static/app/index.html`（`3fe1b8d9...`）、`/static/drill/index.html`（`8a82d7a8...`）与新 JS 资源 HTTP 200 校验全部一致，磁盘余 11G；回滚脚本 `sh /var/snap/docker/common/time-tracker-ha/releases/ux-graphics-f8444c5/rollback.sh` 已验证可执行且保留旧镜像 `time-tracker-ha:20261201-agent-push-id-search-00916ac`。实体 iPadOS/Safari 实机交互与 Apple Pencil Pro 轻捏/悬停待安装体验验证。
