@@ -680,15 +680,14 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         selfHealStuckDrawingGestureIfNeeded(targetEnabled: shouldEnableDrawing)
         setDrawingEnabled(shouldEnableDrawing)
         applyTool(tool)
-        // Reclaim first responder cleanly for the active drawing surface without ever resigning
-        // ourselves if we are already first responder (resigns any TextField/Scribble focus automatically).
+        // Only the active drawing surface should manage window first-responder focus.
+        // Inactive/read-only sibling canvases (e.g. answer panel or background workspace behind fullscreen)
+        // must NEVER call `window?.endEditing(true)` and accidentally resign the active canvas!
         if shouldEnableDrawing && isActiveSurface && window != nil && !isHidden {
             if !isFirstResponder {
                 window?.endEditing(true)
                 _ = becomeFirstResponder()
             }
-        } else if !isFirstResponder {
-            window?.endEditing(true)
         }
     }
 
