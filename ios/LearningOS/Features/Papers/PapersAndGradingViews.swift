@@ -1,6 +1,11 @@
 import Charts
+import PencilKit
 import SwiftUI
 import UIKit
+
+private struct ActiveExamPaperSheetItem: Identifiable {
+    let id: String
+}
 
 // MARK: - Papers History & Blueprint Generator
 
@@ -12,6 +17,7 @@ public struct PapersListView: View {
     @State private var blueprints: [ExamBlueprint] = []
     @State private var showNewSheet: Bool = false
     @State private var isLoading: Bool = false
+    @State private var activeExamPaper: ActiveExamPaperSheetItem? = nil
 
     public init(workspace: LearningWorkspace, sessionStore: AppSessionStore) {
         self.workspace = workspace
@@ -42,8 +48,8 @@ public struct PapersListView: View {
                         }
 
                         HStack(spacing: 10) {
-                            NavigationLink {
-                                PaperExamRunnerView(workspace: workspace, paperUUID: paper.uuid, sessionStore: sessionStore)
+                            Button {
+                                activeExamPaper = ActiveExamPaperSheetItem(id: paper.uuid)
                             } label: {
                                 Label(paper.status == "completed" ? "查看卷面" : "继续作答", systemImage: "pencil.and.list.clipboard")
                                     .font(.caption.weight(.semibold))
@@ -90,6 +96,11 @@ public struct PapersListView: View {
             PaperNewSheet(blueprints: blueprints) { code, includeMastered, excludeReview, cooldown in
                 Task { await createPaper(code: code, includeMastered: includeMastered, excludeReview: excludeReview, cooldown: cooldown) }
             }
+        }
+        .fullScreenCover(item: $activeExamPaper, onDismiss: {
+            Task { await load() }
+        }) { target in
+            PaperExamRunnerView(workspace: workspace, paperUUID: target.id, sessionStore: sessionStore)
         }
     }
 
@@ -173,7 +184,7 @@ private struct PaperNewSheet: View {
     }
 }
 
-// MARK: - Paper Exam Runner (Live Countdown + Auto-Save + Omitted-Timing Marks + Preview/Share/PDF)
+// MARK: - Paper Exam Runner (Unified Fullscreen Practice Reader + Answer Lock + Live Countdown + Async Handwriting Sync)
 
 public struct PaperExamRunnerView: View {
     public let workspace: LearningWorkspace
@@ -185,24 +196,44 @@ public struct PaperExamRunnerView: View {
     @State private var itemImages: [UIImage] = []
     @State private var answerImages: [UIImage] = []
     @State private var isLoadingItem: Bool = false
+    @State private var isLoadingAnswerImages: Bool = false
+    @State private var itemLoadError: String?
     @State private var loadError: String?
+    @State private var itemLoadGeneration: Int = 0
+    @State private var localFallbackStartedAt: Date? = nil
+
+    // Apple Pencil overlay state (auto-synced to VPS via PencilDraftStore -> HandwritingSyncManager)
+    @State private var pencilController = PencilToolController()
+    @State private var overlayDrawing = PKDrawing()
+    @State private var overlayDrawingRevision: Int = 0
+    @State private var overlaySaveTask: Task<Void, Never>?
+
+    // Optional text answer draft & mastery/favorite overrides
     @State private var userAnswerDraft: String = ""
     @State private var savedAnswerDraft: String = ""
     @State private var autoSaveTask: Task<Void, Never>?
     @State private var masteryOverrides: [Int: String] = [:]
     @State private var favoriteOverrides: [Int: Bool] = [:]
     @State private var showAnswer: Bool = false
-    @State private var showPencilPad: Bool = false
+
+    // Sheets & Alerts
+    @State private var showExamNavigatorSheet: Bool = false
     @State private var showPreviewSheet: Bool = false
-    @State private var pencilController = PencilToolController()
     @State private var showEndExamConfirm: Bool = false
     @State private var exportedPDFURL: URL?
     @State private var statusMessage: String?
+    @State private var toastClearTask: Task<Void, Never>?
+
+    @Environment(\.dismiss) private var dismiss
 
     public init(workspace: LearningWorkspace, paperUUID: String, sessionStore: AppSessionStore) {
         self.workspace = workspace
         self.paperUUID = paperUUID
         self.sessionStore = sessionStore
+    }
+
+    private var draftScope: String {
+        "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)|paper_\(paperUUID)"
     }
 
     private var orderedItems: [ExamPaperItemPayload] {
@@ -220,269 +251,121 @@ public struct PaperExamRunnerView: View {
         return orderedItems.firstIndex(where: { $0.position == item.position })
     }
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            if let p = paper {
-                // Live Countdown + Prev/Next + Question Navigator Ribbon
-                VStack(spacing: 6) {
-                    HStack(spacing: 10) {
-                        ExamCountdownBadge(
-                            startedAt: p.startedAt,
-                            durationMinutes: p.durationMinutes ?? 180,
-                            isCompleted: isCompleted
-                        )
-                        Spacer()
-                        Button {
-                            navigateStep(-1)
-                        } label: {
-                            Label("上一题", systemImage: "chevron.left")
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled((currentIndex ?? 0) <= 0)
-                        .keyboardShortcut(.leftArrow, modifiers: [])
+    private var currentFavorite: Bool {
+        guard let item = currentItem else { return false }
+        return favoriteOverrides[item.position] ?? (item.question?.isFavorite ?? item.isFavorite ?? false)
+    }
 
-                        Button {
-                            navigateStep(1)
-                        } label: {
-                            Label("下一题", systemImage: "chevron.right")
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled((currentIndex ?? orderedItems.count) >= orderedItems.count - 1)
-                        .keyboardShortcut(.rightArrow, modifiers: [])
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
+    private var currentDetail: QuestionDetail? {
+        guard let item = currentItem else { return nil }
+        return QuestionDetail.fromExamItem(
+            item,
+            masteryOverride: masteryOverrides[item.position],
+            favoriteOverride: favoriteOverrides[item.position]
+        )
+    }
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(orderedItems) { item in
-                                let hasAnswer = item.position == selectedPos
-                                    ? !userAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    : (item.userAnswer?.isEmpty == false)
-                                Button("\(item.position)") {
-                                    switchPosition(to: item.position)
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(item.position == selectedPos ? .accentColor : (hasAnswer ? .green : .secondary))
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 6)
-                    }
+    private var currentBannerText: String? {
+        guard let item = currentItem else { return paper?.displayName }
+        let total = orderedItems.count
+        let scoreStr = item.score.map { " · \(String(format: "%.0f", $0))分" } ?? ""
+        return "第 \(item.position)/\(total) 题\(scoreStr)"
+    }
+
+    @ViewBuilder
+    private var examTopBarActions: some View {
+        HStack(spacing: 5) {
+            Button {
+                showExamNavigatorSheet = true
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("题号导航与试卷工具")
+
+            if !isCompleted {
+                Button("交卷") {
+                    showEndExamConfirm = true
                 }
-                .background(.bar)
-
-                if let item = currentItem {
-                    let currentMastery = masteryOverrides[item.position] ?? item.resolvedMasteryState
-                    let currentFav = favoriteOverrides[item.position] ?? (item.question?.isFavorite ?? item.isFavorite ?? false)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("第 \(item.position) 题 · \(item.resolvedLabel)").font(.headline)
-                                    if !item.resolvedDocument.isEmpty {
-                                        Text("\(item.resolvedDocument)\(item.resolvedTopic.isEmpty ? "" : " · \(item.resolvedTopic)")")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                QuestionStateBadge(state: currentMastery)
-                                if let score = item.score {
-                                    Text("\(String(format: "%.0f", score)) 分")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                        .foregroundStyle(.tint)
-                                }
-                            }
-
-                            // Omitted-timing quick mastery & favorite bar (M / N / U / F, 1:1 Web parity)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    Button {
-                                        Task { await submitOmittedMastery(item: item, result: "correct") }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "checkmark")
-                                            Text("掌握 (M)")
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color.green, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .keyboardShortcut("m", modifiers: [])
-
-                                    Button {
-                                        Task { await submitOmittedMastery(item: item, result: "review") }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "arrow.counterclockwise")
-                                            Text("待复习 (N)")
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(Color(red: 0.85, green: 0.52, blue: 0.04), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .keyboardShortcut("n", modifiers: [])
-
-                                    Button {
-                                        Task { await undoOmittedMastery(item: item) }
-                                    } label: {
-                                        Label("撤销 (U)", systemImage: "arrow.uturn.backward")
-                                            .font(.caption.weight(.medium))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .keyboardShortcut("u", modifiers: [])
-
-                                    Button {
-                                        Task { await toggleItemFavorite(item: item, currentFav: currentFav) }
-                                    } label: {
-                                        Label(currentFav ? "已收藏" : "收藏 (F)", systemImage: currentFav ? "star.fill" : "star")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(currentFav ? .orange : .primary)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .keyboardShortcut("f", modifiers: [])
-                                }
-                            }
-
-                            if let statusMessage {
-                                Text(statusMessage).font(.caption).foregroundStyle(.green)
-                            }
-
-                            if isLoadingItem && itemImages.isEmpty {
-                                ProgressView("正在加载题图…")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 40)
-                            } else if !itemImages.isEmpty {
-                                ForEach(Array(itemImages.enumerated()), id: \.offset) { _, img in
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .background(Color.white)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                                }
-                            } else if !item.resolvedPromptText.isEmpty {
-                                AdaptiveGlassCard {
-                                    KaTeXMarkdownView(markdown: item.resolvedPromptText).frame(minHeight: 160)
-                                }
-                            }
-
-                            if showPencilPad {
-                                MultiPageScratchpadView(
-                                    scope: "\(APIClient.shared.cacheScopePrefix)|paper_\(paperUUID)",
-                                    questionUUID: item.resolvedQuestionUUID,
-                                    controller: pencilController
-                                )
-                                .frame(height: 440)
-                                .clipShape(RoundedRectangle(cornerRadius: 14))
-                                .pencilHardwareInteraction(controller: pencilController)
-                            }
-
-                            AdaptiveGlassCard {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack {
-                                        Text("本题作答 / 备注（自动保存）").font(.subheadline.weight(.semibold))
-                                        Spacer()
-                                        if userAnswerDraft != savedAnswerDraft {
-                                            Text("待保存…").font(.caption2).foregroundStyle(.orange)
-                                        }
-                                    }
-                                    TextEditor(text: $userAnswerDraft)
-                                        .frame(minHeight: 90)
-                                        .onChange(of: userAnswerDraft) { _, newVal in
-                                            guard newVal != savedAnswerDraft else { return }
-                                            scheduleAnswerAutoSave(item: item)
-                                        }
-                                    HStack {
-                                        Button("立即保存") { Task { await saveItemAnswer(item) } }
-                                            .buttonStyle(.borderedProminent).controlSize(.small)
-                                        Spacer()
-                                        if !isCompleted {
-                                            Button("更换此题") { Task { await replaceItem(item) } }
-                                                .buttonStyle(.bordered).controlSize(.small)
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Strict Exam Answer Lock!
-                            if isCompleted {
-                                Button(showAnswer ? "隐藏标准答案" : "查看标准答案") {
-                                    showAnswer.toggle()
-                                    if showAnswer && answerImages.isEmpty {
-                                        Task { await loadAnswerImages(for: item) }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-
-                                if showAnswer {
-                                    ForEach(Array(answerImages.enumerated()), id: \.offset) { _, img in
-                                        Image(uiImage: img).resizable().aspectRatio(contentMode: .fit)
-                                            .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }
-                                    if !item.resolvedAnswerMarkdown.isEmpty {
-                                        KaTeXMarkdownView(markdown: item.resolvedAnswerMarkdown).frame(minHeight: 160)
-                                    }
-                                }
-                            } else {
-                                Label("考试未结束：标准答案已锁定（交卷后解锁）", systemImage: "lock.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        .padding(16)
-                    }
-                }
-            } else if let loadError {
-                ContentUnavailableView("试卷加载失败", systemImage: "exclamationmark.triangle", description: Text(loadError))
-                    .padding(.top, 40)
-            } else {
-                ProgressView("加载试卷…").padding(.top, 60)
+                .font(.caption2.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.mini)
             }
         }
-        .navigationTitle(paper?.displayName ?? "考试进行中")
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { showPencilPad.toggle() } label: {
-                    Label("草稿纸", systemImage: showPencilPad ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle")
-                }
+    }
 
-                Menu {
-                    Button { showPreviewSheet = true } label: { Label("整卷预览", systemImage: "rectangle.grid.1x2") }
-                    Button { Task { await sharePaperLink() } } label: { Label("分享整卷（域名链接）", systemImage: "link") }
-                    Button { Task { await exportPDF(kind: "questions") } } label: { Label("导出试题卷 PDF", systemImage: "doc.richtext") }
-                    if isCompleted {
-                        Button { Task { await exportPDF(kind: "solutions") } } label: { Label("导出解析卷 PDF", systemImage: "doc.text.magnifyingglass") }
+    public var body: some View {
+        Group {
+            if paper != nil {
+                FullscreenQuestionReaderView(
+                    workspace: workspace,
+                    detail: currentDetail,
+                    questionImages: itemImages,
+                    answerImages: answerImages,
+                    isLoadingQuestion: isLoadingItem,
+                    questionLoadError: itemLoadError,
+                    onRetryLoadQuestion: { Task { await syncSelectedItem() } },
+                    isLoadingAnswerImages: isLoadingAnswerImages,
+                    isAnswerLocked: !isCompleted,
+                    overlayDrawing: $overlayDrawing,
+                    drawingRevision: overlayDrawingRevision,
+                    pencilController: pencilController,
+                    timerEngine: nil,
+                    customTimerBadge: AnyView(
+                        ExamCountdownBadge(
+                            startedAt: paper?.startedAt,
+                            completedAt: paper?.completedAt,
+                            durationMinutes: paper?.durationMinutes ?? 180,
+                            isCompleted: isCompleted,
+                            fallbackStart: localFallbackStartedAt
+                        )
+                    ),
+                    examTopBarTrailing: AnyView(examTopBarActions),
+                    onTitleTap: { showExamNavigatorSheet = true },
+                    onDismissRequested: {
+                        flushBeforeExit()
+                        dismiss()
+                    },
+                    showAnswer: $showAnswer,
+                    isFavorite: currentFavorite,
+                    specialPracticeBanner: currentBannerText,
+                    toastMessage: statusMessage,
+                    canGoPrevious: (currentIndex ?? 0) > 0,
+                    canGoNext: (currentIndex ?? orderedItems.count) < orderedItems.count - 1,
+                    onOverlayChanged: { scheduleOverlaySave($0) },
+                    onAction: { handleFullscreenAction($0) }
+                )
+            } else if let loadError {
+                VStack(spacing: 14) {
+                    ContentUnavailableView("试卷加载失败", systemImage: "exclamationmark.triangle", description: Text(loadError))
+                    HStack(spacing: 12) {
+                        Button("重试") { Task { await loadPaper() } }
+                            .buttonStyle(.borderedProminent)
+                        Button("返回") { dismiss() }
+                            .buttonStyle(.bordered)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
                 }
-
-                if !isCompleted {
-                    Button("结束交卷") { showEndExamConfirm = true }
-                        .tint(.red)
+                .padding()
+            } else {
+                VStack(spacing: 14) {
+                    ProgressView("加载试卷…")
+                    Button("取消") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .systemBackground))
             }
         }
         .alert("确定结束考试并解锁答案？", isPresented: $showEndExamConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认交卷", role: .destructive) { Task { await completePaper() } }
+        }
+        .sheet(isPresented: $showExamNavigatorSheet) {
+            examNavigatorSheet
         }
         .sheet(isPresented: $showPreviewSheet) {
             NavigationStack {
@@ -507,14 +390,220 @@ public struct PaperExamRunnerView: View {
         }
         .task { await loadPaper() }
         .onChange(of: selectedPos) { _, _ in Task { await syncSelectedItem() } }
+        .onChange(of: showAnswer) { _, isShowing in
+            if isShowing && isCompleted, let item = currentItem, answerImages.isEmpty {
+                Task { await loadAnswerImages(for: item) }
+            }
+        }
         .onDisappear {
-            if let item = currentItem, userAnswerDraft != savedAnswerDraft {
-                Task { await saveItemAnswer(item) }
+            flushBeforeExit()
+        }
+    }
+
+    @ViewBuilder
+    private var examNavigatorSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let p = paper {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(p.displayName).font(.headline)
+                                Text("共 \(orderedItems.count) 题 · \(isCompleted ? "已交卷" : "考试进行中（答案已锁定）")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            ExamCountdownBadge(
+                                startedAt: p.startedAt,
+                                completedAt: p.completedAt,
+                                durationMinutes: p.durationMinutes ?? 180,
+                                isCompleted: isCompleted,
+                                fallbackStart: localFallbackStartedAt
+                            )
+                        }
+                    }
+
+                    // Question number grid
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 8)], spacing: 8) {
+                        ForEach(orderedItems) { item in
+                            let hasAnswer = item.position == selectedPos
+                                ? !userAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                : (item.userAnswer?.isEmpty == false)
+                            Button {
+                                showExamNavigatorSheet = false
+                                switchPosition(to: item.position)
+                            } label: {
+                                Text("\(item.position)")
+                                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(item.position == selectedPos ? .accentColor : (hasAnswer ? .green : .secondary.opacity(0.35)))
+                        }
+                    }
+
+                    if let item = currentItem {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("第 \(item.position) 题文字备注 / 答案（可选）")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if userAnswerDraft != savedAnswerDraft {
+                                    Text("待保存…").font(.caption2).foregroundStyle(.orange)
+                                }
+                            }
+                            TextEditor(text: $userAnswerDraft)
+                                .frame(minHeight: 88)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
+                                .onChange(of: userAnswerDraft) { _, newVal in
+                                    guard newVal != savedAnswerDraft else { return }
+                                    scheduleAnswerAutoSave(item: item)
+                                }
+                            HStack {
+                                Button("立即保存") { Task { await saveItemAnswer(item) } }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                Spacer()
+                                if !isCompleted {
+                                    Button("更换此题") {
+                                        showExamNavigatorSheet = false
+                                        Task { await replaceItem(item) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    VStack(spacing: 10) {
+                        Button {
+                            showExamNavigatorSheet = false
+                            showPreviewSheet = true
+                        } label: {
+                            Label("整卷预览", systemImage: "rectangle.grid.1x2").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                showExamNavigatorSheet = false
+                                Task { await sharePaperLink() }
+                            } label: {
+                                Label("分享整卷", systemImage: "link").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                showExamNavigatorSheet = false
+                                Task { await exportPDF(kind: "questions") }
+                            } label: {
+                                Label("试题 PDF", systemImage: "doc.richtext").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+
+                            if isCompleted {
+                                Button {
+                                    showExamNavigatorSheet = false
+                                    Task { await exportPDF(kind: "solutions") }
+                                } label: {
+                                    Label("解析 PDF", systemImage: "doc.text.magnifyingglass").frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("试卷导航与工具")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showExamNavigatorSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func showToast(_ message: String) {
+        statusMessage = message
+        toastClearTask?.cancel()
+        toastClearTask = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            if statusMessage == message {
+                statusMessage = nil
             }
         }
     }
 
+    private func handleFullscreenAction(_ action: FullscreenQuickAction) {
+        guard let item = currentItem else { return }
+        switch action {
+        case .previous:
+            navigateStep(-1)
+        case .next:
+            navigateStep(1)
+        case .mastered:
+            Task { await submitOmittedMastery(item: item, result: "correct") }
+        case .review:
+            Task { await submitOmittedMastery(item: item, result: "review") }
+        case .undo:
+            Task { await undoOmittedMastery(item: item) }
+        case .toggleFavorite:
+            Task { await toggleItemFavorite(item: item, currentFav: currentFavorite) }
+        case .copyImage:
+            if let img = ImageStitcher.stitchVertically(images: itemImages, scaleMultiplier: CGFloat(sessionStore.copyImageScale)) {
+                ImageStitcher.copyToPasteboard(image: img)
+                showToast("已复制纯题图到剪贴板")
+            } else {
+                showToast("暂无可复制的题图")
+            }
+        case .copyAnnotatedImage:
+            Task { await copyAnnotatedCompositeToClipboard() }
+        case .exportDraft:
+            Task { await exportHandwrittenDraft() }
+        }
+    }
+
+    private func flushBeforeExit() {
+        flushOverlaySaveImmediately()
+        if let item = currentItem, userAnswerDraft != savedAnswerDraft {
+            autoSaveTask?.cancel()
+            Task { await saveItemAnswer(item) }
+        }
+    }
+
+    private func scheduleOverlaySave(_ drawing: PKDrawing) {
+        overlaySaveTask?.cancel()
+        guard let uuid = currentItem?.resolvedQuestionUUID, !uuid.isEmpty else { return }
+        let scope = draftScope
+        overlaySaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            await PencilDraftStore.shared.saveOverlayDrawing(drawing, scope: scope, questionUUID: uuid)
+        }
+    }
+
+    private func flushOverlaySaveImmediately() {
+        overlaySaveTask?.cancel()
+        guard let uuid = currentItem?.resolvedQuestionUUID, !uuid.isEmpty else { return }
+        let drawing = overlayDrawing
+        let scope = draftScope
+        Task {
+            await PencilDraftStore.shared.saveOverlayDrawing(drawing, scope: scope, questionUUID: uuid)
+        }
+    }
+
     private func switchPosition(to newPos: Int) {
+        guard newPos != selectedPos else { return }
+        flushOverlaySaveImmediately()
         if let item = currentItem, userAnswerDraft != savedAnswerDraft {
             autoSaveTask?.cancel()
             Task { await saveItemAnswer(item) }
@@ -537,16 +626,28 @@ public struct PaperExamRunnerView: View {
                 path: "/api/drill/papers/\(paperUUID)/",
                 workspace: workspace
             )
-            // Web parity: auto-start exam timer if not started yet
+            // Ensure exam timer starts immediately on server (with 1 retry + local fallback so timer never freezes).
             if loaded.status != "completed" && loaded.startedAt == nil {
-                if let started = try? await APIClient.shared.request(
-                    ExamPaperSummary.self,
-                    method: "PATCH",
-                    path: "/api/drill/papers/\(paperUUID)/",
-                    workspace: workspace,
-                    jsonBody: ["action": "start"]
-                ) {
-                    loaded = started
+                var startedResp: ExamPaperSummary? = nil
+                for attempt in 0..<2 {
+                    if let started = try? await APIClient.shared.request(
+                        ExamPaperSummary.self,
+                        method: "PATCH",
+                        path: "/api/drill/papers/\(paperUUID)/",
+                        workspace: workspace,
+                        jsonBody: ["action": "start"]
+                    ) {
+                        startedResp = started
+                        break
+                    }
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(400))
+                    }
+                }
+                if let startedResp {
+                    loaded = startedResp
+                } else if localFallbackStartedAt == nil {
+                    localFallbackStartedAt = Date()
                 }
             }
             paper = loaded
@@ -564,18 +665,85 @@ public struct PaperExamRunnerView: View {
     }
 
     private func syncSelectedItem() async {
+        itemLoadGeneration += 1
+        let gen = itemLoadGeneration
         showAnswer = false
         answerImages = []
+        itemLoadError = nil
+
         guard let item = currentItem else { return }
         userAnswerDraft = item.userAnswer ?? ""
         savedAnswerDraft = userAnswerDraft
+
+        let uuid = item.resolvedQuestionUUID
+        let scope = draftScope
+        let loadedDrawing = await PencilDraftStore.shared.loadOverlayDrawing(scope: scope, questionUUID: uuid)
+        guard gen == itemLoadGeneration else { return }
+        overlayDrawing = loadedDrawing
+        overlayDrawingRevision += 1
+
         isLoadingItem = true
-        itemImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedQuestionAssets, workspace: workspace)
+        let assets = item.resolvedQuestionAssets
+        let imgs = await MediaDiskCache.shared.loadImagesParallel(assets: assets, workspace: workspace)
+        guard gen == itemLoadGeneration else { return }
+        itemImages = imgs
         isLoadingItem = false
+        if imgs.isEmpty && !assets.isEmpty && item.resolvedPromptText.isEmpty {
+            itemLoadError = "题图加载失败，请检查网络后重试"
+        }
     }
 
     private func loadAnswerImages(for item: ExamPaperItemPayload) async {
+        guard isCompleted else { return }
+        isLoadingAnswerImages = true
+        defer { isLoadingAnswerImages = false }
         answerImages = await MediaDiskCache.shared.loadImagesParallel(assets: item.resolvedAnswerAssets, workspace: workspace)
+    }
+
+    private func copyAnnotatedCompositeToClipboard() async {
+        let images = itemImages
+        let drawing = overlayDrawing
+        guard !images.isEmpty || !drawing.strokes.isEmpty else {
+            showToast("暂无可复制的题图与批注")
+            return
+        }
+        let rendered: UIImage? = await Task.detached(priority: .userInitiated) {
+            ImageStitcher.renderHandwrittenDraftImage(
+                questionImages: images,
+                drawing: drawing,
+                includeQuestionImages: true
+            )
+        }.value
+        guard let img = rendered else {
+            showToast("批注图渲染失败")
+            return
+        }
+        ImageStitcher.copyToPasteboard(image: img)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已复制原题 + 批注图到剪贴板")
+    }
+
+    private func exportHandwrittenDraft() async {
+        let images = itemImages
+        let drawing = overlayDrawing
+        guard !drawing.strokes.isEmpty else {
+            showToast("当前题目暂无手写笔迹")
+            return
+        }
+        let includeQuestion = pencilController.draftExportIncludeQuestion
+        let rendered: UIImage? = await Task.detached(priority: .userInitiated) {
+            ImageStitcher.renderHandwrittenDraftImage(
+                questionImages: images,
+                drawing: drawing,
+                includeQuestionImages: includeQuestion
+            )
+        }.value
+        guard let img = rendered else {
+            showToast("草稿渲染失败")
+            return
+        }
+        ImageStitcher.copyToPasteboard(image: img)
+        showToast("已导出手写草稿到剪贴板")
     }
 
     private func scheduleAnswerAutoSave(item: ExamPaperItemPayload) {
@@ -600,7 +768,7 @@ public struct PaperExamRunnerView: View {
             summary: "保存试卷第 \(item.position) 题作答"
         )
         savedAnswerDraft = draftToSave
-        statusMessage = "第 \(item.position) 题作答已保存"
+        showToast("第 \(item.position) 题备注已保存")
     }
 
     private func submitOmittedMastery(item: ExamPaperItemPayload, result: String) async {
@@ -621,7 +789,7 @@ public struct PaperExamRunnerView: View {
             idempotencyKey: submissionKey
         )
         masteryOverrides[item.position] = result == "correct" ? "mastered" : "review"
-        statusMessage = result == "correct" ? "第 \(item.position) 题已标记掌握（不计入单题时长）" : "第 \(item.position) 题已标记待复习（不计入单题时长）"
+        showToast(result == "correct" ? "第 \(item.position) 题已标记掌握" : "第 \(item.position) 题已标记待复习")
     }
 
     private func undoOmittedMastery(item: ExamPaperItemPayload) async {
@@ -633,7 +801,7 @@ public struct PaperExamRunnerView: View {
             workspace: workspace
         )
         masteryOverrides[item.position] = "unattempted"
-        statusMessage = "已撤销第 \(item.position) 题最近一次标记"
+        showToast("已撤销第 \(item.position) 题最近一次标记")
     }
 
     private func toggleItemFavorite(item: ExamPaperItemPayload, currentFav: Bool) async {
@@ -651,10 +819,11 @@ public struct PaperExamRunnerView: View {
             ],
             summary: nextFav ? "收藏卷面题目" : "取消收藏卷面题目"
         )
-        statusMessage = nextFav ? "已收藏第 \(item.position) 题" : "已取消收藏第 \(item.position) 题"
+        showToast(nextFav ? "已收藏第 \(item.position) 题" : "已取消收藏第 \(item.position) 题")
     }
 
     private func replaceItem(_ item: ExamPaperItemPayload) async {
+        flushOverlaySaveImmediately()
         if userAnswerDraft != savedAnswerDraft {
             await saveItemAnswer(item)
         }
@@ -666,12 +835,13 @@ public struct PaperExamRunnerView: View {
             jsonBody: ["expected_question_uuid": item.resolvedQuestionUUID]
         ) {
             paper = updated
-            statusMessage = "已替换第 \(item.position) 题"
+            showToast("已替换第 \(item.position) 题")
             await syncSelectedItem()
         }
     }
 
     private func completePaper() async {
+        flushOverlaySaveImmediately()
         if let item = currentItem, userAnswerDraft != savedAnswerDraft {
             await saveItemAnswer(item)
         }
@@ -683,7 +853,7 @@ public struct PaperExamRunnerView: View {
             jsonBody: ["action": "complete"]
         )
         await loadPaper()
-        statusMessage = "已交卷并解锁标准答案"
+        showToast("已交卷，答案已解锁")
     }
 
     private func sharePaperLink() async {
@@ -695,7 +865,7 @@ public struct PaperExamRunnerView: View {
         ) {
             let canonical = APIClient.shared.canonicalShareURL(rawURL: resp.shareUrl, workspace: workspace)
             UIPasteboard.general.string = canonical
-            statusMessage = "已复制整卷域名分享：\(canonical)"
+            showToast("已复制整卷域名分享")
         }
     }
 
@@ -712,34 +882,54 @@ public struct PaperExamRunnerView: View {
     }
 }
 
-/// Isolated 1-second exam countdown timer so ticks never re-render the exam canvas.
+/// Isolated 1-second exam countdown (or count-up when untimed) timer so ticks never re-render the canvas.
 private struct ExamCountdownBadge: View {
     let startedAt: String?
+    let completedAt: String?
     let durationMinutes: Int
     let isCompleted: Bool
+    let fallbackStart: Date?
+
+    private static func formatHMS(_ totalSeconds: Int) -> String {
+        let absSec = max(0, totalSeconds)
+        let h = absSec / 3600
+        let m = (absSec % 3600) / 60
+        let s = absSec % 60
+        return String(format: "%d:%02d:%02d", h, m, s)
+    }
 
     var body: some View {
         if isCompleted {
-            Label("已交卷", systemImage: "checkmark.seal.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.green)
-        } else if let startedAt, let startDate = ISO8601DateParser.parse(startedAt) {
+            if let s = startedAt.flatMap(ISO8601DateParser.parse),
+               let e = completedAt.flatMap(ISO8601DateParser.parse) {
+                let elapsed = max(0, Int(e.timeIntervalSince(s)))
+                Label("已交卷 \(Self.formatHMS(elapsed))", systemImage: "checkmark.seal.fill")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.green)
+            } else {
+                Label("已交卷", systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
+            }
+        } else if let startDate = startedAt.flatMap(ISO8601DateParser.parse) ?? fallbackStart {
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                let totalSec = max(60, durationMinutes * 60)
-                let elapsed = Int(ctx.date.timeIntervalSince(startDate))
-                let remaining = totalSec - elapsed
-                let isOver = remaining < 0
-                let absSec = abs(remaining)
-                let h = absSec / 3600
-                let m = (absSec % 3600) / 60
-                let s = absSec % 60
-                let formatted = String(format: "%@%d:%02d:%02d", isOver ? "超时 +" : "", h, m, s)
-                Label(formatted, systemImage: isOver ? "exclamationmark.clock.fill" : "timer")
-                    .font(.caption.monospacedDigit().weight(.bold))
-                    .foregroundStyle(isOver ? .red : (remaining < 600 ? .orange : .primary))
+                let elapsed = max(0, Int(ctx.date.timeIntervalSince(startDate)))
+                if durationMinutes <= 0 {
+                    Label(Self.formatHMS(elapsed), systemImage: "stopwatch")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(.primary)
+                } else {
+                    let totalSec = durationMinutes * 60
+                    let remaining = totalSec - elapsed
+                    let isOver = remaining < 0
+                    let formatted = (isOver ? "超时 +" : "") + Self.formatHMS(abs(remaining))
+                    Label(formatted, systemImage: isOver ? "exclamationmark.clock.fill" : "timer")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(isOver ? .red : (remaining < 600 ? .orange : .primary))
+                }
             }
         } else {
-            Label("\(durationMinutes)m", systemImage: "timer")
+            Label(durationMinutes > 0 ? "\(durationMinutes)m" : "计时中", systemImage: "timer")
                 .font(.caption.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.secondary)
         }

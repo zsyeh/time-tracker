@@ -1222,3 +1222,62 @@ class QuestionSearchState(models.Model):
     ready = models.BooleanField(default=False)
     rebuild_last_pk = models.PositiveBigIntegerField(default=0)
     build_source_version = models.CharField(max_length=64, blank=True)
+
+
+class QuestionHandwriting(models.Model):
+    """Per-user Apple Pencil / handwritten draft synced asynchronously from mobile clients.
+
+    Stores both the native PencilKit binary (for cross-device reload) and a rendered
+    PNG preview (for fast Agent/human grading without requiring macOS/PencilKit).
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='question_handwritings',
+    )
+    question = models.ForeignKey(
+        Question,
+        on_delete=models.CASCADE,
+        related_name='handwritings',
+    )
+    workspace = models.CharField(
+        max_length=16,
+        choices=QuestionDocument.WORKSPACE_CHOICES,
+        default='drill',
+        db_index=True,
+    )
+    paper = models.ForeignKey(
+        ExamPaper,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='handwritings',
+    )
+    context_key = models.CharField(max_length=64, blank=True, default='')
+    slot = models.CharField(max_length=32, default='overlay')
+    drawing_data = models.BinaryField(blank=True, default=b'')
+    preview_png = models.BinaryField(blank=True, default=b'')
+    preview_width = models.PositiveIntegerField(default=0)
+    preview_height = models.PositiveIntegerField(default=0)
+    stroke_count = models.PositiveIntegerField(default=0)
+    content_sha256 = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    client_updated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        ordering = ('-updated_at', '-pk')
+        constraints = [
+            models.UniqueConstraint(
+                fields=('user', 'question', 'context_key', 'slot'),
+                name='drill_handwriting_user_q_ctx_slot_uniq',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=('user', 'workspace', 'updated_at'), name='drill_hw_user_ws_upd_idx'),
+            models.Index(fields=('user', 'paper'), name='drill_hw_user_paper_idx'),
+        ]
+
+    def __str__(self):
+        return f'Handwriting({self.user_id}, q={self.question_id}, {self.context_key or "practice"}:{self.slot})'

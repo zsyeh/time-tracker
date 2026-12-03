@@ -16,6 +16,12 @@ from .special_practice import SpecialPracticeDetailView, SpecialPracticeView
 from .diagnostic_views import (
     AttemptDiagnosisView, DiagnosticDashboardView, DiagnosticQuestionListView, ReviewPlanView,
 )
+from .handwriting_views import (
+    DrillHandwritingPreviewView,
+    DrillPaperHandwritingListView,
+    DrillQuestionHandwritingView,
+    DrillRecentHandwritingListView,
+)
 
 from .views import (
     DrillAssetView,
@@ -86,6 +92,7 @@ urlpatterns = [
     path('papers/<uuid:paper_uuid>/', DrillPaperDetailView.as_view(), name='drill_paper_detail'),
     path('papers/<uuid:paper_uuid>/items/<int:position>/grading/', PaperGradingItemView.as_view(), name='paper_grading_item'),
     path('papers/<uuid:paper_uuid>/review/', DrillPaperReviewView.as_view(), name='drill_paper_review'),
+    path('papers/<uuid:paper_uuid>/handwriting/', DrillPaperHandwritingListView.as_view(), name='drill_paper_handwriting'),
     path('papers/<uuid:paper_uuid>/share/', DrillPaperShareView.as_view(), name='drill_paper_share'),
     path(
         'papers/<uuid:paper_uuid>/pdf/<str:kind>/',
@@ -133,6 +140,21 @@ urlpatterns = [
         'questions/<uuid:question_uuid>/markers/',
         DrillQuestionMarkerView.as_view(),
         name='drill_question_markers',
+    ),
+    path(
+        'questions/<uuid:question_uuid>/handwriting/',
+        DrillQuestionHandwritingView.as_view(),
+        name='drill_question_handwriting',
+    ),
+    path(
+        'handwriting/recent/',
+        DrillRecentHandwritingListView.as_view(),
+        name='drill_handwriting_recent',
+    ),
+    path(
+        'handwriting/<int:handwriting_id>/preview.png',
+        DrillHandwritingPreviewView.as_view(),
+        name='drill_handwriting_preview',
     ),
     path('assets/<int:asset_id>/', DrillAssetView.as_view(), name='drill_asset'),
 ]

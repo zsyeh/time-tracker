@@ -1401,4 +1401,48 @@ final class LearningOSTests: XCTestCase {
         controller.toggleSystemToolPicker()
         XCTAssertNil(controller.activeFloatingPanel)
     }
+
+    @MainActor
+    func testHandwritingSyncScopeParsingAndExamQuestionDetailFactory() {
+        // 1. Normal practice scopes (drill & ei)
+        let drillScope = HandwritingSyncManager.parseScope("https://47.95.10.128|u1|drill")
+        XCTAssertEqual(drillScope.workspace, .drill)
+        XCTAssertNil(drillScope.paperUUID)
+        XCTAssertEqual(drillScope.contextKey, "")
+
+        let eiScope = HandwritingSyncManager.parseScope("https://47.95.10.128|u1|ei")
+        XCTAssertEqual(eiScope.workspace, .ei)
+        XCTAssertNil(eiScope.paperUUID)
+        XCTAssertEqual(eiScope.contextKey, "")
+
+        // 2. Exam paper scope preserves workspace + paper UUID
+        let examScope = HandwritingSyncManager.parseScope("https://47.95.10.128|u1|ei|paper_da29b2a0-1111-2222-3333-444455556666")
+        XCTAssertEqual(examScope.workspace, .ei)
+        XCTAssertEqual(examScope.paperUUID, "da29b2a0-1111-2222-3333-444455556666")
+        XCTAssertEqual(examScope.contextKey, "paper:da29b2a0-1111-2222-3333-444455556666")
+
+        // 3. ExamPaperItemPayload -> QuestionDetail factory maps label, mastery & favorite cleanly
+        let json = """
+        {
+          "position": 7,
+          "score": 10.0,
+          "question": {
+            "uuid": "6fac6cf8-0000-0000-0000-000000000007",
+            "display_label": "Question 07",
+            "source_label": "892-Q7",
+            "document": "892模电",
+            "topic": "放大电路",
+            "is_favorite": true,
+            "mastery_state": "review",
+            "question_assets": []
+          }
+        }
+        """
+        let item = try! JSONDecoder().decode(ExamPaperItemPayload.self, from: Data(json.utf8))
+        let detail = QuestionDetail.fromExamItem(item)
+        XCTAssertEqual(detail.uuid, "6fac6cf8-0000-0000-0000-000000000007")
+        XCTAssertEqual(detail.latestResult, "review")
+        XCTAssertEqual(detail.isFavorite, true)
+        XCTAssertEqual(detail.documentTitle, "892模电")
+    }
 }

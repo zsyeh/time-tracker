@@ -272,6 +272,82 @@ public final class APIClient {
         )
     }
 
+    public struct MultipartFilePart {
+        public let fieldName: String
+        public let filename: String
+        public let mimeType: String
+        public let data: Data
+
+        public init(fieldName: String, filename: String, mimeType: String, data: Data) {
+            self.fieldName = fieldName
+            self.filename = filename
+            self.mimeType = mimeType
+            self.data = data
+        }
+    }
+
+    public func requestMultipart(
+        method: String = "PUT",
+        path: String,
+        workspace: LearningWorkspace? = nil,
+        fields: [String: String] = [:],
+        files: [MultipartFilePart] = [],
+        includeAuth: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(key)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        for file in files {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(file.fieldName)\"; filename=\"\(file.filename)\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: \(file.mimeType)\r\n\r\n".data(using: .utf8)!)
+            body.append(file.data)
+            body.append("\r\n".data(using: .utf8)!)
+        }
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = try makeRequest(
+            method: method,
+            path: path,
+            workspace: workspace,
+            body: nil,
+            includeAuth: includeAuth
+        )
+        req.httpBody = body
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch let urlErr as URLError where
+            urlErr.code == .notConnectedToInternet ||
+            urlErr.code == .networkConnectionLost ||
+            urlErr.code == .timedOut ||
+            urlErr.code == .cannotConnectToHost ||
+            urlErr.code == .cannotFindHost {
+            throw APIError.offline
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.httpError(statusCode: 0, detail: "无效的 HTTP 响应")
+        }
+        let detail = Self.extractDetail(from: data)
+        if http.statusCode == 401 || (http.statusCode == 403 && detail.localizedCaseInsensitiveContains("mobile token")) {
+            if includeAuth {
+                DispatchQueue.main.async { [weak self] in self?.onUnauthorized?() }
+            }
+            throw APIError.unauthorized(detail)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw APIError.httpError(statusCode: http.statusCode, detail: detail)
+        }
+        return (data, http)
+    }
+
     public func requestEmpty(
         method: String,
         path: String,

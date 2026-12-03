@@ -330,6 +330,59 @@ public struct QuestionDetail: Codable, Identifiable {
     public var titleText: String {
         displayLabel ?? sourceLabel ?? String(uuid.prefix(8))
     }
+
+    public static func fromExamItem(
+        _ item: ExamPaperItemPayload,
+        masteryOverride: String? = nil,
+        favoriteOverride: Bool? = nil
+    ) -> QuestionDetail {
+        let mastery = masteryOverride ?? item.resolvedMasteryState
+        let latestResult: String? = (mastery == "mastered") ? "correct" : (mastery == "review" ? "review" : nil)
+        let isFav = favoriteOverride ?? item.question?.isFavorite ?? item.isFavorite ?? false
+        return QuestionDetail(
+            questionId: nil,
+            uuid: item.resolvedQuestionUUID,
+            displayLabel: "第 \(item.position) 题 · \(item.resolvedLabel)",
+            sourceLabel: item.question?.sourceLabel ?? item.label,
+            documentTitle: item.resolvedDocument,
+            document: item.resolvedDocument,
+            topicTitle: item.resolvedTopic,
+            topic: item.resolvedTopic,
+            promptText: item.resolvedPromptText,
+            latexText: item.question?.latexText,
+            contentMode: item.question?.contentMode,
+            questionType: item.question?.questionType,
+            typeGroup: nil,
+            latestResult: latestResult,
+            attemptCount: nil,
+            isFavorite: isFav,
+            reviewLater: false,
+            reviewOverdue: false,
+            note: item.userAnswer,
+            stateVersion: item.question?.stateVersion,
+            lastTimeSpentSeconds: nil,
+            lastTimedAt: nil,
+            markers: nil,
+            latestDiagnosis: nil,
+            reviewPlan: nil,
+            questionAssets: item.resolvedQuestionAssets,
+            answerAssets: item.resolvedAnswerAssets,
+            hasAnswer: !item.resolvedAnswerAssets.isEmpty || !item.resolvedAnswerMarkdown.isEmpty,
+            answerMarkdown: item.resolvedAnswerMarkdown,
+            previousQuestionUuid: nil,
+            nextQuestionUuid: nil,
+            sequentialNextQuestionUuid: nil,
+            nextOverdueReviewUuid: nil,
+            nextReviewUuid: nil,
+            previousOverdueReviewUuid: nil,
+            previousReviewUuid: nil,
+            nextUnattemptedQuestionUuid: nil,
+            previousUnattemptedQuestionUuid: nil,
+            sourceContext: nil,
+            originalSource: nil,
+            updatedAt: nil
+        )
+    }
 }
 
 public struct QuestionStatePayload: Codable {

@@ -580,8 +580,10 @@ public struct QuestionWorkspaceView: View {
 
             Spacer(minLength: 6)
 
-            // Right: Active Question Study Controls (Timer, Ink visibility, Drag, Primary Answer CTA)
+            // Right: Active Question Study Controls (Handwriting Sync, Timer, Ink visibility, Drag, Primary Answer CTA)
             HStack(spacing: 7) {
+                HandwritingSyncBadge()
+
                 QuestionTimerBadgeView(timerEngine: timerEngine)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)

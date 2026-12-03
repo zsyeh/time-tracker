@@ -102,11 +102,19 @@ public struct FullscreenQuestionReaderView: View {
     public let detail: QuestionDetail?
     public let questionImages: [UIImage]
     public let answerImages: [UIImage]
+    public var isLoadingQuestion: Bool = false
+    public var questionLoadError: String? = nil
+    public var onRetryLoadQuestion: (() -> Void)? = nil
     public var isLoadingAnswerImages: Bool = false
+    public var isAnswerLocked: Bool = false
     @Binding public var overlayDrawing: PKDrawing
     public var drawingRevision: Int = 0
     @Bindable public var pencilController: PencilToolController
-    public let timerEngine: WallTimerEngine
+    public let timerEngine: WallTimerEngine?
+    public var customTimerBadge: AnyView? = nil
+    public var examTopBarTrailing: AnyView? = nil
+    public var onTitleTap: (() -> Void)? = nil
+    public var onDismissRequested: (() -> Void)? = nil
     @Binding public var showAnswer: Bool
     public let isFavorite: Bool
     public let specialPracticeBanner: String?
@@ -150,6 +158,10 @@ public struct FullscreenQuestionReaderView: View {
         }
     }
 
+    private var effectiveShowAnswer: Bool {
+        showAnswer && !isAnswerLocked
+    }
+
     public var body: some View {
         ZStack(alignment: .bottom) {
             ZStack {
@@ -168,7 +180,7 @@ public struct FullscreenQuestionReaderView: View {
                             minimumZoomMultiplier: 0.4,
                             bottomContentInset: 48,
                             allowDrawing: true,
-                            isActiveSurface: !showAnswer,
+                            isActiveSurface: !effectiveShowAnswer,
                             infiniteVerticalWriting: true,
                             writingPaperStyle: pencilController.paperStyle,
                             onZoomMultiplierChanged: { newMult in
@@ -184,15 +196,44 @@ public struct FullscreenQuestionReaderView: View {
                                 .frame(minHeight: 320)
                                 .padding(16)
                         }
-                    } else {
+                    } else if let err = questionLoadError, !err.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            if let onRetryLoadQuestion {
+                                Button("重新加载") { onRetryLoadQuestion() }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(24)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if isLoadingQuestion || detail == nil {
                         ProgressView("加载题目…")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: 12) {
+                            Text("本题题图加载为空")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if let onRetryLoadQuestion {
+                                Button("重新加载") { onRetryLoadQuestion() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
-                .opacity(showAnswer ? 0 : 1)
-                .allowsHitTesting(!showAnswer)
+                .opacity(effectiveShowAnswer ? 0 : 1)
+                .allowsHitTesting(!effectiveShowAnswer)
 
-                if showAnswer {
+                if effectiveShowAnswer {
                     Group {
                         if isLoadingAnswerImages && answerImages.isEmpty {
                             ProgressView("加载答案解析图…")
@@ -246,7 +287,11 @@ public struct FullscreenQuestionReaderView: View {
                 HStack(spacing: 7) {
                     Button {
                         flushLiveDrawingIfNeeded(forceEvenWhenShowingAnswer: true)
-                        dismiss()
+                        if let onDismissRequested {
+                            onDismissRequested()
+                        } else {
+                            dismiss()
+                        }
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
@@ -257,10 +302,32 @@ public struct FullscreenQuestionReaderView: View {
                     .help("退出全屏 (X)")
                     .keyboardShortcut("x", modifiers: [])
 
-                    Text((specialPracticeBanner?.isEmpty == false ? specialPracticeBanner : detail?.titleText) ?? "")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                    let titleString = (specialPracticeBanner?.isEmpty == false ? specialPracticeBanner : detail?.titleText) ?? ""
+                    if let onTitleTap {
+                        Button {
+                            flushLiveDrawingIfNeeded(forceEvenWhenShowingAnswer: true)
+                            onTitleTap()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(titleString)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                         .layoutPriority(0)
+                    } else {
+                        Text(titleString)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .layoutPriority(0)
+                    }
 
                     if let state = detail?.latestResult {
                         QuestionStateBadge(state: state, overdue: detail?.reviewOverdue == true)
@@ -284,14 +351,20 @@ public struct FullscreenQuestionReaderView: View {
 
                             if isEnabled(.answer) {
                                 Button {
+                                    guard !isAnswerLocked else { return }
                                     flushLiveDrawingIfNeeded()
                                     pencilController.dismissFloatingPanel(reactivateCanvas: false)
                                     showAnswer.toggle()
                                 } label: {
-                                    Label(showAnswer ? "原题" : "答案", systemImage: showAnswer ? "doc.plaintext" : "lightbulb")
-                                        .font(.caption2.weight(.semibold))
+                                    Label(
+                                        isAnswerLocked ? "答案" : (effectiveShowAnswer ? "原题" : "答案"),
+                                        systemImage: isAnswerLocked ? "lock.fill" : (effectiveShowAnswer ? "doc.plaintext" : "lightbulb")
+                                    )
+                                    .font(.caption2.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
+                                .disabled(isAnswerLocked)
+                                .help(isAnswerLocked ? "考试进行中，交卷后解锁答案" : "答案 / 原题切换 (A)")
                                 .keyboardShortcut("a", modifiers: [])
                             }
 
@@ -420,8 +493,18 @@ public struct FullscreenQuestionReaderView: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
 
+                    HandwritingSyncBadge()
+
                     if isEnabled(.timer) {
-                        FullscreenTimerBadge(timerEngine: timerEngine)
+                        if let customTimerBadge {
+                            customTimerBadge
+                        } else if let timerEngine {
+                            FullscreenTimerBadge(timerEngine: timerEngine)
+                        }
+                    }
+
+                    if let examTopBarTrailing {
+                        examTopBarTrailing
                     }
 
                     Button {
@@ -475,7 +558,7 @@ public struct FullscreenQuestionReaderView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !showAnswer {
+                if !effectiveShowAnswer {
                     StudyPencilToolbar(
                         controller: pencilController,
                         canUndo: overlayCanvasRef?.undoManager?.canUndo ?? true,
@@ -493,7 +576,7 @@ public struct FullscreenQuestionReaderView: View {
                 }
             }
 
-            if !showAnswer {
+            if !effectiveShowAnswer {
                 PencilFloatingPanelOverlay(controller: pencilController, bottomPadding: 54)
             }
 
@@ -505,7 +588,7 @@ public struct FullscreenQuestionReaderView: View {
                     .padding(.vertical, 9)
                     .background(.ultraThinMaterial, in: Capsule())
                     .shadow(radius: 6)
-                    .padding(.bottom, showAnswer ? 20 : 54)
+                    .padding(.bottom, effectiveShowAnswer ? 20 : 54)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }

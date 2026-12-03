@@ -269,6 +269,7 @@ public actor PencilDraftStore {
     static let boundFolderNameDefaultsKey = "icloud_bound_drafts_folder_name"
 
     private let localRootDir: URL
+    private let enableRemoteSync: Bool
     private var overrideCloudDir: URL?
     private var cachedNativeUbiquityChecked: Bool = false
     private var cachedNativeUbiquityURL: URL?
@@ -283,6 +284,7 @@ public actor PencilDraftStore {
         }
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         self.localRootDir = baseDir
+        self.enableRemoteSync = (directoryURL == nil)
         self.overrideCloudDir = cloudDirectoryURL
     }
 
@@ -559,6 +561,16 @@ public actor PencilDraftStore {
     public func saveOverlayDrawing(_ drawing: PKDrawing, scope: String, questionUUID: String) {
         let data = drawing.strokes.isEmpty ? nil : drawing.dataRepresentation()
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: "overlay.pkdrawing")
+        if enableRemoteSync {
+            Task { @MainActor in
+                HandwritingSyncManager.shared.enqueue(
+                    drawing: drawing,
+                    scope: scope,
+                    questionUUID: questionUUID,
+                    slot: "overlay"
+                )
+            }
+        }
     }
 
     public func loadScratchpadPage(scope: String, questionUUID: String, pageIndex: Int) -> PKDrawing {
@@ -571,9 +583,20 @@ public actor PencilDraftStore {
     }
 
     public func saveScratchpadPage(_ drawing: PKDrawing, scope: String, questionUUID: String, pageIndex: Int) {
-        let filename = "scratchpad_page_\(max(0, pageIndex)).pkdrawing"
+        let page = max(0, pageIndex)
+        let filename = "scratchpad_page_\(page).pkdrawing"
         let data = drawing.strokes.isEmpty ? nil : drawing.dataRepresentation()
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: filename)
+        if enableRemoteSync {
+            Task { @MainActor in
+                HandwritingSyncManager.shared.enqueue(
+                    drawing: drawing,
+                    scope: scope,
+                    questionUUID: questionUUID,
+                    slot: "scratchpad_\(page)"
+                )
+            }
+        }
     }
 
     public func loadPortableMeta(scope: String, questionUUID: String) -> PortableDraftMeta? {
