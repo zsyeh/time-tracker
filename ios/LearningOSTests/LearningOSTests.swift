@@ -1579,7 +1579,11 @@ final class LearningOSTests: XCTestCase {
             delaySeconds: 0.15,
             store: store
         )
-        try await Task.sleep(for: .milliseconds(260))
+        // Wait for Q1's delayed queue + first-time PencilKit PNG rasterization on simulator to finish.
+        let deadline = Date().addingTimeInterval(12.0)
+        while syncMgr.stateForQuestion(scope: practiceScope, questionUUID: "q-1") != .synced && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         XCTAssertEqual(syncMgr.state, .idle, "Badge must track previous question (q-2-empty), not q-1")
         XCTAssertEqual(syncMgr.stateForQuestion(scope: practiceScope, questionUUID: "q-1"), .synced)
         XCTAssertEqual(recorder.snapshot().map(\.questionUUID), ["q-1"])
