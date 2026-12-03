@@ -19,7 +19,7 @@ from drill.exam_types import with_exam_type, filter_exam_type, type_group, GROUP
 from .index import aliases_hash, manifest_data, source_version
 from .normalize import compact, edit_distance
 from .postgres import SearchExpression
-from .query import parse_query, parse_question_id_query, SearchQueryError, Variant
+from .query import parse_query, parse_question_id_query, parse_question_uuid_query, SearchQueryError, Variant
 
 
 class SearchUnavailable(APIException):
@@ -75,25 +75,38 @@ def index_state(workspace, params, *, pin_version=True):
     return state, version, hybrid
 
 
-def legacy_membership(queryset, raw, *, question_id=None, question_id_explicit=False):
-    if question_id and question_id_explicit:
-        return queryset.filter(pk=question_id)
+def _direct_identifier_q(question_id=None, uuid_range=None):
+    cond = Q()
+    if question_id:
+        cond |= Q(pk=question_id)
+    if uuid_range:
+        lo, hi = uuid_range
+        cond |= Q(uuid=lo) if lo == hi else Q(uuid__gte=lo, uuid__lte=hi)
+    return cond if cond.children else None
+
+
+def legacy_membership(queryset, raw, *, question_id=None, question_id_explicit=False, uuid_range=None, uuid_explicit=False):
+    direct_q = _direct_identifier_q(question_id=question_id, uuid_range=uuid_range)
+    if direct_q and (question_id_explicit or uuid_explicit):
+        return queryset.filter(direct_q)
     if not raw:
         return queryset
     text_q = (
         Q(source_label__icontains=raw) | Q(display_label__icontains=raw) | Q(prompt_text__icontains=raw)
         | Q(similarity_topic__title__icontains=raw) | Q(similarity_topic__display_title__icontains=raw)
     )
-    return queryset.filter(Q(pk=question_id) | text_q) if question_id else queryset.filter(text_q)
+    return queryset.filter(direct_q | text_q) if direct_q else queryset.filter(text_q)
 
 
-def hybrid_membership(queryset, plan, workspace, *, ranked=False, materialize_candidates=True, question_id=None, question_id_explicit=False):
-    if question_id and question_id_explicit:
-        return queryset.filter(document__workspace=workspace, pk=question_id)
+def hybrid_membership(queryset, plan, workspace, *, ranked=False, materialize_candidates=True,
+                      question_id=None, question_id_explicit=False, uuid_range=None, uuid_explicit=False):
+    direct_q = _direct_identifier_q(question_id=question_id, uuid_range=uuid_range)
+    if direct_q and (question_id_explicit or uuid_explicit):
+        return queryset.filter(document__workspace=workspace).filter(direct_q)
     if not plan.raw:
         return queryset
     if not plan.groups:
-        return queryset.filter(document__workspace=workspace, pk=question_id) if question_id else queryset.none()
+        return queryset.filter(document__workspace=workspace).filter(direct_q) if direct_q else queryset.none()
     queryset = queryset.filter(document__workspace=workspace)
     if connection.vendor == 'postgresql' and materialize_candidates:
         # Evaluate the public candidate relation once per statement. OFFSET 0
@@ -108,14 +121,14 @@ def hybrid_membership(queryset, plan, workspace, *, ranked=False, materialize_ca
         candidate_q = Q(pk__in=RawSQL(
             'WITH search_candidates AS MATERIALIZED ('+sql+') '
             'SELECT question_id FROM search_candidates',params))
-        queryset=queryset.filter(Q(pk=question_id)|candidate_q) if question_id else queryset.filter(candidate_q)
-    elif question_id:
+        queryset=queryset.filter(direct_q|candidate_q) if direct_q else queryset.filter(candidate_q)
+    elif direct_q:
         matched_ids = QuestionSearchDocument.objects.filter(
             workspace=workspace, schema_version=1,
         ).alias(_search_matches=SearchExpression(plan, prefix='')).filter(
             _search_matches=True,
         ).values('question_id')
-        queryset = queryset.filter(Q(pk=question_id) | Q(pk__in=matched_ids))
+        queryset = queryset.filter(direct_q | Q(pk__in=matched_ids))
     else:
         # Navigation already has a narrow document/source or selected scope.
         # Its one-to-one projection join tests only those rows; repeatedly
@@ -226,16 +239,22 @@ def membership(queryset, request, workspace, *, expand=True, pin_version=True, m
     state,version,hybrid=index_state(workspace,request.query_params,pin_version=pin_version)
     plan=get_plan(request.query_params.get('q',''))
     qid,qid_explicit=parse_question_id_query(plan.raw)
+    uuid_lo,uuid_hi,_,uuid_explicit=parse_question_uuid_query(plan.raw)
+    uuid_range=(uuid_lo,uuid_hi) if uuid_lo else None
     queryset=apply_state_filters(queryset,request.query_params,request.user)
     if hybrid:
-        if expand and not qid_explicit:
+        if expand and not qid_explicit and not uuid_explicit:
             plan=expand_typos(queryset,plan,workspace)
         queryset=hybrid_membership(
             queryset,plan,workspace,materialize_candidates=materialize_candidates,
             question_id=qid,question_id_explicit=qid_explicit,
+            uuid_range=uuid_range,uuid_explicit=uuid_explicit,
         )
     else:
-        queryset=legacy_membership(queryset,plan.raw,question_id=qid,question_id_explicit=qid_explicit)
+        queryset=legacy_membership(
+            queryset,plan.raw,question_id=qid,question_id_explicit=qid_explicit,
+            uuid_range=uuid_range,uuid_explicit=uuid_explicit,
+        )
     return queryset,plan,state,version,hybrid
 
 
@@ -366,21 +385,24 @@ def question_list_scope(request):
 def order_question_scope(queryset,plan,hybrid,sort):
     """The same stable relevance/source order for Practice and preview pages."""
     qid,qid_explicit=parse_question_id_query(plan.raw)
-    if qid and qid_explicit:
+    uuid_lo,uuid_hi,_,uuid_explicit=parse_question_uuid_query(plan.raw)
+    uuid_range=(uuid_lo,uuid_hi) if uuid_lo else None
+    direct_q=_direct_identifier_q(question_id=qid,uuid_range=uuid_range)
+    if direct_q and (qid_explicit or uuid_explicit):
         return queryset.order_by('document_id','question_order','pk')
     if hybrid and plan.raw and sort=='relevance':
-        if qid:
+        if direct_q:
             return queryset.annotate(
-                _search_pk_match=Case(When(pk=qid,then=Value(1)),default=Value(0),output_field=IntegerField()),
+                _search_pk_match=Case(When(direct_q,then=Value(1)),default=Value(0),output_field=IntegerField()),
                 _search_tier=SearchExpression(plan,'tier'),
                 _search_score=SearchExpression(plan,'score'),
                 _search_identifier=SearchExpression(plan,'identifier'),
             ).order_by('-_search_pk_match','-_search_identifier','_search_tier','-_search_score','document_id','question_order','pk')
         return queryset.annotate(_search_tier=SearchExpression(plan,'tier'),_search_score=SearchExpression(plan,'score'),
             _search_identifier=SearchExpression(plan,'identifier')).order_by('-_search_identifier','_search_tier','-_search_score','document_id','question_order','pk')
-    if qid:
+    if direct_q:
         return queryset.annotate(
-            _search_pk_match=Case(When(pk=qid,then=Value(1)),default=Value(0),output_field=IntegerField()),
+            _search_pk_match=Case(When(direct_q,then=Value(1)),default=Value(0),output_field=IntegerField()),
         ).order_by('-_search_pk_match','document_id','question_order','pk')
     return queryset.order_by('document_id','question_order','pk')
 
@@ -407,6 +429,7 @@ def question_list_response(request):
         hydrated={q.pk:q for q in question_progress(Question.objects.filter(pk__in=ids),request.user).select_related('document','similarity_topic')} if ids else {}
         response=paginator.get_paginated_response(QuestionSummarySerializer([hydrated[pk] for pk in ids],many=True).data)
         qid,_=parse_question_id_query(plan.raw)
+        uuid_lo,uuid_hi,uuid_prefix,_=parse_question_uuid_query(plan.raw)
         if hybrid and plan.groups and ids:
             from .excerpts import search_match
             projections=QuestionSearchDocument.objects.filter(pk__in=ids).only(
@@ -414,8 +437,11 @@ def question_list_response(request):
             for pk,result in zip(ids,response.data['results']):
                 if pk in projections:
                     result['search_match']=search_match(plan,projections[pk])
-                if qid and pk==qid:
-                    label=f'ID {pk}'
+                q_obj=hydrated.get(pk)
+                matched_id=bool(qid and pk==qid)
+                matched_uuid=bool(uuid_lo and q_obj and uuid_lo<=q_obj.uuid<=uuid_hi)
+                if matched_id or matched_uuid:
+                    label=f'UUID {str(q_obj.uuid)[:8]}' if matched_uuid and not matched_id else f'ID {pk}'
                     match_info=result.get('search_match')
                     if match_info:
                         if 'id' not in match_info['fields']:
@@ -425,10 +451,13 @@ def question_list_response(request):
                             match_info['highlights']=[[0,len(label)]]
                     else:
                         result['search_match']={'fields':['id'],'kind':'literal','excerpt':label,'highlights':[[0,len(label)]],'coverage':'metadata'}
-        elif qid and ids:
+        elif (qid or uuid_lo) and ids:
             for pk,result in zip(ids,response.data['results']):
-                if pk==qid:
-                    label=f'ID {pk}'
+                q_obj=hydrated.get(pk)
+                matched_id=bool(qid and pk==qid)
+                matched_uuid=bool(uuid_lo and q_obj and uuid_lo<=q_obj.uuid<=uuid_hi)
+                if matched_id or matched_uuid:
+                    label=f'UUID {str(q_obj.uuid)[:8]}' if matched_uuid and not matched_id else f'ID {pk}'
                     result['search_match']={'fields':['id'],'kind':'literal','excerpt':label,'highlights':[[0,len(label)]],'coverage':'metadata'}
         response.data.update(page=paginator.page.number,page_size=paginator.page_size,
             total_pages=(count+paginator.page_size-1)//paginator.page_size)

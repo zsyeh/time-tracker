@@ -103,3 +103,44 @@ class SpecialPracticeTests(TestCase):
         self.assertTrue(any(item['kind'] == 'question_id' and item['filters']['question_id'] == b.pk for item in sugg))
         detail = self.client.get(f'/api/drill/questions/{b.uuid}/').json()
         self.assertEqual(detail['id'], b.pk)
+
+    def test_question_uuid_search_and_suggestions(self):
+        import uuid as uuid_lib
+        a, b = self.question(1), self.question(2)
+        b.uuid = uuid_lib.UUID('0bc23662-dff5-55c7-b49d-f202f4d3d744')
+        b.save(update_fields=['uuid'])
+        a.uuid = uuid_lib.UUID('81648940-3f5f-5297-ad90-78bf896140df')
+        a.save(update_fields=['uuid'])
+        self.client.force_login(self.user)
+        for query in (
+            str(b.uuid),
+            str(b.uuid).upper(),
+            '0bc23662',
+            '0BC23662',
+            '0bc23662-dff5',
+            'uuid:0bc23662',
+            'UUID 0bc23662',
+            'uuid:0bc2',
+        ):
+            resp = self.client.get('/api/drill/questions/', {'q': query})
+            self.assertEqual(resp.status_code, 200, query)
+            rows = resp.json()['results']
+            self.assertGreaterEqual(len(rows), 1, query)
+            self.assertEqual(rows[0]['uuid'], str(b.uuid), query)
+            self.assertIn('UUID 0bc23662', rows[0].get('search_match', {}).get('excerpt', ''), query)
+        # All-digit 8-char short UUID must also match
+        digit_resp = self.client.get('/api/drill/questions/', {'q': '81648940'})
+        self.assertEqual(digit_resp.status_code, 200)
+        self.assertEqual(digit_resp.json()['results'][0]['uuid'], str(a.uuid))
+        # Suggestions return direct jump entry (iOS/Web compatible kind='question_id')
+        sugg = self.client.get('/api/drill/search/suggestions/', {'q': '0bc23662'}).json()['results']
+        self.assertTrue(any(
+            item['kind'] == 'question_id'
+            and item['reason'] == 'question_uuid'
+            and item['filters']['question_uuid'] == str(b.uuid)
+            for item in sugg
+        ))
+        # Workspace isolation preserved
+        ei_resp = self.client.get('/api/drill/questions/', {'q': '0bc23662'}, HTTP_X_LEARNING_WORKSPACE='ei')
+        self.assertEqual(ei_resp.status_code, 200)
+        self.assertEqual(ei_resp.json()['results'], [])

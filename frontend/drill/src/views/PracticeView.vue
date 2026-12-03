@@ -176,12 +176,16 @@ watch(() => route.path, path => { if (path !== ownerPath) { persistState(); leav
 watch(search, () => { candidateIndex.value = -1 })
 async function loadSuggestions(query: string, sequence: number, signal: AbortSignal) {
   try {
-    const value = await api<{ results: Array<{ kind: 'document' | 'topic' | 'query'; label: string; filters?: { document?: number; topic?: number }; query?: string; reason: string }> }>(`/api/drill/search/suggestions/?q=${encodeURIComponent(query)}&limit=8`, { signal })
+    const value = await api<{ results: Array<{ kind: 'document' | 'topic' | 'query' | 'question_id'; label: string; filters?: { document?: number; topic?: number; question_id?: number; question_uuid?: string }; query?: string; reason: string }> }>(`/api/drill/search/suggestions/?q=${encodeURIComponent(query)}&limit=8`, { signal })
     if (sequence !== requestSequence) return
     remoteQuery.value = query
-    remoteCandidates.value = value.results.filter((item) => ['document', 'topic', 'query'].includes(item.kind)).map((item) => ({
+    remoteCandidates.value = value.results.filter((item) => ['document', 'topic', 'query', 'question_id'].includes(item.kind)).map((item) => ({
       kind: item.kind === 'document' ? 'book' : item.kind, label: item.label,
-      value: item.kind === 'query' ? item.query || item.label : String(item.kind === 'document' ? item.filters?.document || '' : item.filters?.topic || ''),
+      value: item.kind === 'question_id'
+        ? item.filters?.question_uuid || ''
+        : item.kind === 'query'
+          ? item.query || item.label
+          : String(item.kind === 'document' ? item.filters?.document || '' : item.filters?.topic || ''),
       documentId: item.kind === 'topic' ? String(catalog.value.topics.find((topic) => topic.id === item.filters?.topic)?.document_id || '') : '', reason: item.reason,
     }))
   } catch { /* Optional suggestions never block the primary results or catalog suggestions. */ }
@@ -201,6 +205,7 @@ function changeFilters(value: PracticeQuery) {
 }
 function clearFilters() { changeFilters(clearPracticeFilters(applied.value)) }
 function chooseCandidate(candidate: { kind: string; value: string; documentId: string }) {
+  if (candidate.kind === 'question_id' && candidate.value) { searchFocused.value = false; openQuestion(candidate.value); return }
   if (candidate.kind === 'query') { search.value = candidate.value; searchFocused.value = false; apply({ q: candidate.value }); return }
   search.value = ''
   searchFocused.value = false
@@ -282,8 +287,8 @@ onUnmounted(() => {
     <div class="practice-toolbar">
       <div class="practice-search" @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node) && (searchFocused = false)">
         <label class="sr-only" for="practice-search">{{ uiText('搜索题库') }}</label>
-        <input id="practice-search" v-model="search" type="search" role="combobox" autocomplete="off" :aria-expanded="Boolean(localCandidates.length)" aria-controls="practice-suggestions" :aria-activedescendant="candidateIndex >= 0 ? `practice-suggestion-${candidateIndex}` : undefined" :placeholder="uiText('搜索题目、题册或知识点')" @focus="focusSearch" @input="input" @compositionstart="compositionStart" @compositionend="compositionEnd" @keydown="searchKeydown" />
-        <div v-if="localCandidates.length" id="practice-suggestions" class="practice-suggestions" role="listbox" :aria-label="uiText('搜索建议')"><button v-for="(candidate, index) in localCandidates" :id="`practice-suggestion-${index}`" :key="`${candidate.kind}-${candidate.value}`" role="option" :aria-selected="index === candidateIndex" type="button" @pointerdown.prevent @click="chooseCandidate(candidate)"><small>{{ candidate.kind === 'query' ? uiText('搜索术语') : candidate.kind === 'topic' ? uiText('筛选知识点') : uiText('筛选题册') }}</small><span>{{ candidate.label }}</span></button></div>
+        <input id="practice-search" v-model="search" type="search" role="combobox" autocomplete="off" :aria-expanded="Boolean(localCandidates.length)" aria-controls="practice-suggestions" :aria-activedescendant="candidateIndex >= 0 ? `practice-suggestion-${candidateIndex}` : undefined" :placeholder="uiText('搜索题目、UUID/ID、题册或知识点')" @focus="focusSearch" @input="input" @compositionstart="compositionStart" @compositionend="compositionEnd" @keydown="searchKeydown" />
+        <div v-if="localCandidates.length" id="practice-suggestions" class="practice-suggestions" role="listbox" :aria-label="uiText('搜索建议')"><button v-for="(candidate, index) in localCandidates" :id="`practice-suggestion-${index}`" :key="`${candidate.kind}-${candidate.value}`" role="option" :aria-selected="index === candidateIndex" type="button" @pointerdown.prevent @click="chooseCandidate(candidate)"><small>{{ candidate.kind === 'question_id' ? uiText('直达题目') : candidate.kind === 'query' ? uiText('搜索术语') : candidate.kind === 'topic' ? uiText('筛选知识点') : uiText('筛选题册') }}</small><span>{{ candidate.label }}</span></button></div>
       </div>
       <button ref="filterButton" class="filter-trigger" type="button" :aria-expanded="filtersOpen" aria-haspopup="dialog" @click="filtersOpen = !filtersOpen">{{ uiText('筛选') }}<span v-if="filterCount"> ({{ filterCount }})</span></button>
       <label class="practice-sort"><span class="sr-only">{{ uiText('排序') }}</span><select :value="applied.sort || (applied.q ? 'relevance' : 'source')" @change="apply({ sort: ($event.target as HTMLSelectElement).value })"><option v-if="applied.q" value="relevance">{{ uiText('相关性') }}</option><option value="source">{{ uiText('题册顺序') }}</option></select></label>

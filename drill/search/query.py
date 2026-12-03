@@ -11,6 +11,57 @@ class SearchQueryError(ValueError):
 
 _EXPLICIT_QID_RE = re.compile(r'^(?:q?id\s*[:=#\s]|q#|题号\s*[:：#]?|编号\s*[:：#]?)\s*#?(\d{1,9})$', re.IGNORECASE)
 _BARE_QID_RE = re.compile(r'^#?([1-9]\d{0,8})$')
+_EXPLICIT_UUID_RE = re.compile(r'^(?:uuid|uid|u)\s*[:=#\s]\s*([0-9a-fA-F-]+)$', re.IGNORECASE)
+_BARE_HEX_UUID_RE = re.compile(r'^[0-9a-fA-F-]+$')
+_UUID_HYPHEN_POSITIONS = frozenset({8, 12, 16, 20})
+
+
+def _normalize_uuid_hex_prefix(token):
+    """Validate and strip standard UUID hyphens, returning lowercase hex prefix or ''."""
+    if not token or token.startswith('-') or token.endswith('-') or '--' in token:
+        return ''
+    hex_chars = []
+    for ch in token:
+        if ch == '-':
+            if len(hex_chars) not in _UUID_HYPHEN_POSITIONS:
+                return ''
+        elif ch in '0123456789abcdefABCDEF':
+            hex_chars.append(ch.lower())
+        else:
+            return ''
+    prefix = ''.join(hex_chars)
+    return prefix if len(prefix) <= 32 else ''
+
+
+def parse_question_uuid_query(raw):
+    """Return (uuid_lo, uuid_hi, hex_prefix, is_explicit) when query targets a Question UUID or prefix."""
+    text = str(raw or '').strip()
+    if not text:
+        return None, None, '', False
+    explicit_match = _EXPLICIT_UUID_RE.match(text)
+    if explicit_match:
+        hex_prefix = _normalize_uuid_hex_prefix(explicit_match.group(1))
+        if len(hex_prefix) < 4:
+            return None, None, '', False
+        lo = uuid.UUID(hex_prefix.ljust(32, '0'))
+        hi = uuid.UUID(hex_prefix.ljust(32, 'f'))
+        return lo, hi, hex_prefix, True
+    if not _BARE_HEX_UUID_RE.match(text):
+        return None, None, '', False
+    hex_prefix = _normalize_uuid_hex_prefix(text)
+    if len(hex_prefix) == 32:
+        parsed = uuid.UUID(hex_prefix)
+        return parsed, parsed, hex_prefix, True
+    if len(hex_prefix) < 6:
+        return None, None, '', False
+    has_digit = any(c.isdigit() for c in hex_prefix)
+    has_alpha = any(c in 'abcdef' for c in hex_prefix)
+    has_hyphen = '-' in text
+    if not ((has_digit and has_alpha) or has_hyphen or len(hex_prefix) >= 8):
+        return None, None, '', False
+    lo = uuid.UUID(hex_prefix.ljust(32, '0'))
+    hi = uuid.UUID(hex_prefix.ljust(32, 'f'))
+    return lo, hi, hex_prefix, False
 
 
 def parse_question_id_query(raw):
