@@ -127,7 +127,7 @@ it('uses the account-defined pinned order without losing Settings and More acces
     hidden: config.hidden.filter(id => id !== 'diagnostics'),
   })
   await mount()
-  expect([...host.querySelectorAll<HTMLAnchorElement>('.custom-navigation a')].map(a => a.getAttribute('href'))).toEqual(['/diagnostics', '/selected-heatmap', '/insight', '/progress', '/special-practice'])
+  expect([...host.querySelectorAll<HTMLAnchorElement>('.custom-navigation a')].map(a => a.getAttribute('href'))).toEqual(['/diagnostics', '/selected-heatmap', '/insight', '/progress'])
   expect(host.querySelector('.workspace-account')).not.toBeNull()
   host.querySelector<HTMLButtonElement>('.navigation-more')!.click(); await settle()
   expect(document.querySelector('[data-ui-popover] a[href="/settings?section=sidebar"]')).not.toBeNull()

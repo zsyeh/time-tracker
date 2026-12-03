@@ -89,79 +89,7 @@ public struct QuestionWorkspaceView: View {
     @State private var similarLoading: Bool = false
     @State private var similarQuestions: [QuestionSummary] = []
 
-    // iPadOS Enhanced UX State (Reference PiP/Split, Adaptive Inspector, Shortcuts HUD, Note Focus Guard)
-    @AppStorage("practice.answer_view_mode") private var answerViewModeRaw: String = ReferenceAnswerDisplayMode.floatingPiP.rawValue
-    @State private var workspaceWidth: CGFloat = 1024
-    @State private var splitAnswerZoomScale: CGFloat = 1.0
-    @State private var splitAnswerZoomRevision: Int = 0
-    @State private var showShortcutHUD: Bool = false
-    @State private var draftPresence = DraftPresenceStore.shared
-    @FocusState private var isNoteEditorFocused: Bool
-
     @Environment(\.horizontalSizeClass) private var hSizeClass
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openWindow) private var openWindow
-
-    private var answerDisplayMode: ReferenceAnswerDisplayMode {
-        ReferenceAnswerDisplayMode(rawValue: answerViewModeRaw) ?? .floatingPiP
-    }
-
-    private var answerDisplayModeBinding: Binding<ReferenceAnswerDisplayMode> {
-        Binding(
-            get: { ReferenceAnswerDisplayMode(rawValue: answerViewModeRaw) ?? .floatingPiP },
-            set: { answerViewModeRaw = $0.rawValue }
-        )
-    }
-
-    private var canShowInlineInspector: Bool {
-        hSizeClass == .regular && workspaceWidth >= 760
-    }
-
-    private var workspaceDraftScope: String {
-        "\(APIClient.shared.cacheScopePrefix)|\(workspace.rawValue)"
-    }
-
-    private var workspaceScrubberItems: [ScrubberQuestionItem] {
-        guard let uuids = orderedQuestionUUIDs, uuids.count > 1 else { return [] }
-        let draftSet = draftPresence.draftUUIDs(for: workspaceDraftScope)
-        return uuids.enumerated().map { idx, uuid in
-            ScrubberQuestionItem(
-                id: uuid,
-                index: idx,
-                label: "第 \(idx + 1)/\(uuids.count) 题",
-                statusColor: uuid == questionUUID ? Color.accentColor : Color.secondary.opacity(0.45),
-                hasDraft: draftSet.contains(uuid)
-            )
-        }
-    }
-
-    private var currentScrubberIndex: Int {
-        orderedQuestionUUIDs?.firstIndex(of: questionUUID) ?? 0
-    }
-
-    private func cycleAnswerDisplayMode() {
-        let all = ReferenceAnswerDisplayMode.allCases
-        let idx = all.firstIndex(of: answerDisplayMode) ?? 0
-        answerViewModeRaw = all[(idx + 1) % all.count].rawValue
-        Haptics.selection()
-        if !showAnswer {
-            showAnswer = true
-            viewedAnswerBeforeSubmit = true
-            Task { await ensureAnswerAssetsLoaded() }
-        }
-    }
-
-    private func makeAnnotatedDragProvider() -> NSItemProvider {
-        let label = detail?.questionId.map { "Q\($0)" } ?? "question"
-        return ImageStitcher.makeQuestionDragItemProvider(
-            questionImages: questionImages,
-            overlayDrawing: resolvedLiveOverlayDrawing(),
-            questionLabel: label,
-            includeOverlay: true,
-            darkEyeCare: pencilController.draftExportDarkEyeCare,
-            scaleMultiplier: CGFloat(sessionStore.copyImageScale)
-        )
-    }
 
     // Exact Web error code labels (QuestionView.vue:102-111)
     private let errorCodeList: [(String, String)] = [
@@ -261,23 +189,6 @@ public struct QuestionWorkspaceView: View {
             VStack(spacing: 0) {
                 OfflineStatusBanner()
                 workspaceContextBar
-                if workspaceScrubberItems.count > 1 {
-                    QuickQuestionScrubberBar(
-                        items: workspaceScrubberItems,
-                        currentIndex: currentScrubberIndex,
-                        onSelectIndex: { idx in
-                            guard let uuids = orderedQuestionUUIDs, uuids.indices.contains(idx) else { return }
-                            let target = uuids[idx]
-                            if target != questionUUID {
-                                switchQuestion(to: target)
-                            }
-                        }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 3)
-                    .background(.bar)
-                    .overlay(alignment: .bottom) { Divider() }
-                }
                 mainCanvasSplit
             }
 
@@ -291,28 +202,13 @@ public struct QuestionWorkspaceView: View {
                     .padding(.bottom, hSizeClass == .compact ? 118 : 74)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-
-            ShortcutCheatSheetHUD(isPresented: $showShortcutHUD)
-        }
-        .background {
-            workspaceDecoupledShortcuts
-        }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { newWidth in
-            if abs(newWidth - workspaceWidth) > 2 {
-                workspaceWidth = newWidth
-            }
-        }
-        .task(id: workspaceDraftScope) {
-            await draftPresence.refresh(scope: workspaceDraftScope)
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .pencilHardwareInteraction(controller: pencilController)
         .navigationTitle(detail?.titleText ?? "做题工作台")
         .navigationBarTitleDisplayMode(.inline)
         .inspector(isPresented: Binding(
-            get: { canShowInlineInspector && showInspector },
+            get: { hSizeClass == .regular && showInspector },
             set: { showInspector = $0 }
         )) {
             inspectorContent
@@ -358,8 +254,8 @@ public struct QuestionWorkspaceView: View {
                             Image(systemName: "chevron.left")
                         }
                         .disabled(preferredPreviousUUID() == nil)
+                        .keyboardShortcut(.leftArrow, modifiers: [])
                         .help("上一题 (←)")
-                        .ipadHover()
 
                         Button {
                             showPageTurnPopover = true
@@ -385,8 +281,8 @@ public struct QuestionWorkspaceView: View {
                             Image(systemName: "chevron.right")
                         }
                         .disabled(preferredNextUUID() == nil)
+                        .keyboardShortcut(.rightArrow, modifiers: [])
                         .help("下一题 (→)")
-                        .ipadHover()
                     }
 
                     // Group 2: View modes (Preview / Fullscreen / Inspector)
@@ -396,7 +292,7 @@ public struct QuestionWorkspaceView: View {
                         Label("题单预览", systemImage: "rectangle.grid.1x2")
                     }
                     .help("题单全局预览 (Q)")
-                    .ipadHover()
+                    .keyboardShortcut("q", modifiers: [])
 
                     Button {
                         pencilController.dismissFloatingPanel(reactivateCanvas: false)
@@ -405,28 +301,15 @@ public struct QuestionWorkspaceView: View {
                         Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
                     }
                     .help("全屏专注做题 (P)")
-                    .ipadHover()
+                    .keyboardShortcut("p", modifiers: [])
 
                     Button {
-                        if canShowInlineInspector {
-                            showInspector.toggle()
-                        } else {
-                            showCompactInspectorSheet.toggle()
-                        }
+                        showInspector.toggle()
                     } label: {
                         Label("侧边栏", systemImage: "sidebar.right")
                     }
                     .help("展开/收起诊断与笔记侧边栏 (⌘I)")
-                    .ipadHover()
-
-                    Button {
-                        openWindow(value: QuestionWindowTarget(questionUUID: questionUUID, workspace: workspace.rawValue))
-                        Haptics.light()
-                    } label: {
-                        Label("新窗口", systemImage: "macwindow.badge.plus")
-                    }
-                    .help("在 iPadOS 台前调度 / 分屏新窗口打开本题")
-                    .ipadHover()
+                    .keyboardShortcut("i", modifiers: .command)
                 } else {
                     Button { navigatePrevious() } label: {
                         Image(systemName: "chevron.left")
@@ -484,13 +367,6 @@ public struct QuestionWorkspaceView: View {
                 toastMessage: toastMessage,
                 canGoPrevious: preferredPreviousUUID() != nil,
                 canGoNext: preferredNextUUID() != nil,
-                scrubberItems: workspaceScrubberItems,
-                currentScrubberIndex: currentScrubberIndex,
-                onJumpToUUID: { target in
-                    if target != questionUUID {
-                        switchQuestion(to: target)
-                    }
-                },
                 onOverlayChanged: { scheduleOverlaySave($0) },
                 onAction: { action in
                     switch action {
@@ -632,174 +508,136 @@ public struct QuestionWorkspaceView: View {
 
     private var workspaceContextBar: some View {
         HStack(spacing: 8) {
-            // Left: Horizontally scrollable question context so Split View narrow widths never clip metadata
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if let banner = activeBannerText, !banner.isEmpty {
-                        Text(banner)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .lineLimit(1)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            // Left: Question context (banner, source/topic, exam type, current status)
+            HStack(spacing: 6) {
+                if let banner = activeBannerText, !banner.isEmpty {
+                    Text(banner)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
+
+                if let d = detail {
+                    if let qid = d.questionId {
+                        Button {
+                            UIPasteboard.general.string = String(qid)
+                            showToast("已复制题目 ID \(qid)")
+                        } label: {
+                            Text("ID \(qid)")
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
 
-                    if let d = detail {
-                        if let qid = d.questionId {
+                    let docName = d.documentTitle ?? d.document ?? ""
+                    let topicName = d.topicTitle ?? d.topic ?? ""
+                    let subtitle = [docName, topicName].filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    // Inline ExamTypeEditor (matches Web ExamTypeEditor.vue)
+                    Menu {
+                        ForEach(examTypeOptions, id: \.0) { value, title in
                             Button {
-                                UIPasteboard.general.string = String(qid)
-                                Haptics.light()
-                                showToast("已复制题目 ID \(qid)")
+                                Task { await updateExamType(to: value) }
                             } label: {
-                                Text("ID \(qid)")
-                                    .font(.caption2.monospacedDigit().weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.06), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .ipadHover()
-                        }
-
-                        let docName = d.documentTitle ?? d.document ?? ""
-                        let topicName = d.topicTitle ?? d.topic ?? ""
-                        let subtitle = [docName, topicName].filter { !$0.isEmpty }.joined(separator: " · ")
-                        if !subtitle.isEmpty {
-                            Text(subtitle)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        // Inline ExamTypeEditor (matches Web ExamTypeEditor.vue)
-                        Menu {
-                            ForEach(examTypeOptions, id: \.0) { value, title in
-                                Button {
-                                    Task { await updateExamType(to: value) }
-                                } label: {
-                                    if d.questionType == value {
-                                        Label(title, systemImage: "checkmark")
-                                    } else {
-                                        Text(title)
-                                    }
+                                if d.questionType == value {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Text(title)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text(examTypeLabel(d.questionType))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 8))
-                            }
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
                         }
-                        .disabled(isUpdatingExamType)
-                        .ipadHover()
-
-                        QuestionStateBadge(state: d.latestResult ?? "unattempted", overdue: d.reviewOverdue == true)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(examTypeLabel(d.questionType))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
                     }
+                    .disabled(isUpdatingExamType)
+
+                    QuestionStateBadge(state: d.latestResult ?? "unattempted", overdue: d.reviewOverdue == true)
                 }
             }
             .layoutPriority(0)
 
             Spacer(minLength: 6)
 
-            // Right: Active Question Study Controls (available across all widths, including Split View!)
-            HStack(spacing: 6) {
+            // Right: Active Question Study Controls (Timer, Ink visibility, Drag, Primary Answer CTA)
+            HStack(spacing: 7) {
                 QuestionTimerBadgeView(timerEngine: timerEngine)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.primary.opacity(0.05), in: Capsule())
 
-                Button {
-                    pencilController.showOverlayInk.toggle()
-                    Haptics.selection()
-                } label: {
-                    Image(systemName: pencilController.showOverlayInk ? "eye" : "eye.slash")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(pencilController.showOverlayInk ? .primary : .secondary)
-                        .frame(width: 28, height: 26)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .ipadHover()
-                .help(pencilController.showOverlayInk ? "隐藏手写笔迹" : "显示手写笔迹")
+                if hSizeClass == .regular {
+                    Button {
+                        pencilController.showOverlayInk.toggle()
+                    } label: {
+                        Image(systemName: pencilController.showOverlayInk ? "eye" : "eye.slash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(pencilController.showOverlayInk ? .primary : .secondary)
+                            .frame(width: 28, height: 26)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(pencilController.showOverlayInk ? "隐藏手写笔迹" : "显示手写笔迹")
 
-                if !questionImages.isEmpty {
-                    HStack(spacing: 3) {
-                        Image(systemName: "hand.draw")
-                        if workspaceWidth >= 560 {
+                    if !questionImages.isEmpty {
+                        HStack(spacing: 3) {
+                            Image(systemName: "hand.draw")
                             Text("拖入笔记")
                         }
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-                    .ipadHover()
-                    .onDrag { makeAnnotatedDragProvider() }
-                    .help("长按拖出原题 + 手写批注高清 PNG 至分屏 GoodNotes / 备忘录")
-                }
-
-                // Reference Answer layout switcher (PiP / Right Split / Bottom)
-                Menu {
-                    ForEach(ReferenceAnswerDisplayMode.allCases) { mode in
-                        Button {
-                            answerViewModeRaw = mode.rawValue
-                            Haptics.selection()
-                            if !showAnswer {
-                                withAnimation(.snappy(duration: 0.22)) { showAnswer = true }
-                                viewedAnswerBeforeSubmit = true
-                                Task { await ensureAnswerAssetsLoaded() }
-                            }
-                        } label: {
-                            if answerDisplayMode == mode {
-                                Label("\(mode.title)（当前）", systemImage: "checkmark")
-                            } else {
-                                Label(mode.title, systemImage: mode.systemImage)
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: answerDisplayMode.systemImage)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(showAnswer ? Color.accentColor : .secondary)
-                        .frame(width: 28, height: 26)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(Color.primary.opacity(0.06), in: Capsule())
-                }
-                .ipadHover()
-                .help("切换参考答案对照模式（悬浮小窗 / 右侧分屏 / 底部展开 · 快捷键 R）")
+                        .draggable(DraggableQuestionImage(images: questionImages, scaleMultiplier: CGFloat(sessionStore.copyImageScale)))
+                    }
 
-                // Primary Highlight CTA: Show/Hide Answer (A)
-                Button {
-                    Haptics.light()
-                    withAnimation(.snappy(duration: 0.22)) { showAnswer.toggle() }
-                    if showAnswer {
-                        viewedAnswerBeforeSubmit = true
-                        Task { await ensureAnswerAssetsLoaded() }
+                    // Primary Highlight CTA: Show/Hide Answer (A)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.snappy(duration: 0.22)) { showAnswer.toggle() }
+                        if showAnswer {
+                            viewedAnswerBeforeSubmit = true
+                            Task { await ensureAnswerAssetsLoaded() }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showAnswer ? "eye.slash" : "lightbulb.fill")
+                            Text(showAnswer ? "收起答案" : "答案 (A)")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(showAnswer ? Color.primary : Color.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(
+                            showAnswer ? AnyShapeStyle(Color.primary.opacity(0.10)) : AnyShapeStyle(Color.accentColor),
+                            in: Capsule()
+                        )
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: showAnswer ? "eye.slash" : "lightbulb.fill")
-                        Text(showAnswer ? "收起答案" : "答案 (A)")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(showAnswer ? Color.primary : Color.white)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
-                    .background(
-                        showAnswer ? AnyShapeStyle(Color.primary.opacity(0.10)) : AnyShapeStyle(Color.accentColor),
-                        in: Capsule()
-                    )
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("a", modifiers: [])
                 }
-                .buttonStyle(.plain)
-                .ipadHover()
             }
             .layoutPriority(1)
         }
@@ -942,93 +780,13 @@ public struct QuestionWorkspaceView: View {
     @ViewBuilder
     private var mainCanvasSplit: some View {
         VStack(spacing: 0) {
-            GeometryReader { geo in
-                let useFloatingPiP = showAnswer && !questionImages.isEmpty && (answerDisplayMode == .floatingPiP || (answerDisplayMode == .rightSplit && geo.size.width < 680))
-                let useRightSplit = showAnswer && !questionImages.isEmpty && answerDisplayMode == .rightSplit && geo.size.width >= 680
+            ZStack(alignment: .bottom) {
+                questionScrollCanvas
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
 
-                ZStack(alignment: .bottom) {
-                    if useRightSplit {
-                        HStack(spacing: 0) {
-                            questionScrollCanvas(showInlineBottomAnswer: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .clipped()
-                            Divider()
-                            VStack(spacing: 0) {
-                                HStack(spacing: 8) {
-                                    Label("右侧分屏参考答案", systemImage: "lightbulb.fill")
-                                        .font(.caption.weight(.bold))
-                                    Spacer()
-                                    Button {
-                                        if pencilController.presets.contains(where: { $0.id == "preset-red-correction" }) {
-                                            pencilController.activeShapeMode = nil
-                                            pencilController.selectPreset(id: "preset-red-correction")
-                                            pencilController.emitShapeFeedback("已切至红笔订正")
-                                        }
-                                        Haptics.selection()
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Circle().fill(Color.red).frame(width: 7, height: 7)
-                                            Text("红笔订正").font(.caption2.weight(.semibold))
-                                        }
-                                        .foregroundStyle(.red)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(Color.red.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    Button {
-                                        withAnimation(.snappy(duration: 0.2)) { showAnswer = false }
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.caption2.weight(.bold))
-                                            .frame(width: 24, height: 24)
-                                            .background(Color.primary.opacity(0.08), in: Circle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(.bar)
-                                Divider()
-                                ReferenceAnswerContentView(
-                                    answerImages: answerImages,
-                                    answerMarkdown: detail?.answerMarkdown,
-                                    isLoadingAnswerImages: isLoadingAnswerImages,
-                                    pencilController: pencilController,
-                                    answerZoomScale: $splitAnswerZoomScale,
-                                    zoomCommandRevision: $splitAnswerZoomRevision
-                                )
-                            }
-                            .frame(width: min(460, max(290, geo.size.width * 0.42)))
-                            .background(Color(uiColor: .secondarySystemGroupedBackground))
-                        }
-                    } else {
-                        questionScrollCanvas(showInlineBottomAnswer: showAnswer && answerDisplayMode == .bottomSplit)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-                    }
-
-                    if useFloatingPiP {
-                        ReferenceAnswerPiPView(
-                            containerSize: geo.size,
-                            answerImages: answerImages,
-                            answerMarkdown: detail?.answerMarkdown,
-                            isLoadingAnswerImages: isLoadingAnswerImages,
-                            pencilController: pencilController,
-                            displayMode: answerDisplayModeBinding,
-                            onClose: {
-                                withAnimation(.snappy(duration: 0.2)) { showAnswer = false }
-                            }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(.top, 12)
-                        .padding(.trailing, 14)
-                        .transition(.scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity))
-                    }
-
-                    if hSizeClass == .regular || showCompactPencilBar {
-                        PencilFloatingPanelOverlay(controller: pencilController, bottomPadding: 10)
-                    }
+                if hSizeClass == .regular || showCompactPencilBar {
+                    PencilFloatingPanelOverlay(controller: pencilController, bottomPadding: 10)
                 }
             }
 
@@ -1037,26 +795,18 @@ public struct QuestionWorkspaceView: View {
                 if hSizeClass == .regular || showCompactPencilBar {
                     StudyPencilToolbar(
                         controller: pencilController,
-                        canUndo: pencilController.activeCanUndo || (overlayCanvasRef?.undoManager?.canUndo ?? false),
-                        canRedo: pencilController.activeCanRedo || (overlayCanvasRef?.undoManager?.canRedo ?? false),
-                        onUndo: {
-                            overlayCanvasRef?.undoManager?.undo()
-                            Haptics.light()
-                        },
-                        onRedo: {
-                            overlayCanvasRef?.undoManager?.redo()
-                            Haptics.light()
-                        },
+                        canUndo: overlayCanvasRef?.undoManager?.canUndo ?? true,
+                        canRedo: overlayCanvasRef?.undoManager?.canRedo ?? true,
+                        onUndo: { overlayCanvasRef?.undoManager?.undo() },
+                        onRedo: { overlayCanvasRef?.undoManager?.redo() },
                         onClear: {
                             overlayDrawing = PKDrawing()
                             overlayDrawingRevision += 1
                             scheduleOverlaySave(overlayDrawing)
-                            Haptics.medium()
                         },
                         onExportDraft: {
                             Task { await exportHandwrittenDraft() }
                         },
-                        dragItemProvider: { makeAnnotatedDragProvider() },
                         showPaperPicker: true
                     )
                 }
@@ -1115,7 +865,7 @@ public struct QuestionWorkspaceView: View {
         }
     }
 
-    private func questionScrollCanvas(showInlineBottomAnswer: Bool) -> some View {
+    private var questionScrollCanvas: some View {
         VStack(spacing: 0) {
             if let d = detail {
                 if !questionImages.isEmpty {
@@ -1130,14 +880,13 @@ public struct QuestionWorkspaceView: View {
                         isActiveSurface: !showFullscreen,
                         infiniteVerticalWriting: true,
                         writingPaperStyle: pencilController.paperStyle,
-                        isDarkBackground: colorScheme == .dark,
                         onOverlayChanged: { scheduleOverlaySave($0) },
                         onCanvasReady: { overlayCanvasRef = $0 }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    // Compact bottom answer panel fallback (when user picks bottomSplit mode)
-                    if showInlineBottomAnswer {
+                    // Non-destructive resizable Answer Panel below the infinite canvas so revealing answers never overlaps handwriting!
+                    if showAnswer {
                         Divider()
                         VStack(spacing: 0) {
                             HStack(spacing: 10) {
@@ -1168,14 +917,40 @@ public struct QuestionWorkspaceView: View {
                             .padding(.vertical, 6)
                             .background(.bar)
 
-                            ReferenceAnswerContentView(
-                                answerImages: answerImages,
-                                answerMarkdown: d.answerMarkdown,
-                                isLoadingAnswerImages: isLoadingAnswerImages,
-                                pencilController: pencilController,
-                                answerZoomScale: $splitAnswerZoomScale,
-                                zoomCommandRevision: $splitAnswerZoomRevision
-                            )
+                            if isLoadingAnswerImages && answerImages.isEmpty {
+                                ProgressView("加载答案解析图…")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if !answerImages.isEmpty {
+                                VStack(spacing: 0) {
+                                    AnnotatedQuestionCanvas(
+                                        images: answerImages,
+                                        overlayDrawing: .constant(PKDrawing()),
+                                        drawingRevision: 0,
+                                        controller: pencilController,
+                                        bottomContentInset: (d.answerMarkdown?.isEmpty ?? true) ? 24 : 16,
+                                        allowDrawing: false,
+                                        isActiveSurface: false,
+                                        infiniteVerticalWriting: false,
+                                        onOverlayChanged: { _ in }
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                                    if let md = d.answerMarkdown, !md.isEmpty {
+                                        Divider()
+                                        KaTeXMarkdownView(markdown: md)
+                                            .frame(height: 130)
+                                            .padding(.horizontal, 12)
+                                    }
+                                }
+                            } else if let md = d.answerMarkdown, !md.isEmpty {
+                                KaTeXMarkdownView(markdown: md)
+                                    .padding(.horizontal, 12)
+                            } else {
+                                Text("本题暂无答案解析。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
                         }
                         .frame(height: hSizeClass == .regular ? (isAnswerPanelExpanded ? 460 : 300) : (isAnswerPanelExpanded ? 360 : 230))
                         .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -1244,7 +1019,7 @@ public struct QuestionWorkspaceView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isSubmittingAttempt)
-                            .ipadHover()
+                            .keyboardShortcut("m", modifiers: [])
 
                             Button {
                                 triggerAttemptSubmission("review")
@@ -1263,7 +1038,7 @@ public struct QuestionWorkspaceView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isSubmittingAttempt)
-                            .ipadHover()
+                            .keyboardShortcut("n", modifiers: [])
                         }
 
                         HStack(spacing: 8) {
@@ -1273,7 +1048,7 @@ public struct QuestionWorkspaceView: View {
                                 tint: isFavorite ? .orange : .secondary,
                                 active: isFavorite
                             ) { Task { await toggleFavorite() } }
-                            .ipadHover()
+                            .keyboardShortcut("f", modifiers: [])
 
                             compactInspectorTile(
                                 icon: reviewLater ? "bookmark.fill" : "bookmark",
@@ -1281,7 +1056,6 @@ public struct QuestionWorkspaceView: View {
                                 tint: reviewLater ? .indigo : .secondary,
                                 active: reviewLater
                             ) { Task { await toggleReviewLater() } }
-                            .ipadHover()
 
                             compactInspectorTile(
                                 icon: "arrow.uturn.backward",
@@ -1289,7 +1063,7 @@ public struct QuestionWorkspaceView: View {
                                 tint: .secondary,
                                 active: false
                             ) { Task { await undoLastAttempt() } }
-                            .ipadHover()
+                            .keyboardShortcut("u", modifiers: [])
                         }
                     }
                 }
@@ -1342,7 +1116,6 @@ public struct QuestionWorkspaceView: View {
                             .buttonStyle(.plain)
                         } else {
                             TextEditor(text: $noteDraft)
-                                .focused($isNoteEditorFocused)
                                 .font(.subheadline)
                                 .scrollContentBackground(.hidden)
                                 .frame(minHeight: 106)
@@ -2029,70 +1802,7 @@ public struct QuestionWorkspaceView: View {
         showToast("已复制原题 + 批注图到剪贴板")
     }
 
-    /// Decoupled hardware keyboard shortcuts — active even when inspector is collapsed or in compact Split View,
-    /// while safely yielding single-letter keys whenever the Note `TextEditor` is focused!
-    private var workspaceDecoupledShortcuts: some View {
-        ZStack {
-            if !isNoteEditorFocused {
-                Button("上一题") { navigatePrevious() }.keyboardShortcut(.leftArrow, modifiers: [])
-                Button("下一题") { navigateNext() }.keyboardShortcut(.rightArrow, modifiers: [])
-                Button("已掌握") { triggerAttemptSubmission("correct") }.keyboardShortcut("m", modifiers: [])
-                Button("待复习") { triggerAttemptSubmission("review") }.keyboardShortcut("n", modifiers: [])
-                Button("收藏") { Task { await toggleFavorite() } }.keyboardShortcut("f", modifiers: [])
-                Button("撤销判定") { Task { await undoLastAttempt() } }.keyboardShortcut("u", modifiers: [])
-                Button("答案") {
-                    Haptics.light()
-                    withAnimation(.snappy(duration: 0.22)) { showAnswer.toggle() }
-                    if showAnswer {
-                        viewedAnswerBeforeSubmit = true
-                        Task { await ensureAnswerAssetsLoaded() }
-                    }
-                }.keyboardShortcut("a", modifiers: [])
-                Button("对照模式") { cycleAnswerDisplayMode() }.keyboardShortcut("r", modifiers: [])
-                Button("题单预览") { showScrollPreview = true }.keyboardShortcut("q", modifiers: [])
-                Button("全屏") {
-                    pencilController.dismissFloatingPanel(reactivateCanvas: false)
-                    showFullscreen = true
-                }.keyboardShortcut("p", modifiers: [])
-                Button("画笔 1") { pencilController.selectPresetByIndex(0) }.keyboardShortcut("1", modifiers: [])
-                Button("画笔 2") { pencilController.selectPresetByIndex(1) }.keyboardShortcut("2", modifiers: [])
-                Button("画笔 3") { pencilController.selectPresetByIndex(2) }.keyboardShortcut("3", modifiers: [])
-                Button("画笔 4") { pencilController.selectPresetByIndex(3) }.keyboardShortcut("4", modifiers: [])
-                Button("画笔 5") { pencilController.selectPresetByIndex(4) }.keyboardShortcut("5", modifiers: [])
-                Button("橡皮切换") { pencilController.handlePencilDoubleTap(actionOverride: .switchEraser, bypassDebounce: true) }.keyboardShortcut("e", modifiers: [])
-                Button("套索") { pencilController.selectTool(.lasso) }.keyboardShortcut("v", modifiers: [])
-                Button("图形模式") { pencilController.toggleShapeMode() }.keyboardShortcut("s", modifiers: [])
-            }
-            Button("侧边栏") {
-                if canShowInlineInspector {
-                    showInspector.toggle()
-                } else {
-                    showCompactInspectorSheet.toggle()
-                }
-            }.keyboardShortcut("i", modifiers: .command)
-            Button("画布撤销") { overlayCanvasRef?.undoManager?.undo() }.keyboardShortcut("z", modifiers: .command)
-            Button("画布重做") { overlayCanvasRef?.undoManager?.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
-            Button("关闭浮层") {
-                if showShortcutHUD {
-                    showShortcutHUD = false
-                } else if pencilController.activeFloatingPanel != nil {
-                    pencilController.dismissFloatingPanel(reactivateCanvas: true)
-                } else if showAnswer {
-                    withAnimation(.snappy) { showAnswer = false }
-                }
-            }.keyboardShortcut(.escape, modifiers: [])
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0.001)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
     private func copyQuestionImage(includeOverlay: Bool) {
-        if includeOverlay {
-            Task { await copyAnnotatedCompositeToClipboard() }
-            return
-        }
         guard let base = ImageStitcher.stitchVertically(
             images: questionImages,
             scaleMultiplier: CGFloat(sessionStore.copyImageScale)
@@ -2100,16 +1810,21 @@ public struct QuestionWorkspaceView: View {
             showToast("暂无可复制的题图")
             return
         }
-        ImageStitcher.copyToPasteboard(image: base)
-        Haptics.light()
-        showToast("已复制 \(Int(sessionStore.copyImageScale))× 高清题图")
+        let finalImg: UIImage
+        if includeOverlay {
+            let canvasSize = overlayCanvasRef?.bounds.size ?? base.size
+            finalImg = ImageStitcher.compositeWithDrawing(baseImage: base, overlayDrawing: resolvedLiveOverlayDrawing(), canvasSize: canvasSize)
+        } else {
+            finalImg = base
+        }
+        ImageStitcher.copyToPasteboard(image: finalImg)
+        showToast(includeOverlay ? "已复制原题 + 手写批注图" : "已复制 \(Int(sessionStore.copyImageScale))× 高清题图")
     }
 
     private func exportHandwrittenDraft() async {
         let images = questionImages
         let drawing = resolvedLiveOverlayDrawing()
         let includeQuestion = pencilController.draftExportIncludeQuestion
-        let darkEyeCare = pencilController.draftExportDarkEyeCare
         let destination = pencilController.draftExportDestination
 
         if !includeQuestion && drawing.strokes.isEmpty {
@@ -2125,8 +1840,7 @@ public struct QuestionWorkspaceView: View {
             ImageStitcher.renderHandwrittenDraftImage(
                 questionImages: images,
                 drawing: drawing,
-                includeQuestionImages: includeQuestion,
-                darkEyeCare: darkEyeCare
+                includeQuestionImages: includeQuestion
             )
         }.value
 

@@ -1,4 +1,3 @@
-import Charts
 import SwiftUI
 
 public struct TimerTodayView: View {
@@ -201,33 +200,27 @@ public struct TimerTodayView: View {
                     HStack(spacing: 10) {
                         if ov.sprintProgress != nil {
                             Button {
-                                Haptics.light()
                                 Task { await togglePause(session: active) }
                             } label: {
                                 Label(active.isPaused == true ? "继续" : "暂停", systemImage: active.isPaused == true ? "play.fill" : "pause.fill")
                             }
                             .buttonStyle(.bordered)
-                            .ipadHover()
                         }
 
                         Button {
-                            Haptics.light()
                             handleFinishButtonTap(active: active, isSprintMode: ov.sprintProgress != nil)
                         } label: {
                             Label("完成并复盘", systemImage: "checkmark.circle.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .ipadHover()
 
                         Button(role: .destructive) {
-                            Haptics.warning()
                             showAbandonAlert = true
                         } label: {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.bordered)
-                        .ipadHover()
                     }
                 }
             } else {
@@ -237,7 +230,6 @@ public struct TimerTodayView: View {
                             .font(.headline)
                         Spacer()
                         Button {
-                            Haptics.light()
                             Task {
                                 await ensureCompletionOptions()
                                 showPresetPicker = true
@@ -248,7 +240,6 @@ public struct TimerTodayView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .ipadHover()
                     }
 
                     if let shortcuts = ov.taskShortcuts, !shortcuts.isEmpty {
@@ -256,7 +247,6 @@ public struct TimerTodayView: View {
                             HStack(spacing: 8) {
                                 ForEach(shortcuts) { sc in
                                     Button {
-                                        Haptics.medium()
                                         Task { await startSession(subject: nil, presetId: sc.id) }
                                     } label: {
                                         Text(sc.label ?? sc.name)
@@ -266,7 +256,6 @@ public struct TimerTodayView: View {
                                             .background(Color.accentColor.opacity(0.12), in: Capsule())
                                     }
                                     .buttonStyle(.plain)
-                                    .ipadHover()
                                 }
                             }
                         }
@@ -276,7 +265,6 @@ public struct TimerTodayView: View {
                         ForEach(StudySubject.allCases) { subj in
                             let tint = subjectColor(subj)
                             Button {
-                                Haptics.medium()
                                 Task { await startSession(subject: subj.rawValue, presetId: nil) }
                             } label: {
                                 HStack(spacing: 10) {
@@ -296,7 +284,6 @@ public struct TimerTodayView: View {
                                 .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .ipadLiftHover()
                         }
                     }
                 }
@@ -425,18 +412,6 @@ public struct TimerTodayView: View {
                     }
                     ProgressView(value: min(1.0, sp.cumulative.completionPercent / 100.0))
                         .tint(.indigo)
-
-                    if let calendar = sp.calendar, !calendar.isEmpty {
-                        Divider()
-                        SprintBurndownAndStackedChart(
-                            days: calendar,
-                            totalGoalMinutes: sp.cumulative.targetMinutes > 0
-                                ? sp.cumulative.targetMinutes
-                                : Double(max(1, sp.days) * max(1, sp.dailyTargetMinutes)),
-                            dailyTargetMinutes: Double(sp.dailyTargetMinutes),
-                            currentDayIndex: sp.dayIndex
-                        )
-                    }
                 }
             }
         }
@@ -487,82 +462,21 @@ public struct TimerTodayView: View {
     }
 
     private func todaySubjectsCard(_ ov: DashboardOverview) -> some View {
-        let totalToday = ov.todaySubjectTotals.reduce(0) { $0 + $1.minutes }
-        let donutSegments: [MasteryBarSegment] = ov.todaySubjectTotals.map { item in
-            let subj = StudySubject(rawValue: item.subject)
-            return MasteryBarSegment(
-                id: item.subject,
-                label: subj?.displayName ?? item.subject,
-                count: item.minutes,
-                color: subj.map(subjectColor) ?? .accentColor
-            )
-        }
-        return AdaptiveGlassCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("今日各科分布")
-                        .font(.headline)
-                    Spacer()
-                    Text(LearningTime.formatMinutes(totalToday))
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-
-                HStack(alignment: .center, spacing: 16) {
-                    ZStack {
-                        let nonZero = donutSegments.filter { $0.count > 0 }
-                        if nonZero.isEmpty {
-                            Circle()
-                                .stroke(Color.primary.opacity(0.10), lineWidth: 14)
-                                .padding(7)
-                        } else {
-                            Chart(nonZero) { seg in
-                                SectorMark(
-                                    angle: .value("分钟", seg.count),
-                                    innerRadius: .ratio(0.64),
-                                    angularInset: 2
-                                )
-                                .foregroundStyle(seg.color)
-                                .cornerRadius(4)
-                            }
-                            .chartLegend(.hidden)
-                        }
-                        VStack(spacing: 1) {
-                            Text(LearningTime.formatMinutes(totalToday))
-                                .font(.caption.bold().monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                            Text("今日净学")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 8)
-                    }
-                    .frame(width: 96, height: 96)
-
-                    VStack(spacing: 9) {
-                        let maxMin = max(60, ov.todaySubjectTotals.map(\.minutes).max() ?? 60)
-                        ForEach(ov.todaySubjectTotals) { item in
-                            let subj = StudySubject(rawValue: item.subject)
-                            let tint = subj.map(subjectColor) ?? .accentColor
-                            let pct = totalToday > 0 ? Int((Double(item.minutes) / Double(totalToday) * 100.0).rounded()) : 0
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(tint)
-                                        .frame(width: 7, height: 7)
-                                    Text(subj?.displayName ?? item.subject)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Text("\(LearningTime.formatMinutes(item.minutes)) (\(pct)%)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                ProgressView(value: Double(item.minutes) / Double(maxMin))
-                                    .tint(tint)
-                            }
-                        }
+        AdaptiveGlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("今日各科分布")
+                    .font(.headline)
+                let maxMin = max(60, ov.todaySubjectTotals.map(\.minutes).max() ?? 60)
+                ForEach(ov.todaySubjectTotals) { item in
+                    HStack(spacing: 10) {
+                        Text(StudySubject(rawValue: item.subject)?.displayName ?? item.subject)
+                            .font(.subheadline)
+                            .frame(width: 90, alignment: .leading)
+                        ProgressView(value: Double(item.minutes) / Double(maxMin))
+                        Text(LearningTime.formatMinutes(item.minutes))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .trailing)
                     }
                 }
             }
@@ -745,12 +659,7 @@ public struct TimerTodayView: View {
                 if discarded {
                     let reason = (obj["discard_reason"] as? String) ?? "本次计时未满足有效条件，已作废"
                     discardNoticeMessage = reason
-                    Haptics.warning()
-                } else {
-                    Haptics.success()
                 }
-            } else {
-                Haptics.success()
             }
             sessionStore.activeSession = nil
             await loadOverview()

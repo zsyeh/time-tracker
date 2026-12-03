@@ -36,16 +36,12 @@ public enum SidebarDestination: Hashable, Identifiable {
 }
 
 /// Adaptive Universal Shell:
-/// - iPadOS (Regular width): Native balanced NavigationSplitView with Workspace Switcher,
-///   grouped Apple HIG sidebar, pointer hover, and decoupled global hardware shortcuts
-/// - iOS (Compact width): Native TabView preserving navigation state across size-class transitions
+/// - iPadOS (Regular width): Native NavigationSplitView with Workspace Switcher & grouped Apple HIG sidebar
+/// - iOS (Compact width): Native TabView with floating Active-Timer pill + hub navigation to every screen
 public struct RootShellView: View {
     @Bindable public var sessionStore: AppSessionStore
     @State private var selectedDest: SidebarDestination? = .practice(.drill)
-    @State private var compactTab: Int = 1
-    @State private var showShortcutSheet: Bool = false
-    @State private var showGlobalSearchSheet: Bool = false
-    @State private var suppressWorkspaceAutoReset: Bool = false
+    @State private var compactTab: Int = 0
     @Environment(\.horizontalSizeClass) private var hSizeClass
 
     public init(sessionStore: AppSessionStore) {
@@ -60,178 +56,8 @@ public struct RootShellView: View {
                 iPhoneTabShell
             }
         }
-        .background {
-            globalKeyboardShortcuts
-        }
-        .overlay {
-            ShortcutCheatSheetHUD(isPresented: $showShortcutSheet)
-        }
-        .sheet(isPresented: $showGlobalSearchSheet) {
-            NavigationStack {
-                TimerGlobalSearchView(showCloseButton: true)
-            }
-        }
-        .onChange(of: hSizeClass) { _, newClass in
-            if newClass == .compact {
-                syncCompactTabFromDestination(selectedDest)
-            } else if newClass == .regular {
-                syncDestinationFromCompactTab(compactTab)
-            }
-        }
         .tint(sessionStore.accent.color)
         .preferredColorScheme(sessionStore.appearance.colorScheme)
-    }
-
-    // MARK: - Decoupled Global Hardware Keyboard Shortcuts (Work even when sidebar is collapsed)
-
-    private var globalKeyboardShortcuts: some View {
-        ZStack {
-            Button("Timer 工作区") {
-                switchWorkspace(.timer, destination: .timerToday, tab: 0)
-            }
-            .keyboardShortcut("1", modifiers: .command)
-
-            Button("数学 Drill 工作区") {
-                switchWorkspace(.drill, destination: .practice(.drill), tab: 1)
-            }
-            .keyboardShortcut("2", modifiers: .command)
-
-            Button("892 专业课工作区") {
-                switchWorkspace(.ei, destination: .practice(.ei), tab: 2)
-            }
-            .keyboardShortcut("3", modifiers: .command)
-
-            Button("全局搜索") {
-                Haptics.light()
-                showGlobalSearchSheet = true
-            }
-            .keyboardShortcut("k", modifiers: .command)
-
-            Button("设置") {
-                Haptics.selection()
-                selectedDest = .settings
-                compactTab = 4
-            }
-            .keyboardShortcut(",", modifiers: .command)
-
-            Button("快捷键速查表") {
-                Haptics.light()
-                withAnimation(.snappy) {
-                    showShortcutSheet.toggle()
-                }
-            }
-            .keyboardShortcut("/", modifiers: .command)
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0.001)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private func switchWorkspace(_ ws: LearningWorkspace, destination: SidebarDestination, tab: Int) {
-        Haptics.selection()
-        suppressWorkspaceAutoReset = true
-        sessionStore.activeWorkspace = ws
-        selectedDest = destination
-        compactTab = tab
-        Task { @MainActor in
-            suppressWorkspaceAutoReset = false
-        }
-    }
-
-    // MARK: - Size Class State Preservation
-
-    private func syncCompactTabFromDestination(_ dest: SidebarDestination?) {
-        switch dest {
-        case .timerToday:
-            compactTab = 0
-        case .timerTrends, .timerSessions, .timerIssues, .timerSearch, .diagnostics:
-            compactTab = 3
-        case .settings:
-            compactTab = 4
-        case .practice(let ws), .agentPush(let ws), .specialPractice(let ws), .progress(let ws),
-             .heatmap(let ws, _), .activity(let ws), .papers(let ws), .favorites(let ws),
-             .reviewLater(let ws), .feel(let ws), .insight(let ws), .errata(let ws):
-            compactTab = (ws == .ei) ? 2 : 1
-        case .eiCockpit, .eiSelected, .eiSignalFormulas, .eiPdfPages:
-            compactTab = 2
-        case .none:
-            break
-        }
-    }
-
-    private func syncDestinationFromCompactTab(_ tab: Int) {
-        suppressWorkspaceAutoReset = true
-        defer {
-            Task { @MainActor in suppressWorkspaceAutoReset = false }
-        }
-        switch tab {
-        case 0:
-            sessionStore.activeWorkspace = .timer
-            if !isTimerDestination(selectedDest) {
-                selectedDest = .timerToday
-            }
-        case 1:
-            sessionStore.activeWorkspace = .drill
-            if !isDrillDestination(selectedDest) {
-                selectedDest = .practice(.drill)
-            }
-        case 2:
-            sessionStore.activeWorkspace = .ei
-            if !isEIDestination(selectedDest) {
-                selectedDest = .practice(.ei)
-            }
-        case 3:
-            if !isInsightDestination(selectedDest) {
-                sessionStore.activeWorkspace = .timer
-                selectedDest = .timerTrends
-            }
-        case 4:
-            selectedDest = .settings
-        default:
-            break
-        }
-    }
-
-    private func isTimerDestination(_ dest: SidebarDestination?) -> Bool {
-        switch dest {
-        case .timerToday, .timerTrends, .timerSessions, .timerIssues, .timerSearch:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private func isDrillDestination(_ dest: SidebarDestination?) -> Bool {
-        switch dest {
-        case .practice(.drill), .agentPush(.drill), .specialPractice(.drill), .progress(.drill),
-             .heatmap(.drill, _), .activity(.drill), .diagnostics(.drill), .papers(.drill),
-             .favorites(.drill), .reviewLater(.drill), .feel(.drill), .insight(.drill), .errata(.drill):
-            return true
-        default:
-            return false
-        }
-    }
-
-    private func isEIDestination(_ dest: SidebarDestination?) -> Bool {
-        switch dest {
-        case .practice(.ei), .agentPush(.ei), .specialPractice(.ei), .progress(.ei),
-             .heatmap(.ei, _), .activity(.ei), .diagnostics(.ei), .papers(.ei),
-             .favorites(.ei), .reviewLater(.ei), .feel(.ei), .insight(.ei), .errata(.ei),
-             .eiCockpit, .eiSelected, .eiSignalFormulas, .eiPdfPages:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private func isInsightDestination(_ dest: SidebarDestination?) -> Bool {
-        switch dest {
-        case .timerTrends, .timerSessions, .timerIssues, .timerSearch, .diagnostics:
-            return true
-        default:
-            return false
-        }
     }
 
     // MARK: - iPadOS NavigationSplitView
@@ -246,20 +72,11 @@ public struct RootShellView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .ipadHover()
                     .onChange(of: sessionStore.activeWorkspace) { _, newWS in
-                        guard !suppressWorkspaceAutoReset else { return }
-                        Haptics.selection()
                         switch newWS {
-                        case .timer:
-                            selectedDest = .timerToday
-                            compactTab = 0
-                        case .drill:
-                            selectedDest = .practice(.drill)
-                            compactTab = 1
-                        case .ei:
-                            selectedDest = .practice(.ei)
-                            compactTab = 2
+                        case .timer: selectedDest = .timerToday
+                        case .drill: selectedDest = .practice(.drill)
+                        case .ei: selectedDest = .practice(.ei)
                         }
                     }
                 }
@@ -267,7 +84,8 @@ public struct RootShellView: View {
                 if let active = sessionStore.activeSession {
                     Section {
                         Button {
-                            switchWorkspace(.timer, destination: .timerToday, tab: 0)
+                            sessionStore.activeWorkspace = .timer
+                            selectedDest = .timerToday
                         } label: {
                             HStack {
                                 Image(systemName: active.isPaused == true ? "pause.circle.fill" : "record.circle.fill")
@@ -278,92 +96,76 @@ public struct RootShellView: View {
                                 }
                             }
                         }
-                        .ipadHover()
                     }
                 }
 
                 switch sessionStore.activeWorkspace {
                 case .timer:
                     Section("Timer 计时与复盘") {
-                        sidebarItem("今日冲刺", icon: "timer", dest: .timerToday)
-                        sidebarItem("学习趋势", icon: "chart.bar.xaxis", dest: .timerTrends)
-                        sidebarItem("学习记录", icon: "doc.text", dest: .timerSessions(nil))
-                        sidebarItem("问题本", icon: "exclamationmark.bubble", dest: .timerIssues)
-                        sidebarItem("全局搜索", icon: "magnifyingglass", dest: .timerSearch)
+                        Label("今日冲刺", systemImage: "timer").tag(SidebarDestination.timerToday)
+                        Label("学习趋势", systemImage: "chart.bar.xaxis").tag(SidebarDestination.timerTrends)
+                        Label("学习记录", systemImage: "doc.text").tag(SidebarDestination.timerSessions(nil))
+                        Label("问题本", systemImage: "exclamationmark.bubble").tag(SidebarDestination.timerIssues)
+                        Label("全局搜索", systemImage: "magnifyingglass").tag(SidebarDestination.timerSearch)
                     }
                     Section("按科目看记录") {
                         ForEach(StudySubject.allCases) { subj in
-                            sidebarItem(subj.displayName, icon: subj.systemImage, dest: .timerSessions(subj.rawValue))
+                            Label(subj.displayName, systemImage: subj.systemImage)
+                                .tag(SidebarDestination.timerSessions(subj.rawValue))
                         }
                     }
                 case .drill:
                     // Exact Web Drill primary sidebar order: selected-heatmap, insight, progress, special-practice
                     Section("常用入口") {
-                        sidebarItem("Agent 推送", icon: "sparkles.rectangle.stack", dest: .agentPush(.drill))
-                        sidebarItem("数学严选热图", icon: "square.grid.3x3.fill", dest: .heatmap(.drill, "selected"))
-                        sidebarItem("历史与笔记", icon: "note.text", dest: .insight(.drill))
-                        sidebarItem("进度与趋势", icon: "chart.line.uptrend.xyaxis", dest: .progress(.drill))
-                        sidebarItem("专练模式", icon: "target", dest: .specialPractice(.drill))
+                        Label("Agent 推送", systemImage: "sparkles.rectangle.stack").tag(SidebarDestination.agentPush(.drill))
+                        Label("数学严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.drill, "selected"))
+                        Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.drill))
+                        Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.drill))
+                        Label("专练模式", systemImage: "target").tag(SidebarDestination.specialPractice(.drill))
                     }
                     Section("刷题与工具") {
-                        sidebarItem("题库练习", icon: "pencil.and.list.clipboard", dest: .practice(.drill))
-                        sidebarItem("错因诊断", icon: "stethoscope", dest: .diagnostics(.drill))
-                        sidebarItem("专注训练 / 试卷", icon: "doc.plaintext", dest: .papers(.drill))
-                        sidebarItem("全库热图", icon: "square.grid.3x3", dest: .heatmap(.drill, ""))
-                        sidebarItem("刷题活跃度", icon: "calendar", dest: .activity(.drill))
-                        sidebarItem("收藏夹", icon: "star", dest: .favorites(.drill))
-                        sidebarItem("稍后复习", icon: "bookmark", dest: .reviewLater(.drill))
-                        sidebarItem("书目手感", icon: "flame", dest: .feel(.drill))
-                        sidebarItem("勘误中心", icon: "wrench.and.screwdriver", dest: .errata(.drill))
+                        Label("题库练习", systemImage: "pencil.and.list.clipboard").tag(SidebarDestination.practice(.drill))
+                        Label("错因诊断", systemImage: "stethoscope").tag(SidebarDestination.diagnostics(.drill))
+                        Label("专注训练 / 试卷", systemImage: "doc.plaintext").tag(SidebarDestination.papers(.drill))
+                        Label("全库热图", systemImage: "square.grid.3x3").tag(SidebarDestination.heatmap(.drill, ""))
+                        Label("刷题活跃度", systemImage: "calendar").tag(SidebarDestination.activity(.drill))
+                        Label("收藏夹", systemImage: "star").tag(SidebarDestination.favorites(.drill))
+                        Label("稍后复习", systemImage: "bookmark").tag(SidebarDestination.reviewLater(.drill))
+                        Label("书目手感", systemImage: "flame").tag(SidebarDestination.feel(.drill))
+                        Label("勘误中心", systemImage: "wrench.and.screwdriver").tag(SidebarDestination.errata(.drill))
                     }
                 case .ei:
                     // Exact Web EI primary sidebar order: core-heatmap, insight, progress, cockpit, special-practice
                     Section("常用入口") {
-                        sidebarItem("Agent 推送", icon: "sparkles.rectangle.stack", dest: .agentPush(.ei))
-                        sidebarItem("核心严选热图", icon: "square.grid.3x3.fill", dest: .heatmap(.ei, "core_selected"))
-                        sidebarItem("历史与笔记", icon: "note.text", dest: .insight(.ei))
-                        sidebarItem("进度与趋势", icon: "chart.line.uptrend.xyaxis", dest: .progress(.ei))
-                        sidebarItem("892 考纲驾驶舱", icon: "gauge.with.dots.needle.67percent", dest: .eiCockpit)
-                        sidebarItem("专练模式", icon: "target", dest: .specialPractice(.ei))
+                        Label("Agent 推送", systemImage: "sparkles.rectangle.stack").tag(SidebarDestination.agentPush(.ei))
+                        Label("核心严选热图", systemImage: "square.grid.3x3.fill").tag(SidebarDestination.heatmap(.ei, "core_selected"))
+                        Label("历史与笔记", systemImage: "note.text").tag(SidebarDestination.insight(.ei))
+                        Label("进度与趋势", systemImage: "chart.line.uptrend.xyaxis").tag(SidebarDestination.progress(.ei))
+                        Label("892 考纲驾驶舱", systemImage: "gauge.with.dots.needle.67percent").tag(SidebarDestination.eiCockpit)
+                        Label("专练模式", systemImage: "target").tag(SidebarDestination.specialPractice(.ei))
                     }
                     Section("刷题与五科严选") {
-                        sidebarItem("892 题库练习", icon: "cpu", dest: .practice(.ei))
-                        sidebarItem("公式闭卷背诵", icon: "function", dest: .eiSignalFormulas)
-                        sidebarItem("模拟卷与批阅", icon: "checkmark.seal", dest: .papers(.ei))
+                        Label("892 题库练习", systemImage: "cpu").tag(SidebarDestination.practice(.ei))
+                        Label("公式闭卷背诵", systemImage: "function").tag(SidebarDestination.eiSignalFormulas)
+                        Label("模拟卷与批阅", systemImage: "checkmark.seal").tag(SidebarDestination.papers(.ei))
                         ForEach(EISelectedSubject.allCases) { subj in
-                            sidebarItem(subj.title, icon: "books.vertical", dest: .eiSelected(subj))
+                            Label(subj.title, systemImage: "books.vertical").tag(SidebarDestination.eiSelected(subj))
                         }
-                        sidebarItem("PDF 页码批量录入", icon: "doc.badge.plus", dest: .eiPdfPages)
+                        Label("PDF 页码批量录入", systemImage: "doc.badge.plus").tag(SidebarDestination.eiPdfPages)
                     }
                     Section("分析与复习工具") {
-                        sidebarItem("错因诊断", icon: "stethoscope", dest: .diagnostics(.ei))
-                        sidebarItem("全库热图", icon: "square.grid.3x3", dest: .heatmap(.ei, ""))
-                        sidebarItem("刷题活跃度", icon: "calendar", dest: .activity(.ei))
-                        sidebarItem("收藏夹", icon: "star", dest: .favorites(.ei))
-                        sidebarItem("稍后复习", icon: "bookmark", dest: .reviewLater(.ei))
-                        sidebarItem("书目手感", icon: "flame", dest: .feel(.ei))
-                        sidebarItem("勘误中心", icon: "wrench.and.screwdriver", dest: .errata(.ei))
+                        Label("错因诊断", systemImage: "stethoscope").tag(SidebarDestination.diagnostics(.ei))
+                        Label("全库热图", systemImage: "square.grid.3x3").tag(SidebarDestination.heatmap(.ei, ""))
+                        Label("刷题活跃度", systemImage: "calendar").tag(SidebarDestination.activity(.ei))
+                        Label("收藏夹", systemImage: "star").tag(SidebarDestination.favorites(.ei))
+                        Label("稍后复习", systemImage: "bookmark").tag(SidebarDestination.reviewLater(.ei))
+                        Label("书目手感", systemImage: "flame").tag(SidebarDestination.feel(.ei))
+                        Label("勘误中心", systemImage: "wrench.and.screwdriver").tag(SidebarDestination.errata(.ei))
                     }
                 }
 
                 Section("系统") {
-                    sidebarItem("设置与离线缓存", icon: "gearshape", dest: .settings)
-                    Button {
-                        Haptics.light()
-                        withAnimation(.snappy) {
-                            showShortcutSheet = true
-                        }
-                    } label: {
-                        HStack {
-                            Label("快捷键速查", systemImage: "command")
-                            Spacer()
-                            Text("⌘/")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .ipadHover()
+                    Label("设置与离线缓存", systemImage: "gearshape").tag(SidebarDestination.settings)
                 }
             }
             .navigationTitle("Learning OS")
@@ -372,13 +174,6 @@ public struct RootShellView: View {
                 destinationView(selectedDest ?? .practice(.drill))
             }
         }
-        .navigationSplitViewStyle(.balanced)
-    }
-
-    private func sidebarItem(_ title: String, icon: String, dest: SidebarDestination) -> some View {
-        Label(title, systemImage: icon)
-            .ipadHover()
-            .tag(dest)
     }
 
     // MARK: - iPhone Adaptive TabView

@@ -12,98 +12,63 @@ public struct PapersListView: View {
     @State private var blueprints: [ExamBlueprint] = []
     @State private var showNewSheet: Bool = false
     @State private var isLoading: Bool = false
-    @State private var selectedTrendIndex: Int? = nil
 
     public init(workspace: LearningWorkspace, sessionStore: AppSessionStore) {
         self.workspace = workspace
         self.sessionStore = sessionStore
     }
 
-    private struct ScoreTrendPoint: Identifiable {
-        let index: Int
-        let paper: ExamPaperSummary
-        let earned: Double
-        let total: Double
-        var id: String { paper.uuid }
-        var percent: Double { total > 0 ? min(100, earned / total * 100) : 0 }
-    }
-
-    private var scoredTrendPoints: [ScoreTrendPoint] {
-        let graded = papers
-            .filter { $0.status == "completed" && $0.earnedScore != nil && ($0.totalScore ?? 0) > 0 }
-            .sorted { ($0.completedAt ?? $0.createdAt ?? $0.startedAt ?? "") < ($1.completedAt ?? $1.createdAt ?? $1.startedAt ?? "") }
-        return graded.enumerated().map { idx, paper in
-            ScoreTrendPoint(
-                index: idx + 1,
-                paper: paper,
-                earned: paper.earnedScore ?? 0,
-                total: paper.totalScore ?? 100
-            )
-        }
-    }
-
     public var body: some View {
         List {
-            if scoredTrendPoints.count >= 2 {
-                Section("模拟卷得分趋势") {
-                    scoreTrendCard(scoredTrendPoints)
-                }
-            }
-
             if papers.isEmpty && isLoading {
                 ProgressView("加载专注训练与模拟卷…").frame(maxWidth: .infinity)
             } else if papers.isEmpty {
                 ContentUnavailableView("暂无试卷", systemImage: "doc.plaintext", description: Text("点击右上角新建专注训练或模拟卷"))
             } else {
-                Section("试卷列表") {
-                    ForEach(papers) { paper in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(paper.displayName).font(.headline)
-                                Spacer()
-                                if let earned = paper.earnedScore, let total = paper.totalScore {
-                                    Text("\(String(format: "%.1f", earned))/\(String(format: "%.0f", total))")
-                                        .font(.headline.weight(.heavy).monospacedDigit())
-                                        .foregroundStyle(.red)
-                                } else {
-                                    Text(paper.status == "completed" ? "已完成" : "进行中")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(paper.status == "completed" ? .green : .orange)
-                                }
-                            }
-
-                            HStack(spacing: 10) {
-                                NavigationLink {
-                                    PaperExamRunnerView(workspace: workspace, paperUUID: paper.uuid, sessionStore: sessionStore)
-                                } label: {
-                                    Label(paper.status == "completed" ? "查看卷面" : "继续作答", systemImage: "pencil.and.list.clipboard")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .ipadHover()
-
-                                if paper.status == "completed" {
-                                    NavigationLink {
-                                        PaperReviewView(workspace: workspace, paperUUID: paper.uuid, sessionStore: sessionStore)
-                                    } label: {
-                                        Label("批阅与回顾", systemImage: "checkmark.seal")
-                                            .font(.caption)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .ipadHover()
-                                }
+                ForEach(papers) { paper in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(paper.displayName).font(.headline)
+                            Spacer()
+                            if let earned = paper.earnedScore, let total = paper.totalScore {
+                                Text("\(String(format: "%.1f", earned))/\(String(format: "%.0f", total))")
+                                    .font(.headline.weight(.heavy).monospacedDigit())
+                                    .foregroundStyle(.red)
+                            } else {
+                                Text(paper.status == "completed" ? "已完成" : "进行中")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(paper.status == "completed" ? .green : .orange)
                             }
                         }
-                        .padding(.vertical, 4)
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                Haptics.warning()
-                                Task { await deletePaper(paper.uuid) }
+
+                        HStack(spacing: 10) {
+                            NavigationLink {
+                                PaperExamRunnerView(workspace: workspace, paperUUID: paper.uuid, sessionStore: sessionStore)
                             } label: {
-                                Label("删除", systemImage: "trash")
+                                Label(paper.status == "completed" ? "查看卷面" : "继续作答", systemImage: "pencil.and.list.clipboard")
+                                    .font(.caption.weight(.semibold))
                             }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            if paper.status == "completed" {
+                                NavigationLink {
+                                    PaperReviewView(workspace: workspace, paperUUID: paper.uuid, sessionStore: sessionStore)
+                                } label: {
+                                    Label("批阅与回顾", systemImage: "checkmark.seal")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            Task { await deletePaper(paper.uuid) }
+                        } label: {
+                            Label("删除", systemImage: "trash")
                         }
                     }
                 }
@@ -113,130 +78,19 @@ public struct PapersListView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    Haptics.light()
                     showNewSheet = true
                 } label: {
                     Label("新建试卷", systemImage: "plus")
                 }
-                .ipadHover()
             }
         }
         .refreshable { await load() }
         .task(id: workspace) { await load() }
-        .onChange(of: selectedTrendIndex) { oldVal, newVal in
-            if newVal != nil, newVal != oldVal {
-                Haptics.selection()
-            }
-        }
         .sheet(isPresented: $showNewSheet) {
             PaperNewSheet(blueprints: blueprints) { code, includeMastered, excludeReview, cooldown in
                 Task { await createPaper(code: code, includeMastered: includeMastered, excludeReview: excludeReview, cooldown: cooldown) }
             }
         }
-    }
-
-    private func scoreTrendCard(_ points: [ScoreTrendPoint]) -> some View {
-        let latest = points.last!
-        let prev = points[points.count - 2]
-        let deltaPct = latest.percent - prev.percent
-        let selectedPoint = selectedTrendIndex.flatMap { idx in points.first(where: { $0.index == idx }) }
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("最近 \(points.count) 次已批阅得分率")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(String(format: "%.1f / %.0f", latest.earned, latest.total))
-                            .font(.title3.bold().monospacedDigit())
-                            .foregroundStyle(.red)
-                        Text(String(format: "(%.1f%%)", latest.percent))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                Text(String(format: "%+.1f%%", deltaPct))
-                    .font(.caption.bold().monospacedDigit())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background((deltaPct >= 0 ? Color.green : Color.red).opacity(0.14), in: Capsule())
-                    .foregroundStyle(deltaPct >= 0 ? .green : .red)
-            }
-
-            Chart {
-                ForEach(points) { pt in
-                    AreaMark(
-                        x: .value("场次", pt.index),
-                        yStart: .value("基线", 0.0),
-                        yEnd: .value("得分率", pt.percent)
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.red.opacity(0.22), Color.red.opacity(0.02)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.catmullRom)
-
-                    LineMark(
-                        x: .value("场次", pt.index),
-                        y: .value("得分率", pt.percent)
-                    )
-                    .foregroundStyle(.red)
-                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.catmullRom)
-
-                    PointMark(
-                        x: .value("场次", pt.index),
-                        y: .value("得分率", pt.percent)
-                    )
-                    .foregroundStyle(selectedPoint?.index == pt.index ? Color.accentColor : Color.red)
-                    .symbolSize(selectedPoint?.index == pt.index ? 64 : 36)
-                }
-
-                if let sel = selectedPoint {
-                    RuleMark(x: .value("场次", sel.index))
-                        .foregroundStyle(Color.accentColor.opacity(0.35))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                        .annotation(
-                            position: .top,
-                            spacing: 4,
-                            overflowResolution: .init(x: .fit(to: .chart), y: .disabled)
-                        ) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(sel.paper.displayName)
-                                    .font(.caption2.bold())
-                                    .lineLimit(1)
-                                Text(String(format: "%.1f / %.0f (%.1f%%)", sel.earned, sel.total, sel.percent))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.red)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                }
-            }
-            .chartYScale(domain: 0...105)
-            .chartXScale(domain: 1...max(2, points.count))
-            .chartXSelection(value: $selectedTrendIndex)
-            .chartXAxis {
-                let xTicks = Array(stride(from: 1, through: max(2, points.count), by: max(1, points.count / 5)))
-                AxisMarks(values: xTicks) { val in
-                    AxisGridLine()
-                    AxisValueLabel {
-                        if let i = val.as(Int.self) {
-                            Text("#\(i)").font(.caption2)
-                        }
-                    }
-                }
-            }
-            .frame(height: 156)
-        }
-        .padding(.vertical, 4)
     }
 
     private func load() async {
@@ -994,106 +848,27 @@ public struct PaperReviewView: View {
 
     @ViewBuilder
     private func gradingReportSection(_ p: ExamPaperSummary) -> some View {
-        // Multi-Subject Radar + Score Rate Bars + Lost-Points Waterfall Badges (when grading.subjects is present)
+        // 5-Subject Score Bar Chart (when grading.subjects is present)
         let subjectRows = parseGradingSubjects(p.grading?["subjects"])
         if !subjectRows.isEmpty {
-            let totalLost = subjectRows.reduce(0.0) { $0 + max(0, $1.total - $1.earned) }
             AdaptiveGlassCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text("分科得分与失分剖析").font(.headline)
-                        Spacer()
-                        Text(totalLost <= 0.05 ? "全科满分" : String(format: "合计失分 -%.1f 分", totalLost))
-                            .font(.caption.bold().monospacedDigit())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background((totalLost <= 0.05 ? Color.green : Color.red).opacity(0.14), in: Capsule())
-                            .foregroundStyle(totalLost <= 0.05 ? .green : .red)
-                    }
-
-                    if subjectRows.count >= 3 {
-                        PolygonRadarChart(
-                            axes: subjectRows.map { row in
-                                RadarAxisItem(
-                                    id: row.id,
-                                    label: row.name,
-                                    shortLabel: String(row.name.prefix(5))
-                                )
-                            },
-                            series: [
-                                RadarSeries(
-                                    name: "分科得分率",
-                                    color: .accentColor,
-                                    values: subjectRows.map(\.percent)
-                                )
-                            ],
-                            maxValue: 100
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("分科得分概览").font(.headline)
+                    Chart(subjectRows) { row in
+                        BarMark(
+                            x: .value("科目", row.name),
+                            y: .value("得分率", row.percent)
                         )
-                    }
-
-                    // Color-coded score rate bars + lost-points waterfall badges
-                    VStack(spacing: 10) {
-                        ForEach(subjectRows) { row in
-                            let lost = max(0, row.total - row.earned)
-                            let rateColor: Color = row.percent >= 80 ? .green : (row.percent >= 60 ? .orange : .red)
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    Text(row.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(String(format: "%.1f / %.0f (%.0f%%)", row.earned, row.total, row.percent))
-                                        .font(.caption.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(.secondary)
-
-                                    Text(lost <= 0.05 ? "满分" : String(format: "-%.1f", lost))
-                                        .font(.caption2.bold().monospacedDigit())
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2.5)
-                                        .background((lost <= 0.05 ? Color.green : Color.red).opacity(0.14), in: Capsule())
-                                        .foregroundStyle(lost <= 0.05 ? .green : .red)
-                                        .frame(minWidth: 44, alignment: .center)
-                                }
-
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(Color.primary.opacity(0.08))
-                                        Capsule()
-                                            .fill(rateColor)
-                                            .frame(width: max(4, geo.size.width * min(1, max(0, row.percent / 100.0))))
-                                            .animation(.snappy, value: row.percent)
-                                    }
-                                }
-                                .frame(height: 8)
-                            }
+                        .foregroundStyle(row.percent >= 80 ? Color.green : (row.percent >= 60 ? Color.orange : Color.red))
+                        .cornerRadius(5)
+                        .annotation(position: .top) {
+                            Text("\(String(format: "%.0f", row.earned))/\(String(format: "%.0f", row.total))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
-
-                    // Lost-points waterfall summary strip (sorted largest loss first)
-                    let lossSorted = subjectRows.filter { ($0.total - $0.earned) > 0.05 }.sorted { ($0.total - $0.earned) > ($1.total - $1.earned) }
-                    if !lossSorted.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                Text("失分瀑布:")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                ForEach(lossSorted) { row in
-                                    let lost = max(0, row.total - row.earned)
-                                    HStack(spacing: 4) {
-                                        Text(row.name)
-                                            .font(.caption2.weight(.medium))
-                                        Text(String(format: "-%.1f", lost))
-                                            .font(.caption2.bold().monospacedDigit())
-                                            .foregroundStyle(.red)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.red.opacity(0.09), in: Capsule())
-                                }
-                            }
-                        }
-                    }
+                    .chartYScale(domain: 0...105)
+                    .frame(height: 170)
                 }
             }
         }

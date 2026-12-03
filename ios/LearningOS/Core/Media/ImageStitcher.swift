@@ -70,28 +70,21 @@ public enum ImageStitcher {
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         return renderer.image { _ in
             baseImage.draw(in: CGRect(origin: .zero, size: targetSize))
-            // Force light trait collection so canonical dark ink (#111111) renders crisp black on white paper even in iPad Dark Mode.
-            var inkImage: UIImage?
-            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                inkImage = drawing.image(from: CGRect(origin: .zero, size: canvasSize), scale: max(2.0, targetSize.width / canvasSize.width))
-            }
-            inkImage?.draw(in: CGRect(origin: .zero, size: targetSize))
+            let inkImage = drawing.image(from: CGRect(origin: .zero, size: canvasSize), scale: max(2.0, targetSize.width / canvasSize.width))
+            inkImage.draw(in: CGRect(origin: .zero, size: targetSize))
         }
     }
 
     /// Renders a clean, AI-ready high-res image of the question + handwritten draft (or handwriting-only),
-    /// tightly cropped to actual stroke bounds on a crisp light (or optional dark eye-care) background.
+    /// tightly cropped to actual stroke bounds on a crisp light background.
     public static func renderHandwrittenDraftImage(
         questionImages: [UIImage],
         drawing: PKDrawing,
         includeQuestionImages: Bool = true,
         canonicalWidth: CGFloat = 820.0,
-        renderScale: CGFloat = 2.0,
-        darkEyeCare: Bool = false
+        renderScale: CGFloat = 2.0
     ) -> UIImage? {
         let hasStrokes = !drawing.strokes.isEmpty
-        let paperColor: UIColor = darkEyeCare ? ScanEyeCareFilter.darkPaperUIColor : .white
-        let inkStyle: UIUserInterfaceStyle = darkEyeCare ? .dark : .light
         if !includeQuestionImages {
             guard hasStrokes else { return nil }
             let rawBounds = drawing.bounds
@@ -113,10 +106,10 @@ public enum ImageStitcher {
             format.opaque = true
             let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetWidth, height: targetHeight), format: format)
             return renderer.image { ctx in
-                paperColor.setFill()
+                UIColor.white.setFill()
                 ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
                 var inkImage: UIImage?
-                UITraitCollection(userInterfaceStyle: inkStyle).performAsCurrent {
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
                     inkImage = drawing.image(from: cropRect, scale: effectiveScale)
                 }
                 inkImage?.draw(in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
@@ -129,10 +122,9 @@ public enum ImageStitcher {
         var questionRects: [(UIImage, CGRect)] = []
         var y: CGFloat = 0
         for img in questionImages {
-            let processed = darkEyeCare ? ScanEyeCareFilter.shared.processedImage(from: img, enabled: true) : img
-            let aspect = processed.size.height / max(1, processed.size.width)
+            let aspect = img.size.height / max(1, img.size.width)
             let h = max(60, width * aspect)
-            questionRects.append((processed, CGRect(x: 0, y: y, width: width, height: h)))
+            questionRects.append((img, CGRect(x: 0, y: y, width: width, height: h)))
             y += h + 16
         }
         let inkMaxY: CGFloat = (!drawing.bounds.isNull && hasStrokes) ? drawing.bounds.maxY : 0
@@ -154,7 +146,7 @@ public enum ImageStitcher {
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: targetWidth, height: targetHeight), format: format)
         return renderer.image { ctx in
-            paperColor.setFill()
+            UIColor.white.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
 
             for (img, rect) in questionRects {
@@ -169,105 +161,12 @@ public enum ImageStitcher {
 
             if hasStrokes {
                 var inkImage: UIImage?
-                UITraitCollection(userInterfaceStyle: inkStyle).performAsCurrent {
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
                     inkImage = drawing.image(from: CGRect(x: 0, y: 0, width: width, height: contentHeight), scale: effectiveScale)
                 }
                 inkImage?.draw(in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
             }
         }
-    }
-
-    /// Creates an asynchronous iPadOS Drag & Drop `NSItemProvider` for dragging an annotated
-    /// question composite (with optional scratchpad pages) or clean question image straight into
-    /// GoodNotes / Notes / Freeform via Split View.
-    public static func makeQuestionDragItemProvider(
-        questionImages: [UIImage],
-        overlayDrawing: PKDrawing? = nil,
-        scratchpadDrawings: [PKDrawing] = [],
-        questionLabel: String = "question",
-        includeOverlay: Bool = true,
-        darkEyeCare: Bool = false,
-        scaleMultiplier: CGFloat = 2.0
-    ) -> NSItemProvider {
-        let provider = NSItemProvider()
-        let safeName = questionLabel
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: " ", with: "_")
-        let nonEmptyScratchpads = scratchpadDrawings.filter { !$0.strokes.isEmpty }
-        let hasAnyInk = (overlayDrawing?.strokes.isEmpty == false) || !nonEmptyScratchpads.isEmpty
-        let suffix = (includeOverlay && hasAnyInk) ? "annotated" : "clean"
-        provider.suggestedName = "\(safeName)-\(suffix)"
-        let drawingSnapshot = overlayDrawing ?? PKDrawing()
-        provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let clampedScale = max(1.0, min(4.0, scaleMultiplier))
-                let bgColor: UIColor = darkEyeCare ? ScanEyeCareFilter.darkPaperUIColor : .white
-                var pages: [UIImage] = []
-
-                if includeOverlay && (!drawingSnapshot.strokes.isEmpty || !questionImages.isEmpty) {
-                    if let primary = Self.renderHandwrittenDraftImage(
-                        questionImages: questionImages,
-                        drawing: drawingSnapshot,
-                        includeQuestionImages: !questionImages.isEmpty,
-                        canonicalWidth: 820.0,
-                        renderScale: clampedScale,
-                        darkEyeCare: darkEyeCare
-                    ) {
-                        pages.append(primary)
-                    }
-                    for sp in nonEmptyScratchpads {
-                        if let spImg = Self.renderHandwrittenDraftImage(
-                            questionImages: [],
-                            drawing: sp,
-                            includeQuestionImages: false,
-                            canonicalWidth: 820.0,
-                            renderScale: clampedScale,
-                            darkEyeCare: darkEyeCare
-                        ) {
-                            pages.append(spImg)
-                        }
-                    }
-                } else {
-                    let sourceImages = darkEyeCare
-                        ? questionImages.map { ScanEyeCareFilter.shared.processedImage(from: $0, enabled: true) }
-                        : questionImages
-                    if let stitched = Self.stitchVertically(images: sourceImages, scaleMultiplier: scaleMultiplier, backgroundColor: bgColor) {
-                        pages.append(stitched)
-                    }
-                }
-
-                let finalImage: UIImage?
-                if pages.count <= 1 {
-                    finalImage = pages.first
-                } else {
-                    finalImage = Self.stitchVertically(images: pages, scaleMultiplier: 1.0, spacing: 18, backgroundColor: bgColor)
-                }
-                completion(finalImage?.pngData(), nil)
-            }
-            return nil
-        }
-        return provider
-    }
-
-    /// Convenience overload accepting `scale:` parameter label.
-    public static func makeQuestionDragItemProvider(
-        questionImages: [UIImage],
-        overlayDrawing: PKDrawing? = nil,
-        scratchpadDrawings: [PKDrawing] = [],
-        questionLabel: String = "question",
-        includeOverlay: Bool = true,
-        darkEyeCare: Bool = false,
-        scale: CGFloat
-    ) -> NSItemProvider {
-        makeQuestionDragItemProvider(
-            questionImages: questionImages,
-            overlayDrawing: overlayDrawing,
-            scratchpadDrawings: scratchpadDrawings,
-            questionLabel: questionLabel,
-            includeOverlay: includeOverlay,
-            darkEyeCare: darkEyeCare,
-            scaleMultiplier: scale
-        )
     }
 
     @MainActor
@@ -310,29 +209,12 @@ public struct DraggableQuestionImage: Transferable {
         self.renderProvider = { image.pngData() ?? Data() }
     }
 
-    public init(
-        images: [UIImage],
-        overlayDrawing: PKDrawing? = nil,
-        includeOverlay: Bool = true,
-        darkEyeCare: Bool = false,
-        scaleMultiplier: CGFloat
-    ) {
-        let drawingSnapshot = overlayDrawing ?? PKDrawing()
+    public init(images: [UIImage], scaleMultiplier: CGFloat) {
         self.renderProvider = {
-            let rendered: UIImage?
-            if includeOverlay && !drawingSnapshot.strokes.isEmpty {
-                rendered = ImageStitcher.renderHandwrittenDraftImage(
-                    questionImages: images,
-                    drawing: drawingSnapshot,
-                    includeQuestionImages: !images.isEmpty,
-                    canonicalWidth: 820.0,
-                    renderScale: max(1.0, min(4.0, scaleMultiplier)),
-                    darkEyeCare: darkEyeCare
-                )
-            } else {
-                rendered = ImageStitcher.stitchVertically(images: images, scaleMultiplier: scaleMultiplier)
+            guard let stitched = ImageStitcher.stitchVertically(images: images, scaleMultiplier: scaleMultiplier) else {
+                return Data()
             }
-            return rendered?.pngData() ?? Data()
+            return stitched.pngData() ?? Data()
         }
     }
 

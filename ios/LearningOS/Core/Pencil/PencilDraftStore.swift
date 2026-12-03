@@ -559,11 +559,6 @@ public actor PencilDraftStore {
     public func saveOverlayDrawing(_ drawing: PKDrawing, scope: String, questionUUID: String) {
         let data = drawing.strokes.isEmpty ? nil : drawing.dataRepresentation()
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: "overlay.pkdrawing")
-        let hasAny = hasAnyDrawingFiles(scope: scope, questionUUID: questionUUID)
-        let portableScope = Self.portableScopeKey(from: scope)
-        Task { @MainActor in
-            DraftPresenceStore.shared.markDraftExists(hasAny, questionUUID: questionUUID, scopeKey: portableScope)
-        }
     }
 
     public func loadScratchpadPage(scope: String, questionUUID: String, pageIndex: Int) -> PKDrawing {
@@ -579,11 +574,6 @@ public actor PencilDraftStore {
         let filename = "scratchpad_page_\(max(0, pageIndex)).pkdrawing"
         let data = drawing.strokes.isEmpty ? nil : drawing.dataRepresentation()
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: filename)
-        let hasAny = hasAnyDrawingFiles(scope: scope, questionUUID: questionUUID)
-        let portableScope = Self.portableScopeKey(from: scope)
-        Task { @MainActor in
-            DraftPresenceStore.shared.markDraftExists(hasAny, questionUUID: questionUUID, scopeKey: portableScope)
-        }
     }
 
     public func loadPortableMeta(scope: String, questionUUID: String) -> PortableDraftMeta? {
@@ -602,15 +592,11 @@ public actor PencilDraftStore {
     public func clearQuestionDrafts(scope: String, questionUUID: String) {
         let localDir = localQuestionDir(scope: scope, questionUUID: questionUUID)
         try? FileManager.default.removeItem(at: localDir)
-        let portableScope = Self.portableScopeKey(from: scope)
         _ = withCloudRoot { cloudRoot in
             let cloudDir = cloudRoot
-                .appendingPathComponent(portableScope, isDirectory: true)
+                .appendingPathComponent(Self.portableScopeKey(from: scope), isDirectory: true)
                 .appendingPathComponent(questionUUID, isDirectory: true)
             safeCloudRemove(url: cloudDir)
-        }
-        Task { @MainActor in
-            DraftPresenceStore.shared.markDraftExists(false, questionUUID: questionUUID, scopeKey: portableScope)
         }
     }
 
@@ -686,12 +672,6 @@ public actor PencilDraftStore {
                 syncedAt: Date(),
                 errorMessage: "无法访问已绑定的 iCloud 目录，请重新选择目录授权"
             )
-        }
-
-        if downloaded > 0 {
-            Task { @MainActor in
-                await DraftPresenceStore.shared.refreshAllLoadedScopes()
-            }
         }
 
         return iCloudSyncSummary(
@@ -788,55 +768,6 @@ public actor PencilDraftStore {
                 safeCloudRemove(url: cloudDir)
             }
         }
-        Task { @MainActor in
-            DraftPresenceStore.shared.markDraftExists(false, questionUUID: questionUUID, scopeKey: scopeKey)
-        }
-    }
-
-    /// Fast non-recursive scan returning all question UUIDs that currently hold at least one `.pkdrawing` file in the given scope.
-    public func questionUUIDsWithDrafts(scope: String) -> Set<String> {
-        let fm = FileManager.default
-        let portableScope = Self.portableScopeKey(from: scope)
-        let scopeDir = localRootDir.appendingPathComponent(portableScope, isDirectory: true)
-        guard let qDirs = try? fm.contentsOfDirectory(
-            at: scopeDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-        var found: Set<String> = []
-        for qDir in qDirs {
-            guard (try? qDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-            if hasAnyDrawingFiles(in: qDir) {
-                found.insert(qDir.lastPathComponent)
-            }
-        }
-        return found
-    }
-
-    private func hasAnyDrawingFiles(scope: String, questionUUID: String) -> Bool {
-        let dir = localQuestionDir(scope: scope, questionUUID: questionUUID)
-        return hasAnyDrawingFiles(in: dir)
-    }
-
-    private func hasAnyDrawingFiles(in dir: URL) -> Bool {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return false
-        }
-        for file in files {
-            guard file.pathExtension == "pkdrawing" else { continue }
-            let vals = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            if vals?.isRegularFile == true && (vals?.fileSize ?? 0) > 0 {
-                return true
-            }
-        }
-        return false
     }
 
     /// Clears only local draft files on this device (does NOT delete synced backups in iCloud Drive).
@@ -846,9 +777,6 @@ public actor PencilDraftStore {
             for url in children {
                 try? fm.removeItem(at: url)
             }
-        }
-        Task { @MainActor in
-            DraftPresenceStore.shared.clearAll()
         }
     }
 
@@ -946,12 +874,6 @@ public actor PencilDraftStore {
             imported += 1
         }
 
-        if imported > 0 {
-            Task { @MainActor in
-                await DraftPresenceStore.shared.refreshAllLoadedScopes()
-            }
-        }
-
         return DraftBackupImportResult(
             importedFiles: imported,
             skippedOlderFiles: skipped,
@@ -984,76 +906,5 @@ public actor PencilDraftStore {
             }
         }
         return map
-    }
-}
-
-// MARK: - Lightweight MainActor Draft Presence Index (for Lists, Heatmaps & Scrubbers)
-
-@MainActor
-@Observable
-public final class DraftPresenceStore {
-    public static let shared = DraftPresenceStore()
-
-    public private(set) var draftUUIDsByScope: [String: Set<String>] = [:]
-    public private(set) var draftQuestionUUIDs: Set<String> = []
-    public private(set) var activeScopeKey: String? = nil
-
-    public init() {}
-
-    public func hasDraft(for questionUUID: String, scopeKey: String) -> Bool {
-        let key = PencilDraftStore.portableScopeKey(from: scopeKey)
-        return draftUUIDsByScope[key]?.contains(questionUUID) ?? false
-    }
-
-    public func hasDraft(for questionUUID: String, scope: String) -> Bool {
-        hasDraft(for: questionUUID, scopeKey: scope)
-    }
-
-    public func draftUUIDs(for scopeKey: String) -> Set<String> {
-        let key = PencilDraftStore.portableScopeKey(from: scopeKey)
-        return draftUUIDsByScope[key] ?? []
-    }
-
-    public func refresh(scopeKey: String) async {
-        let key = PencilDraftStore.portableScopeKey(from: scopeKey)
-        let uuids = await PencilDraftStore.shared.questionUUIDsWithDrafts(scope: scopeKey)
-        draftUUIDsByScope[key] = uuids
-        activeScopeKey = key
-        draftQuestionUUIDs = uuids
-    }
-
-    public func refresh(scope: String) async {
-        await refresh(scopeKey: scope)
-    }
-
-    public func refreshAllLoadedScopes() async {
-        let scopesToRefresh = Array(draftUUIDsByScope.keys)
-        for key in scopesToRefresh {
-            let uuids = await PencilDraftStore.shared.questionUUIDsWithDrafts(scope: key)
-            draftUUIDsByScope[key] = uuids
-            if activeScopeKey == key {
-                draftQuestionUUIDs = uuids
-            }
-        }
-    }
-
-    public func markDraftExists(_ exists: Bool, questionUUID: String, scopeKey: String) {
-        let key = PencilDraftStore.portableScopeKey(from: scopeKey)
-        var current = draftUUIDsByScope[key] ?? []
-        if exists {
-            current.insert(questionUUID)
-        } else {
-            current.remove(questionUUID)
-        }
-        draftUUIDsByScope[key] = current
-        if activeScopeKey == nil || activeScopeKey == key {
-            activeScopeKey = key
-            draftQuestionUUIDs = current
-        }
-    }
-
-    public func clearAll() {
-        draftUUIDsByScope.removeAll()
-        draftQuestionUUIDs.removeAll()
     }
 }

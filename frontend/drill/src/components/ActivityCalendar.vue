@@ -72,11 +72,6 @@ const startOffset = computed(() => {
 .activity-calendar dl { width: 100%; justify-content: space-between; }
 .activity-calendar dl div { text-align: left; }
 }
-@media (pointer: coarse) {
-.activity-grid { grid-template-rows: repeat(7, 16px); grid-auto-columns: 16px; gap: 4px; }
-.activity-grid i { width: 16px; height: 16px; }
-.activity-weekdays { grid-template-rows: repeat(7, 16px); gap: 4px; line-height: 16px; }
-}
 @media (max-width: 420px) {
 .activity-grid { grid-template-rows: repeat(7, 10px); grid-auto-columns: 10px; }
 .activity-grid i { width: 10px; height: 10px; }

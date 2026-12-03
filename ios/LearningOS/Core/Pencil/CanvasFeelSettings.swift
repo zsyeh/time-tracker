@@ -86,17 +86,6 @@ public struct CanvasFeelConfig: Codable, Equatable, Hashable {
     /// Default GoodNotes-style stroke stabilization (0.0 raw ... 1.0 maximum smoothing).
     public var defaultStrokeStabilization: Double
 
-    /// Hold Apple Pencil still at stroke end (~0.38s) to snap into clean vector geometric shapes.
-    public var holdToShapeEnabled: Bool
-    /// Snap straight lines & arrows to 15°/45°/90° increments.
-    public var shapeAngleSnapEnabled: Bool
-    /// Snap geometric endpoints/corners to the 28pt paper grid.
-    public var shapeGridSnapEnabled: Bool
-    /// Show a live scaled brush/eraser ring while Apple Pencil hovers over the canvas.
-    public var hoverPreviewRingEnabled: Bool
-    /// Enable palm-gated 2-finger tap Undo and 3-finger tap Redo gestures.
-    public var multiFingerTapUndoEnabled: Bool
-
     public init(
         scrollDecelerationRate: Double = 0.990,
         scrollDirectionMode: CanvasScrollDirectionMode = .autoHorizontalOnZoom,
@@ -111,12 +100,7 @@ public struct CanvasFeelConfig: Codable, Equatable, Hashable {
         hoverPalmGuardEnabled: Bool = false,
         hoverZOffsetThreshold: Double = 0.35,
         defaultPressureSensitivity: Double = 0.50,
-        defaultStrokeStabilization: Double = 0.0,
-        holdToShapeEnabled: Bool = true,
-        shapeAngleSnapEnabled: Bool = true,
-        shapeGridSnapEnabled: Bool = false,
-        hoverPreviewRingEnabled: Bool = true,
-        multiFingerTapUndoEnabled: Bool = true
+        defaultStrokeStabilization: Double = 0.0
     ) {
         self.scrollDecelerationRate = min(0.998, max(0.980, scrollDecelerationRate))
         self.scrollDirectionMode = scrollDirectionMode
@@ -132,46 +116,6 @@ public struct CanvasFeelConfig: Codable, Equatable, Hashable {
         self.hoverZOffsetThreshold = min(1.0, max(0.05, hoverZOffsetThreshold))
         self.defaultPressureSensitivity = min(1.0, max(0.0, defaultPressureSensitivity))
         self.defaultStrokeStabilization = min(1.0, max(0.0, defaultStrokeStabilization))
-        self.holdToShapeEnabled = holdToShapeEnabled
-        self.shapeAngleSnapEnabled = shapeAngleSnapEnabled
-        self.shapeGridSnapEnabled = shapeGridSnapEnabled
-        self.hoverPreviewRingEnabled = hoverPreviewRingEnabled
-        self.multiFingerTapUndoEnabled = multiFingerTapUndoEnabled
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            scrollDecelerationRate: try c.decodeIfPresent(Double.self, forKey: .scrollDecelerationRate) ?? 0.990,
-            scrollDirectionMode: try c.decodeIfPresent(CanvasScrollDirectionMode.self, forKey: .scrollDirectionMode) ?? .autoHorizontalOnZoom,
-            verticalBounceEnabled: try c.decodeIfPresent(Bool.self, forKey: .verticalBounceEnabled) ?? true,
-            minimumZoomPercent: try c.decodeIfPresent(Double.self, forKey: .minimumZoomPercent) ?? 40.0,
-            maximumZoomPercent: try c.decodeIfPresent(Double.self, forKey: .maximumZoomPercent) ?? 400.0,
-            cancelGestureOnPencilDown: try c.decodeIfPresent(Bool.self, forKey: .cancelGestureOnPencilDown) ?? true,
-            postPencilPinchCooldown: try c.decodeIfPresent(Double.self, forKey: .postPencilPinchCooldown) ?? 0.14,
-            panPalmRadiusThreshold: try c.decodeIfPresent(Double.self, forKey: .panPalmRadiusThreshold) ?? 68.0,
-            pinchPalmRadiusThreshold: try c.decodeIfPresent(Double.self, forKey: .pinchPalmRadiusThreshold) ?? 64.0,
-            minimumPinchStartSpan: try c.decodeIfPresent(Double.self, forKey: .minimumPinchStartSpan) ?? 0.0,
-            hoverPalmGuardEnabled: try c.decodeIfPresent(Bool.self, forKey: .hoverPalmGuardEnabled) ?? false,
-            hoverZOffsetThreshold: try c.decodeIfPresent(Double.self, forKey: .hoverZOffsetThreshold) ?? 0.35,
-            defaultPressureSensitivity: try c.decodeIfPresent(Double.self, forKey: .defaultPressureSensitivity) ?? 0.50,
-            defaultStrokeStabilization: try c.decodeIfPresent(Double.self, forKey: .defaultStrokeStabilization) ?? 0.0,
-            holdToShapeEnabled: try c.decodeIfPresent(Bool.self, forKey: .holdToShapeEnabled) ?? true,
-            shapeAngleSnapEnabled: try c.decodeIfPresent(Bool.self, forKey: .shapeAngleSnapEnabled) ?? true,
-            shapeGridSnapEnabled: try c.decodeIfPresent(Bool.self, forKey: .shapeGridSnapEnabled) ?? false,
-            hoverPreviewRingEnabled: try c.decodeIfPresent(Bool.self, forKey: .hoverPreviewRingEnabled) ?? true,
-            multiFingerTapUndoEnabled: try c.decodeIfPresent(Bool.self, forKey: .multiFingerTapUndoEnabled) ?? true
-        )
-    }
-
-    public var shapeRecognitionConfig: ShapeRecognitionConfig {
-        ShapeRecognitionConfig(
-            holdToShapeEnabled: holdToShapeEnabled,
-            holdDurationSeconds: 0.38,
-            angleSnapEnabled: shapeAngleSnapEnabled,
-            gridSnapEnabled: shapeGridSnapEnabled,
-            gridSpacing: 28.0
-        )
     }
 
     public static func preset(_ kind: CanvasFeelPresetKind) -> CanvasFeelConfig {

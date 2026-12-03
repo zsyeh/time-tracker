@@ -481,6 +481,7 @@ onUnmounted(() => {
 .heatmap-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
 .heatmap-heading h1 { min-width: 0; }
 .heatmap-preview { flex: none; min-height: 44px; padding: 4px 12px; border: 0; border-radius: var(--radius-sm); background: var(--surface-subtle); color: var(--text-primary); font: inherit; white-space: nowrap; cursor: pointer; }
+.heatmap-preview:hover:not(:disabled) { background: var(--surface-hover); }
 .heatmap-preview:disabled { opacity: .5; cursor: default; }
 
 .heatmap-page { font-variant-numeric: tabular-nums; }
@@ -497,16 +498,6 @@ onUnmounted(() => {
 .heatmap-page :deep(.exam-type-controls) { margin: 8px 0 16px; }
 .heatmap-page :deep(.exam-type-toolbar small) { display: none; }
 .heatmap-page :deep(.exam-type-toolbar select), .heatmap-page :deep(.exam-small-entry) { min-height: 40px; }
-@media (hover: hover) {
-  .heatmap-preview:hover:not(:disabled) { background: var(--surface-hover); }
-  .heatmap-state-filters button:hover, .heatmap-next:hover { color: var(--text-primary); background: var(--bg-surface-hover); }
-  .topic-heatmap button:hover, .question-heatmap button:hover { border-color: var(--text-secondary); z-index: 1; }
-}
-@media (pointer: coarse) {
-  .topic-heatmap, .question-heatmap { grid-template-columns: repeat(auto-fill, 32px); gap: 6px; }
-  .topic-heatmap button, .question-heatmap button { width: 32px; height: 32px; }
-  .heat-mode button, .heat-scope button { min-height: 40px; }
-}
 @media (max-width: 700px) {
   .heatmap-page :deep(.exam-type-toolbar) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
   .heatmap-page :deep(.exam-type-toolbar > label:first-child) { min-width: 0; }
@@ -521,6 +512,7 @@ onUnmounted(() => {
 .heatmap-actions { margin: 8px 0 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .heatmap-state-filters { display: flex; flex-wrap: wrap; gap: 4px; }
 .heatmap-state-filters button, .heatmap-next { min-height: 40px; padding: 0 12px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text-secondary); background: transparent; font-size: 13px; cursor: pointer; }
+.heatmap-state-filters button:hover, .heatmap-next:hover { color: var(--text-primary); background: var(--bg-surface-hover); }
 .heatmap-state-filters button.active { color: var(--text-primary); background: var(--surface-selected); font-weight: 600; }
 .heatmap-next { color: var(--text-primary); background: var(--surface-subtle); }
 .heatmap-empty { padding: 32px 0; color: var(--text-secondary); font-size: 14px; }
@@ -541,6 +533,7 @@ onUnmounted(() => {
 .question-heatmap button { width: 28px; height: 28px; }
 .topic-heatmap button:active, .question-heatmap button:active { border-color: var(--accent); background: var(--bg-surface-active); }
 .topic-heatmap button span, .question-heatmap button span { display: none; }
+.topic-heatmap button:hover, .question-heatmap button:hover { border-color: var(--text-secondary); z-index: 1; }
 .topic-heatmap button.selected, .question-heatmap button.selected { outline: 2px solid var(--accent); outline-offset: 2px; z-index: 1; }
 .question-heatmap button.dimmed:not(.selected) { opacity: .3; }
 .topic-heatmap button:focus-visible, .question-heatmap button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -573,16 +566,6 @@ onUnmounted(() => {
   .heatmap-group > header { align-items: flex-start; }
   .topic-preview-card { grid-template-columns: minmax(0, 1fr) auto; }
   .topic-preview-actions { grid-column: 1 / -1; justify-content: flex-end; }
-}
-@media (hover: hover) {
-  .heatmap-preview:hover:not(:disabled) { background: var(--surface-hover); }
-  .heatmap-state-filters button:hover, .heatmap-next:hover { color: var(--text-primary); background: var(--bg-surface-hover); }
-  .topic-heatmap button:hover, .question-heatmap button:hover { border-color: var(--text-secondary); z-index: 1; }
-}
-@media (pointer: coarse) {
-  .topic-heatmap, .question-heatmap { grid-template-columns: repeat(auto-fill, 32px); gap: 6px; }
-  .topic-heatmap button, .question-heatmap button { width: 32px; height: 32px; }
-  .heat-mode button, .heat-scope button { min-height: 40px; }
 }
 @media (max-width: 700px) {
   .heat-controls { justify-content: flex-start; }

@@ -35,7 +35,7 @@ watch(() => props.session?.id, (_id, previous) => {
 watch(form, () => { clearTimeout(finishDraftTimer); finishDraftTimer = window.setTimeout(flushFinishDraft, 500) }, { deep: true })
 const draftBoundary = () => flushFinishDraft()
 window.addEventListener('pagehide', draftBoundary)
-onBeforeUnmount(() => { flushFinishDraft(); window.removeEventListener('pagehide', draftBoundary); coarseQuery?.removeEventListener?.('change', onCoarsePointerChange) })
+onBeforeUnmount(() => { flushFinishDraft(); window.removeEventListener('pagehide', draftBoundary) })
 const efficiencyGrades: Array<{ grade: EfficiencyGrade; coefficient: string }> = [
   { grade: 'A', coefficient: '1.00' },
   { grade: 'B', coefficient: '0.95' },
@@ -48,11 +48,7 @@ const completionOptions = ref<CompletionOptions>({ presets: [], tags: [], recent
 const optionsLoaded = ref(false)
 const taskBrowserOpen = ref(false)
 const taskSelection = ref<Array<string | number>>([])
-const coarseQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: coarse)') : null
-const isCoarsePointer = ref(Boolean(coarseQuery?.matches))
-function onCoarsePointerChange(event: MediaQueryListEvent) { isCoarsePointer.value = event.matches }
-coarseQuery?.addEventListener?.('change', onCoarsePointerChange)
-const cascaderProps = computed(() => ({ checkStrictly: true, expandTrigger: (isCoarsePointer.value ? 'click' : 'hover') as 'click' | 'hover' }))
+const cascaderProps = { checkStrictly: true, expandTrigger: 'hover' as const }
 const subjects = computed<Array<{ id: Subject; label: string; shortcut: string }>>(() => [
   { id: 'math', label: t('mathematics'), shortcut: 'M' }, { id: 'english', label: t('english'), shortcut: 'E' },
   { id: 'major', label: t('major'), shortcut: 'P' }, { id: 'training', label: t('training'), shortcut: 'T' },

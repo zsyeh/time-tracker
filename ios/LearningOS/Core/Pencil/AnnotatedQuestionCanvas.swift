@@ -119,43 +119,6 @@ struct PalmTouchGate {
         }
         return true
     }
-
-    /// Strict 7-gate palm-safe check for GoodNotes-style 2-finger Undo / 3-finger Redo tap gestures.
-    static func shouldAllowMultiFingerTap(
-        requiredTouches: Int,
-        isPencilActive: Bool,
-        isStrokeInProgress: Bool,
-        isPencilHovering: Bool,
-        secondsSincePencilEnded: CFTimeInterval,
-        activeDirectTouches: [ActiveDirectTouch],
-        isViewportMoving: Bool = false,
-        config: CanvasFeelConfig = .preset(.responsiveBalanced)
-    ) -> Bool {
-        // 1. Feature toggle enabled
-        guard config.multiFingerTapUndoEnabled else { return false }
-        // 2. No active Apple Pencil touch or in-progress stroke/shape session
-        guard !isPencilActive && !isStrokeInProgress else { return false }
-        // 3. Respect optional hover palm guard
-        if config.hoverPalmGuardEnabled && isPencilHovering { return false }
-        // 4. Respect post-pencil cooldown so resting fingers don't undo immediately after lifting pen
-        let minCooldown = max(0.22, config.postPencilPinchCooldown)
-        if secondsSincePencilEnded >= 0 && secondsSincePencilEnded < minCooldown {
-            return false
-        }
-        // 5. Reject while viewport is scrolling, decelerating, or zooming
-        if isViewportMoving { return false }
-        if !activeDirectTouches.isEmpty {
-            // 6. Reject when simultaneous contacts exceed required finger count
-            if activeDirectTouches.count > requiredTouches { return false }
-            // 7. Reject when any active touch is a confirmed palm or coexisted with Apple Pencil
-            let panThresh = CGFloat(config.panPalmRadiusThreshold)
-            let pinchThresh = CGFloat(config.pinchPalmRadiusThreshold)
-            if activeDirectTouches.contains(where: { $0.isPalmForPinch(panRadiusThreshold: panThresh, pinchRadiusThreshold: pinchThresh) }) {
-                return false
-            }
-        }
-        return true
-    }
 }
 
 /// Passive, non-interfering touch observer attached to `GoodNotesPKCanvasView`.
@@ -179,17 +142,10 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
     var onPencilTouchBegan: (() -> Void)?
     var onPinchContaminated: (() -> Void)?
     var onAnyTouchBegan: (() -> Void)?
-    var isDrawingActiveProvider: (() -> Bool)?
-    var onPencilSampleBegan: ((CGPoint, UITouch) -> Void)?
-    var onPencilSampleMoved: (([CGPoint], UITouch) -> Void)?
-    var onPencilSampleEnded: ((UITouch) -> Void)?
-    var onPencilSampleCancelled: (() -> Void)?
-    var allowFingerSamplesForShape: Bool = false
     var feelConfig: CanvasFeelConfig = .preset(.responsiveBalanced)
 
     private var activePencilTouches: [ObjectIdentifier: TrackedPencil] = [:]
     private var activeDirectTouches: [ObjectIdentifier: TrackedDirect] = [:]
-    private var activeFingerShapeTouchID: ObjectIdentifier? = nil
     private(set) var lastPencilActivityTime: CFTimeInterval = -1000.0
     private(set) var lastPencilEndTime: CFTimeInterval = -1000.0
 
@@ -233,7 +189,7 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
     }
 
     func currentDirectTouchSnapshots(in targetView: UIView? = nil, now: CFTimeInterval = CACurrentMediaTime()) -> [PalmTouchGate.ActiveDirectTouch] {
-        pruneStaleTouches(now: now, isDrawingGestureActive: isDrawingActiveProvider?() ?? false)
+        pruneStaleTouches(now: now, isDrawingGestureActive: false)
         let refView = targetView ?? self.view
         return activeDirectTouches.values.map { entry in
             let loc = entry.touch.map { $0.location(in: refView) } ?? .zero
@@ -248,7 +204,7 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
     }
 
     func currentDirectTouchSpan(in targetView: UIView? = nil, now: CFTimeInterval = CACurrentMediaTime()) -> CGFloat? {
-        pruneStaleTouches(now: now, isDrawingGestureActive: isDrawingActiveProvider?() ?? false)
+        pruneStaleTouches(now: now, isDrawingGestureActive: false)
         guard activeDirectTouches.count == 2 else { return nil }
         let refView = targetView ?? self.view
         let points = activeDirectTouches.values.compactMap { $0.touch?.location(in: refView) }
@@ -258,18 +214,14 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
 
     func pruneStaleTouches(now: CFTimeInterval = CACurrentMediaTime(), isDrawingGestureActive: Bool = false) {
         let hostWindow = self.view?.window
-        let drawingLive = isDrawingGestureActive || (isDrawingActiveProvider?() ?? false)
         activePencilTouches = activePencilTouches.filter { _, entry in
             guard let touch = entry.touch else { return false }
             if touch.phase == .ended || touch.phase == .cancelled { return false }
             if let hw = hostWindow, touch.window !== hw { return false }
-            // Never prune a live UITouch whose phase is .began, .moved, or .stationary while drawing/tool use is active
-            // (essential for thinking pauses and 0.38s Hold-to-Shape).
-            if drawingLive && (touch.phase == .began || touch.phase == .moved || touch.phase == .stationary) {
-                return true
-            }
             let age = now - entry.lastUpdatedTime
-            if !drawingLive && age > 0.45 { return false }
+            if !isDrawingGestureActive && age > 0.45 { return false }
+            // Keep genuinely live stationary pencil touches intact while a stroke is active.
+            if isDrawingGestureActive && touch.phase != .stationary && age > 2.5 { return false }
             return true
         }
         activeDirectTouches = activeDirectTouches.filter { _, entry in
@@ -290,7 +242,7 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         super.touchesBegan(touches, with: event)
         let now = CACurrentMediaTime()
-        pruneStaleTouches(now: now, isDrawingGestureActive: isDrawingActiveProvider?() ?? false)
+        pruneStaleTouches(now: now, isDrawingGestureActive: false)
         var sawPencil = false
         var sawPalmContamination = false
         for touch in touches {
@@ -300,9 +252,6 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                 lastPencilActivityTime = now
                 lastPencilEndTime = now
                 sawPencil = true
-                if let refView = self.view {
-                    onPencilSampleBegan?(touch.location(in: refView), touch)
-                }
             } else if touch.type == .direct {
                 let duringPencil = !activePencilTouches.isEmpty
                 let shortlyAfter = (now - lastPencilEndTime) < feelConfig.postPencilPinchCooldown
@@ -317,15 +266,6 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                 let pinchThresh = CGFloat(feelConfig.pinchPalmRadiusThreshold)
                 if (pinchThresh > 0 && touch.majorRadius >= pinchThresh) || activeDirectTouches.count > 2 {
                     sawPalmContamination = true
-                }
-                if allowFingerSamplesForShape {
-                    if activeDirectTouches.count == 1 && activePencilTouches.isEmpty, let refView = self.view {
-                        activeFingerShapeTouchID = id
-                        onPencilSampleBegan?(touch.location(in: refView), touch)
-                    } else if activeFingerShapeTouchID != nil {
-                        activeFingerShapeTouchID = nil
-                        onPencilSampleCancelled?()
-                    }
                 }
             }
         }
@@ -354,11 +294,6 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                 lastPencilActivityTime = now
                 lastPencilEndTime = now
                 sawPencil = true
-                if let refView = self.view {
-                    let coalesced = event.coalescedTouches(for: touch) ?? [touch]
-                    let pts = coalesced.map { $0.location(in: refView) }
-                    onPencilSampleMoved?(pts, touch)
-                }
             } else if touch.type == .direct, var existing = activeDirectTouches[id] {
                 if touch.majorRadius > existing.maxRadius {
                     existing.maxRadius = touch.majorRadius
@@ -370,11 +305,6 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
                 activeDirectTouches[id] = existing
                 if pinchThresh > 0 && existing.maxRadius >= pinchThresh {
                     sawPalmContamination = true
-                }
-                if allowFingerSamplesForShape && activeFingerShapeTouchID == id, let refView = self.view {
-                    let coalesced = event.coalescedTouches(for: touch) ?? [touch]
-                    let pts = coalesced.map { $0.location(in: refView) }
-                    onPencilSampleMoved?(pts, touch)
                 }
             }
         }
@@ -393,13 +323,8 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
             if touch.type == .pencil {
                 activePencilTouches.removeValue(forKey: id)
                 lastPencilEndTime = now
-                onPencilSampleEnded?(touch)
             } else if touch.type == .direct {
                 activeDirectTouches.removeValue(forKey: id)
-                if activeFingerShapeTouchID == id {
-                    activeFingerShapeTouchID = nil
-                    onPencilSampleEnded?(touch)
-                }
             }
         }
     }
@@ -412,13 +337,8 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
             if touch.type == .pencil {
                 activePencilTouches.removeValue(forKey: id)
                 lastPencilEndTime = now
-                onPencilSampleCancelled?()
             } else if touch.type == .direct {
                 activeDirectTouches.removeValue(forKey: id)
-                if activeFingerShapeTouchID == id {
-                    activeFingerShapeTouchID = nil
-                    onPencilSampleCancelled?()
-                }
             }
         }
     }
@@ -427,110 +347,6 @@ final class PalmAwareTouchTracker: UIGestureRecognizer {
         super.reset()
         activePencilTouches.removeAll()
         activeDirectTouches.removeAll()
-        activeFingerShapeTouchID = nil
-    }
-}
-
-// MARK: - Snapshot-Backed UndoManager (Immune to PKCanvasView.setDrawing Stack Wipes)
-
-/// Snapshot-backed `UndoManager` owned by `GoodNotesPKCanvasView` so post-stroke
-/// `StrokeRefinementEngine` smoothing, 2-step Hold-to-Shape snapping, Dedicated Shape Tool
-/// strokes, and "Clear Canvas" NEVER wipe out the Undo/Redo stack when `canvas.drawing`
-/// is reassigned, while staying 100% compatible with `canvas.undoManager?.undo()/redo()`
-/// and iPadOS system `Cmd+Z` / `Cmd+Shift+Z` shortcuts.
-final class DrawingHistoryUndoManager: UndoManager {
-    private var snapshots: [PKDrawing] = [PKDrawing()]
-    private var currentIndex: Int = 0
-    private let maxHistoryCount: Int = 60
-
-    var onBeforeUndo: (() -> Void)?
-    var onApplySnapshot: ((PKDrawing) -> Void)?
-    var onUndoStateChanged: ((_ canUndo: Bool, _ canRedo: Bool) -> Void)?
-
-    override var canUndo: Bool {
-        currentIndex > 0
-    }
-
-    override var canRedo: Bool {
-        currentIndex + 1 < snapshots.count
-    }
-
-    override func removeAllActions() {
-        // Intentionally ignore PencilKit's internal `setDrawing:` undo-stack clears;
-        // call `resetHistory(to:)` explicitly when switching questions or scratchpad pages.
-    }
-
-    override func removeAllActions(withTarget target: Any) {
-        // Intentionally ignore PencilKit's internal target-scoped clears.
-    }
-
-    func resetHistory(to drawing: PKDrawing) {
-        snapshots = [drawing]
-        currentIndex = 0
-        onUndoStateChanged?(false, false)
-    }
-
-    func recordSnapshot(_ drawing: PKDrawing) {
-        if currentIndex >= 0 && currentIndex < snapshots.count {
-            let current = snapshots[currentIndex]
-            if current.strokes.count == drawing.strokes.count
-                && current.dataRepresentation() == drawing.dataRepresentation() {
-                onUndoStateChanged?(canUndo, canRedo)
-                return
-            }
-        }
-        if currentIndex + 1 < snapshots.count {
-            snapshots.removeSubrange((currentIndex + 1)..<snapshots.count)
-        }
-        snapshots.append(drawing)
-        if snapshots.count > maxHistoryCount {
-            let overflow = snapshots.count - maxHistoryCount
-            snapshots.removeFirst(overflow)
-        }
-        currentIndex = snapshots.count - 1
-        onUndoStateChanged?(canUndo, canRedo)
-    }
-
-    /// Pushes two distinct undoable states so Undo #1 reverts the snapped geometric shape back
-    /// to the user's original freehand stroke and Undo #2 removes the stroke completely.
-    func recordTwoStepShape(freehand: PKDrawing, snapped: PKDrawing) {
-        recordSnapshot(freehand)
-        recordSnapshot(snapped)
-    }
-
-    override func undo() {
-        onBeforeUndo?()
-        guard currentIndex > 0 else {
-            onUndoStateChanged?(canUndo, canRedo)
-            return
-        }
-        currentIndex -= 1
-        let target = snapshots[currentIndex]
-        onApplySnapshot?(target)
-        onUndoStateChanged?(canUndo, canRedo)
-    }
-
-    override func redo() {
-        guard currentIndex + 1 < snapshots.count else {
-            onUndoStateChanged?(canUndo, canRedo)
-            return
-        }
-        currentIndex += 1
-        let target = snapshots[currentIndex]
-        onApplySnapshot?(target)
-        onUndoStateChanged?(canUndo, canRedo)
-    }
-}
-
-public extension PKCanvasView {
-    /// Clears all ink on a `GoodNotesPKCanvasView` as an undoable step (so Undo or 2-finger tap restores it).
-    @MainActor
-    func clearDrawingUndoably() {
-        if let gnCanvas = self as? GoodNotesPKCanvasView {
-            gnCanvas.performUndoableClear()
-        } else {
-            self.drawing = PKDrawing()
-        }
     }
 }
 
@@ -548,34 +364,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     var onViewportSizeChanged: ((CGSize) -> Void)?
     var onTransformOrScrollTick: (() -> Void)?
     var onAnyTouchBegan: (() -> Void)?
-    var onHoverUpdate: ((CGPoint?, CGFloat) -> Void)?
-    var onGestureUndo: (() -> Void)?
-    var onGestureRedo: (() -> Void)?
-    var onPerformUndoableClear: (() -> Void)?
-    var shapeStyleProvider: (() -> (ink: PKInk, color: UIColor, width: CGFloat, opacity: CGFloat))?
-    var onShapeGhostChanged: ((CGPath?, UIColor, CGFloat) -> Void)?
-    var onCommitSnappedShape: ((_ freehandPoints: [CGPoint]?, _ shape: RecognizedShape, _ strokes: [PKStroke]) -> Void)?
-    let historyUndoManager = DrawingHistoryUndoManager()
-    override var undoManager: UndoManager? { historyUndoManager }
-
-    func performUndoableClear() {
-        if let handler = onPerformUndoableClear {
-            handler()
-        } else {
-            let empty = PKDrawing()
-            drawing = empty
-            historyUndoManager.recordSnapshot(empty)
-        }
-    }
-    var activeShapeMode: ShapeToolKind? = nil {
-        didSet {
-            if oldValue != activeShapeMode {
-                cancelShapeSession()
-                enforceScrollAndGesturePolicy()
-            }
-        }
-    }
-    var isDrawingSurfaceEnabled: Bool = true
     var expectedCanonicalSize: CGSize = .zero
     private(set) var feelConfig: CanvasFeelConfig = CanvasFeelSettingsStore.shared.config
     private var lastReportedSize: CGSize = .zero
@@ -583,8 +371,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     private(set) var isZoomLocked: Bool = false
     private let touchTracker = PalmAwareTouchTracker()
     private var pencilHoverRecognizer: UIHoverGestureRecognizer?
-    private var twoFingerTapRecognizer: UITapGestureRecognizer?
-    private var threeFingerTapRecognizer: UITapGestureRecognizer?
     private var pencilHoverActive: Bool = false
     private var lastPencilHoverZOffset: CGFloat = 1.0
     private var lastPencilHoverEventTime: CFTimeInterval = -1000.0
@@ -592,16 +378,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     private var lastToolBeginTime: CFTimeInterval = -1000.0
     private var pendingToolToApply: PKTool?
     private var pendingDrawingEnabledToApply: Bool?
-
-    // Smart Shape (Hold-to-Shape & Dedicated Shape Mode) live tracking state
-    private(set) var isShapeSnapSessionActive: Bool = false
-    private var sampledCanonicalPoints: [CGPoint] = []
-    private var sampledArcLength: CGFloat = 0
-    private var holdAnchorScreenPoint: CGPoint = .zero
-    private var holdTimerWorkItem: DispatchWorkItem?
-    private var activeSnappedShape: RecognizedShape?
-    private var shapeDragOriginCanonical: CGPoint?
-    private var isDeterministicShapeDrag: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -626,16 +402,9 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         maximumZoomScale = 4.0
 
         touchTracker.feelConfig = feelConfig
-        touchTracker.isDrawingActiveProvider = { [weak self] in
-            guard let self else { return false }
-            return self.isActivelyDrawing || self.isUsingTool || self.isShapeSnapSessionActive
-        }
         touchTracker.onPencilTouchBegan = { [weak self] in
-            guard let self else { return }
-            self.onHoverUpdate?(nil, 1.0)
-            if self.feelConfig.cancelGestureOnPencilDown {
-                self.cancelActiveViewportGestures(cancelPan: true, cancelPinch: true)
-            }
+            guard let self, self.feelConfig.cancelGestureOnPencilDown else { return }
+            self.cancelActiveViewportGestures(cancelPan: true, cancelPinch: true)
         }
         touchTracker.onPinchContaminated = { [weak self] in
             self?.cancelActiveViewportGestures(cancelPan: false, cancelPinch: true)
@@ -643,21 +412,9 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         touchTracker.onAnyTouchBegan = { [weak self] in
             self?.onAnyTouchBegan?()
         }
-        touchTracker.onPencilSampleBegan = { [weak self] point, _ in
-            self?.handlePencilSampleBegan(at: point)
-        }
-        touchTracker.onPencilSampleMoved = { [weak self] points, _ in
-            self?.handlePencilSamplesMoved(points)
-        }
-        touchTracker.onPencilSampleEnded = { [weak self] _ in
-            self?.handlePencilSampleEnded()
-        }
-        touchTracker.onPencilSampleCancelled = { [weak self] in
-            self?.cancelShapeSession()
-        }
         addGestureRecognizer(touchTracker)
 
-        // Track Apple Pencil hover + zOffset height for optional hover palm guard & live brush preview ring.
+        // Track Apple Pencil hover + zOffset height so optional hover palm guard respects user's height threshold.
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         hover.cancelsTouchesInView = false
@@ -665,28 +422,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
         hover.delaysTouchesEnded = false
         addGestureRecognizer(hover)
         pencilHoverRecognizer = hover
-
-        // GoodNotes-style palm-gated 2-finger tap Undo & 3-finger tap Redo (zero delay, no requireToFail).
-        let twoTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTapUndo(_:)))
-        twoTap.numberOfTouchesRequired = 2
-        twoTap.numberOfTapsRequired = 1
-        twoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        twoTap.cancelsTouchesInView = false
-        twoTap.delaysTouchesBegan = false
-        twoTap.delaysTouchesEnded = false
-        addGestureRecognizer(twoTap)
-        twoFingerTapRecognizer = twoTap
-
-        let threeTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTapRedo(_:)))
-        threeTap.numberOfTouchesRequired = 3
-        threeTap.numberOfTapsRequired = 1
-        threeTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        threeTap.cancelsTouchesInView = false
-        threeTap.delaysTouchesBegan = false
-        threeTap.delaysTouchesEnded = false
-        addGestureRecognizer(threeTap)
-        threeFingerTapRecognizer = threeTap
-        twoTap.require(toFail: threeTap)
 
         enforceScrollAndGesturePolicy()
     }
@@ -716,9 +451,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
     /// Distinguishes an actively tracked stroke from a stuck `drawingGestureRecognizer`
     /// so self-healing in `applyTool` / `reactivateDrawingAfterPopover` is always reachable.
     var isStrokeInProgress: Bool {
-        if isShapeSnapSessionActive {
-            return true
-        }
         let now = CACurrentMediaTime()
         if isUsingTool && (now - lastToolBeginTime) < 0.60 {
             return true
@@ -802,251 +534,11 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             if feelConfig.hoverPalmGuardEnabled && Double(recognizer.zOffset) <= feelConfig.hoverZOffsetThreshold {
                 cancelActiveViewportGestures(cancelPan: false, cancelPinch: true)
             }
-            if feelConfig.hoverPreviewRingEnabled && !isPencilCurrentlyActive {
-                onHoverUpdate?(recognizer.location(in: self), recognizer.zOffset)
-            } else {
-                onHoverUpdate?(nil, 1.0)
-            }
         case .ended, .cancelled, .failed:
             pencilHoverActive = false
             lastPencilHoverZOffset = 1.0
-            onHoverUpdate?(nil, 1.0)
         default:
             break
-        }
-    }
-
-    @objc private func handleTwoFingerTapUndo(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended else { return }
-        let directSnapshots = touchTracker.currentDirectTouchSnapshots(in: self)
-        let viewportMoving = isDragging || isDecelerating || isZooming || isZoomBouncing
-        guard PalmTouchGate.shouldAllowMultiFingerTap(
-            requiredTouches: 2,
-            isPencilActive: isPencilCurrentlyActive,
-            isStrokeInProgress: isStrokeInProgress,
-            isPencilHovering: isPencilHoveringWithinGuardHeight,
-            secondsSincePencilEnded: touchTracker.secondsSincePencilEnded(),
-            activeDirectTouches: directSnapshots,
-            isViewportMoving: viewportMoving,
-            config: feelConfig
-        ) else { return }
-        onGestureUndo?()
-    }
-
-    @objc private func handleThreeFingerTapRedo(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended else { return }
-        let directSnapshots = touchTracker.currentDirectTouchSnapshots(in: self)
-        let viewportMoving = isDragging || isDecelerating || isZooming || isZoomBouncing
-        guard PalmTouchGate.shouldAllowMultiFingerTap(
-            requiredTouches: 3,
-            isPencilActive: isPencilCurrentlyActive,
-            isStrokeInProgress: isStrokeInProgress,
-            isPencilHovering: isPencilHoveringWithinGuardHeight,
-            secondsSincePencilEnded: touchTracker.secondsSincePencilEnded(),
-            activeDirectTouches: directSnapshots,
-            isViewportMoving: viewportMoving,
-            config: feelConfig
-        ) else { return }
-        onGestureRedo?()
-    }
-
-    // MARK: - Smart Shape (Hold-to-Shape & Dedicated Shape Mode) Live Session
-
-    private func canonicalPoint(fromViewPoint pt: CGPoint) -> CGPoint {
-        let z = max(0.01, zoomScale)
-        return CGPoint(x: pt.x / z, y: pt.y / z)
-    }
-
-    private func cancelShapeSession() {
-        holdTimerWorkItem?.cancel()
-        holdTimerWorkItem = nil
-        isShapeSnapSessionActive = false
-        isDeterministicShapeDrag = false
-        activeSnappedShape = nil
-        shapeDragOriginCanonical = nil
-        sampledCanonicalPoints.removeAll(keepingCapacity: true)
-        sampledArcLength = 0
-        onShapeGhostChanged?(nil, .clear, 2.0)
-    }
-
-    private func handlePencilSampleBegan(at viewPoint: CGPoint) {
-        guard isDrawingSurfaceEnabled else { return }
-        cancelShapeSession()
-
-        let canonical = canonicalPoint(fromViewPoint: viewPoint)
-
-        // Deterministic shape tool mode (line / arrow / dashed / wire / rect / ellipse / axes2D)
-        if let mode = activeShapeMode, mode != .autoDetect {
-            isDeterministicShapeDrag = true
-            isShapeSnapSessionActive = true
-            shapeDragOriginCanonical = canonical
-            sampledCanonicalPoints = [canonical]
-            if drawingGestureRecognizer.isEnabled {
-                drawingGestureRecognizer.isEnabled = false
-            }
-            return
-        }
-
-        // Hold-to-shape or .autoDetect mode: only engage when an ink tool is active (never eraser/lasso!)
-        guard tool is PKInkingTool else { return }
-        guard activeShapeMode == .autoDetect || feelConfig.holdToShapeEnabled else { return }
-        sampledCanonicalPoints = [canonical]
-        sampledArcLength = 0
-        holdAnchorScreenPoint = viewPoint
-    }
-
-    private func handlePencilSamplesMoved(_ viewPoints: [CGPoint]) {
-        guard isDrawingSurfaceEnabled, !viewPoints.isEmpty else { return }
-
-        // Deterministic drag-to-draw shape preview
-        if isDeterministicShapeDrag, let mode = activeShapeMode, let origin = shapeDragOriginCanonical, let lastViewPt = viewPoints.last {
-            let endCanonical = canonicalPoint(fromViewPoint: lastViewPt)
-            let shape = ShapeRecognitionEngine.makeShape(
-                kind: mode,
-                from: origin,
-                to: endCanonical,
-                config: feelConfig.shapeRecognitionConfig
-            )
-            activeSnappedShape = shape
-            let style = shapeStyleProvider?()
-            let color = style?.color ?? .systemBlue
-            let width = style?.width ?? 2.0
-            onShapeGhostChanged?(ShapeRecognitionEngine.cgPath(for: shape, lineWidth: width), color, width)
-            return
-        }
-
-        // If Hold-to-Shape already snapped, allow smooth endpoint fine-tuning before lifting the stylus!
-        if isShapeSnapSessionActive, let baseShape = activeSnappedShape, let lastViewPt = viewPoints.last {
-            let currentCanonical = canonicalPoint(fromViewPoint: lastViewPt)
-            let updated = ShapeRecognitionEngine.adjustedShape(
-                baseShape,
-                to: currentCanonical,
-                config: feelConfig.shapeRecognitionConfig
-            )
-            activeSnappedShape = updated
-            let style = shapeStyleProvider?()
-            let color = style?.color ?? .systemBlue
-            let width = style?.width ?? 2.0
-            onShapeGhostChanged?(ShapeRecognitionEngine.cgPath(for: updated, lineWidth: width), color, width)
-            return
-        }
-
-        guard !sampledCanonicalPoints.isEmpty else { return }
-        for vp in viewPoints {
-            let cp = canonicalPoint(fromViewPoint: vp)
-            if let prev = sampledCanonicalPoints.last {
-                let d = hypot(cp.x - prev.x, cp.y - prev.y)
-                if d >= 0.6 {
-                    sampledArcLength += d
-                    sampledCanonicalPoints.append(cp)
-                }
-            }
-            // Reset hold timer whenever the pencil tip moves more than 4.5pt on screen
-            let screenMove = hypot(vp.x - holdAnchorScreenPoint.x, vp.y - holdAnchorScreenPoint.y)
-            if screenMove > 4.5 {
-                holdAnchorScreenPoint = vp
-                scheduleHoldToShapeTimerIfEligible()
-            }
-        }
-    }
-
-    private func scheduleHoldToShapeTimerIfEligible() {
-        holdTimerWorkItem?.cancel()
-        holdTimerWorkItem = nil
-        guard activeShapeMode == nil,
-              feelConfig.holdToShapeEnabled,
-              !isShapeSnapSessionActive,
-              sampledArcLength >= 22.0 else { return }
-
-        let delay = feelConfig.shapeRecognitionConfig.holdDurationSeconds
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                self?.triggerHoldToShapeSnap()
-            }
-        }
-        holdTimerWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func triggerHoldToShapeSnap() {
-        holdTimerWorkItem = nil
-        guard !isShapeSnapSessionActive,
-              activeShapeMode == nil,
-              feelConfig.holdToShapeEnabled,
-              sampledCanonicalPoints.count >= 4,
-              let recognized = ShapeRecognitionEngine.classify(
-                points: sampledCanonicalPoints,
-                config: feelConfig.shapeRecognitionConfig
-              ) else {
-            return
-        }
-
-        isShapeSnapSessionActive = true
-        activeSnappedShape = recognized
-
-        // Cancel PencilKit's wet uncommitted stroke cleanly (without interrupting PalmAwareTouchTracker's UITouch!)
-        let wasEnabled = drawingGestureRecognizer.isEnabled
-        drawingGestureRecognizer.isEnabled = false
-        drawingGestureRecognizer.isEnabled = wasEnabled
-
-        let feedback = UIImpactFeedbackGenerator(style: .medium)
-        feedback.impactOccurred()
-
-        let style = shapeStyleProvider?()
-        let color = style?.color ?? .systemBlue
-        let width = style?.width ?? 2.0
-        onShapeGhostChanged?(ShapeRecognitionEngine.cgPath(for: recognized, lineWidth: width), color, width)
-    }
-
-    private func handlePencilSampleEnded() {
-        holdTimerWorkItem?.cancel()
-        holdTimerWorkItem = nil
-
-        // Case 1: Dedicated .autoDetect mode — classify immediately upon lifting!
-        if activeShapeMode == .autoDetect && !isShapeSnapSessionActive && sampledCanonicalPoints.count >= 4 {
-            if let recognized = ShapeRecognitionEngine.classify(
-                points: sampledCanonicalPoints,
-                config: feelConfig.shapeRecognitionConfig
-            ) {
-                let rawPoints = sampledCanonicalPoints
-                let style = shapeStyleProvider?()
-                let ink = style?.ink ?? PKInk(.pen, color: .black)
-                let width = style?.width ?? 2.0
-                let opacity = style?.opacity ?? 1.0
-                let strokes = ShapeRecognitionEngine.buildPKStrokes(for: recognized, ink: ink, width: width, opacity: opacity)
-                cancelShapeSession()
-                if !strokes.isEmpty {
-                    let feedback = UIImpactFeedbackGenerator(style: .light)
-                    feedback.impactOccurred()
-                    onCommitSnappedShape?(rawPoints, recognized, strokes)
-                }
-                return
-            }
-        }
-
-        // Case 2: Active snapped shape (either from Hold-to-Shape or Deterministic Shape Drag)
-        if isShapeSnapSessionActive, let shape = activeSnappedShape {
-            let wasDeterministic = isDeterministicShapeDrag
-            let rawPoints: [CGPoint]? = wasDeterministic ? nil : sampledCanonicalPoints
-            let style = shapeStyleProvider?()
-            let ink = style?.ink ?? PKInk(.pen, color: .black)
-            let width = style?.width ?? 2.0
-            let opacity = style?.opacity ?? 1.0
-            let strokes = ShapeRecognitionEngine.buildPKStrokes(for: shape, ink: ink, width: width, opacity: opacity)
-            cancelShapeSession()
-            if wasDeterministic {
-                enforceScrollAndGesturePolicy()
-            }
-            if !strokes.isEmpty {
-                onCommitSnappedShape?(rawPoints, shape, strokes)
-            }
-            return
-        }
-
-        let wasDet = isDeterministicShapeDrag
-        cancelShapeSession()
-        if wasDet {
-            enforceScrollAndGesturePolicy()
         }
     }
 
@@ -1094,31 +586,18 @@ final class GoodNotesPKCanvasView: PKCanvasView {
                 pinch.isEnabled = shouldEnablePinch
             }
         }
-        touchTracker.allowFingerSamplesForShape = allowFingerDrawingMode && (activeShapeMode != nil)
-        let deterministicShapeActive = (activeShapeMode != nil && activeShapeMode != .autoDetect)
-        if deterministicShapeActive {
-            if drawingGestureRecognizer.isEnabled {
-                drawingGestureRecognizer.isEnabled = false
-            }
-        } else if !isStrokeInProgress {
-            if drawingGestureRecognizer.isEnabled != isDrawingSurfaceEnabled {
-                drawingGestureRecognizer.isEnabled = isDrawingSurfaceEnabled
-            }
-        }
     }
 
     func setDrawingEnabled(_ enabled: Bool) {
-        isDrawingSurfaceEnabled = enabled
-        let effectiveEnabled = enabled && !(activeShapeMode != nil && activeShapeMode != .autoDetect)
         if isStrokeInProgress {
-            if drawingGestureRecognizer.isEnabled != effectiveEnabled {
-                pendingDrawingEnabledToApply = effectiveEnabled
+            if drawingGestureRecognizer.isEnabled != enabled {
+                pendingDrawingEnabledToApply = enabled
             }
             return
         }
         pendingDrawingEnabledToApply = nil
-        if drawingGestureRecognizer.isEnabled != effectiveEnabled {
-            drawingGestureRecognizer.isEnabled = effectiveEnabled
+        if drawingGestureRecognizer.isEnabled != enabled {
+            drawingGestureRecognizer.isEnabled = enabled
         }
     }
 
@@ -1164,10 +643,7 @@ final class GoodNotesPKCanvasView: PKCanvasView {
 
     func handleStrokeDidEnd() {
         isUsingTool = false
-        // Keep active pencil touch tracking intact while Hold-to-Shape is adjusting a snapped shape before lift.
-        if !isShapeSnapSessionActive {
-            touchTracker.markPencilEnded()
-        }
+        touchTracker.markPencilEnded()
         if let deferredTool = pendingToolToApply {
             pendingToolToApply = nil
             if !Self.toolsAreEquivalent(tool, deferredTool) {
@@ -1275,24 +751,6 @@ final class GoodNotesPKCanvasView: PKCanvasView {
             return super.gestureRecognizerShouldBegin(gestureRecognizer)
         }
 
-        if gestureRecognizer === twoFingerTapRecognizer || gestureRecognizer === threeFingerTapRecognizer {
-            let required = (gestureRecognizer === threeFingerTapRecognizer) ? 3 : 2
-            let viewportMoving = isDragging || isDecelerating || isZooming || isZoomBouncing
-            guard PalmTouchGate.shouldAllowMultiFingerTap(
-                requiredTouches: required,
-                isPencilActive: pencilActive,
-                isStrokeInProgress: isStrokeInProgress,
-                isPencilHovering: isPencilHoveringWithinGuardHeight,
-                secondsSincePencilEnded: touchTracker.secondsSincePencilEnded(),
-                activeDirectTouches: directSnapshots,
-                isViewportMoving: viewportMoving,
-                config: feelConfig
-            ) else {
-                return false
-            }
-            return super.gestureRecognizerShouldBegin(gestureRecognizer)
-        }
-
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
@@ -1354,8 +812,6 @@ public final class GoodNotesCanvasHostView: UIView {
     let backgroundClipView = UIView()
     let backgroundContentView = UIView()
     let canvasView = GoodNotesPKCanvasView()
-    let shapeGhostLayer = CAShapeLayer()
-    let hoverCursorLayer = CAShapeLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1374,18 +830,6 @@ public final class GoodNotesCanvasHostView: UIView {
         backgroundClipView.addSubview(backgroundContentView)
 
         addSubview(canvasView)
-
-        shapeGhostLayer.fillColor = UIColor.clear.cgColor
-        shapeGhostLayer.lineCap = .round
-        shapeGhostLayer.lineJoin = .round
-        shapeGhostLayer.opacity = 0.85
-        shapeGhostLayer.isHidden = true
-        layer.addSublayer(shapeGhostLayer)
-
-        hoverCursorLayer.fillColor = UIColor.clear.cgColor
-        hoverCursorLayer.lineWidth = 1.4
-        hoverCursorLayer.isHidden = true
-        layer.addSublayer(hoverCursorLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -1396,56 +840,6 @@ public final class GoodNotesCanvasHostView: UIView {
         super.layoutSubviews()
         backgroundClipView.frame = bounds
         canvasView.frame = bounds
-        shapeGhostLayer.frame = bounds
-        hoverCursorLayer.frame = bounds
-    }
-
-    func updateShapeGhost(canonicalPath: CGPath?, color: UIColor, canonicalLineWidth: CGFloat) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        guard let canonicalPath else {
-            shapeGhostLayer.isHidden = true
-            shapeGhostLayer.path = nil
-            CATransaction.commit()
-            return
-        }
-        var transform = canvasView.drawingToHostTransform(in: self)
-        shapeGhostLayer.path = canonicalPath.copy(using: &transform)
-        shapeGhostLayer.strokeColor = color.cgColor
-        shapeGhostLayer.lineWidth = max(1.2, canonicalLineWidth * canvasView.zoomScale)
-        shapeGhostLayer.isHidden = false
-        CATransaction.commit()
-    }
-
-    func updateHoverRing(
-        pointInCanvas: CGPoint?,
-        zOffset: CGFloat,
-        canonicalDiameter: CGFloat,
-        color: UIColor,
-        isEraser: Bool
-    ) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        guard let pointInCanvas else {
-            hoverCursorLayer.isHidden = true
-            CATransaction.commit()
-            return
-        }
-        let hostPt = canvasView.convert(pointInCanvas, to: self)
-        let scaledDiameter = max(6.0, min(92.0, canonicalDiameter * canvasView.zoomScale))
-        let rect = CGRect(
-            x: hostPt.x - scaledDiameter * 0.5,
-            y: hostPt.y - scaledDiameter * 0.5,
-            width: scaledDiameter,
-            height: scaledDiameter
-        )
-        hoverCursorLayer.path = UIBezierPath(ovalIn: rect).cgPath
-        hoverCursorLayer.strokeColor = color.cgColor
-        hoverCursorLayer.fillColor = isEraser ? color.withAlphaComponent(0.10).cgColor : color.withAlphaComponent(0.16).cgColor
-        hoverCursorLayer.lineDashPattern = isEraser ? [3, 3] : nil
-        hoverCursorLayer.opacity = Float(max(0.28, min(0.92, 1.0 - zOffset * 0.55)))
-        hoverCursorLayer.isHidden = false
-        CATransaction.commit()
     }
 }
 
@@ -1482,8 +876,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
     private let observedIsZoomLocked: Bool
     private let observedShowOverlayInk: Bool
     private let observedShowSystemToolPicker: Bool
-    private let observedActiveShapeMode: ShapeToolKind?
-    private let observedScanEyeCareMode: ScanEyeCareMode
 
     public init(
         images: [UIImage],
@@ -1533,8 +925,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         self.observedIsZoomLocked = controller.isZoomLocked
         self.observedShowOverlayInk = controller.showOverlayInk
         self.observedShowSystemToolPicker = controller.showSystemToolPicker
-        self.observedActiveShapeMode = controller.activeShapeMode
-        self.observedScanEyeCareMode = controller.scanEyeCareMode
     }
 
     public func makeUIView(context: Context) -> GoodNotesCanvasHostView {
@@ -1545,10 +935,9 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         let initialRect = CGRect(x: 0, y: 0, width: Coordinator.canonicalWidth, height: 900)
         bg.bounds = initialRect
 
-        let effectiveDarkScan = controller.scanEyeCareMode.isDarkPaperEffective(systemIsDark: isDarkBackground)
         let paperBelow = GoodNotesPaperSheetView(frame: initialRect)
         paperBelow.paperStyle = writingPaperStyle
-        paperBelow.isDarkPaper = effectiveDarkScan
+        paperBelow.isDarkPaper = isDarkBackground
         paperBelow.transparentWhenBlank = false
         paperBelow.isUserInteractionEnabled = false
         paperBelow.isHidden = !infiniteVerticalWriting
@@ -1560,22 +949,18 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         bg.addSubview(cardsHost)
 
         canvas.delegate = context.coordinator
-        canvas.overrideUserInterfaceStyle = effectiveDarkScan ? .dark : .light
         canvas.minimumZoomScale = 0.2
         canvas.maximumZoomScale = 4.0
         canvas.zoomScale = 1.0
         canvas.expectedCanonicalSize = initialRect.size
         canvas.contentSize = initialRect.size
-        canvas.activeShapeMode = controller.activeShapeMode
         canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         canvas.setZoomLocked(controller.isZoomLocked)
-        canvas.applyTool(controller.currentPKTool(isDarkPaper: effectiveDarkScan))
+        canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
 
         let inkVisible = allowDrawing && controller.showOverlayInk
-        canvas.setDrawingEnabled(inkVisible)
-        let initialDrawing = inkVisible ? overlayDrawing : PKDrawing()
-        canvas.drawing = initialDrawing
-        canvas.historyUndoManager.resetHistory(to: initialDrawing)
+        canvas.drawingGestureRecognizer.isEnabled = inkVisible
+        canvas.drawing = inkVisible ? overlayDrawing : PKDrawing()
 
         let coord = context.coordinator
         coord.hostView = host
@@ -1593,9 +978,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         coord.lastExternalZoomCommandRevision = externalZoomCommandRevision
         coord.lastPaperStyle = writingPaperStyle
         coord.lastDarkBackground = isDarkBackground
-        coord.lastEffectiveDarkScan = effectiveDarkScan
-        coord.lastCommittedDrawing = initialDrawing
-        coord.wireHistoryUndoManager(for: canvas)
 
         canvas.onViewportSizeChanged = { [weak coord] newSize in
             coord?.handleViewportResize(newSize)
@@ -1605,28 +987,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         }
         canvas.onAnyTouchBegan = { [weak coord] in
             coord?.dismissFloatingPanelIfOpen()
-        }
-        canvas.onHoverUpdate = { [weak coord] point, zOffset in
-            coord?.handleHoverRingUpdate(pointInCanvas: point, zOffset: zOffset)
-        }
-        canvas.onGestureUndo = { [weak coord] in
-            coord?.performGestureUndo()
-        }
-        canvas.onGestureRedo = { [weak coord] in
-            coord?.performGestureRedo()
-        }
-        canvas.shapeStyleProvider = { [weak coord] in
-            guard let coord else { return (PKInk(.pen, color: .black), .black, 2.0, 1.0) }
-            let dark = coord.lastEffectiveDarkScan
-            let visual = coord.parent.controller.currentInkVisualStyle(isEffectiveDark: dark)
-            let pk = coord.parent.controller.currentShapePKInk()
-            return (pk.ink, visual.color, pk.width, pk.opacity)
-        }
-        canvas.onShapeGhostChanged = { [weak host] canonicalPath, color, width in
-            host?.updateShapeGhost(canonicalPath: canonicalPath, color: color, canonicalLineWidth: width)
-        }
-        canvas.onCommitSnappedShape = { [weak coord] freehandPoints, shape, strokes in
-            coord?.commitSnappedShape(freehandPoints: freehandPoints, shape: shape, strokes: strokes)
         }
 
         coord.rebuildContentIfNeeded(
@@ -1655,7 +1015,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         coord.parent = self
 
         // 1. Rebuild stacked question + inline answer image cards only when content actually changed
-        let questionChanged = coord.rebuildContentIfNeeded(
+        coord.rebuildContentIfNeeded(
             images: images,
             answerImages: answerImages,
             showAnswer: showAnswer,
@@ -1665,13 +1025,10 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             force: false
         )
 
-        // 2. Sync optional writing paper style & dark scan eye-care appearance
-        let effectiveDarkScan = controller.scanEyeCareMode.isDarkPaperEffective(systemIsDark: isDarkBackground)
-        if coord.lastPaperStyle != writingPaperStyle || coord.lastDarkBackground != isDarkBackground || coord.lastEffectiveDarkScan != effectiveDarkScan {
+        // 2. Sync optional writing paper style below question card
+        if coord.lastPaperStyle != writingPaperStyle || coord.lastDarkBackground != isDarkBackground {
             coord.lastPaperStyle = writingPaperStyle
             coord.lastDarkBackground = isDarkBackground
-            coord.lastEffectiveDarkScan = effectiveDarkScan
-            canvas.overrideUserInterfaceStyle = effectiveDarkScan ? .dark : .light
             coord.updateWritingPaperAppearance()
         }
 
@@ -1684,18 +1041,10 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             coord.cancelPendingDrawingSync()
             coord.lastDrawingRevision = drawingRevision
             if shouldShowInk {
-                let isSameQuestionClear = !questionChanged && overlayDrawing.strokes.isEmpty && !canvas.drawing.strokes.isEmpty
                 coord.suppressDelegate = true
                 canvas.drawing = overlayDrawing
-                coord.lastCommittedDrawing = overlayDrawing
                 coord.resetStrokeCountTracking(canvas.drawing.strokes.count)
                 coord.suppressDelegate = false
-                if isSameQuestionClear {
-                    canvas.historyUndoManager.recordSnapshot(overlayDrawing)
-                } else {
-                    canvas.historyUndoManager.resetHistory(to: overlayDrawing)
-                }
-                coord.publishUndoState(for: canvas)
             }
             let maxY = overlayDrawing.bounds.isNull ? 0 : overlayDrawing.bounds.maxY
             coord.ensureHeightCovers(strokeMaxY: maxY)
@@ -1749,8 +1098,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         var lastExternalZoomCommandRevision: Int = 0
         var lastPaperStyle: ScratchpadPaperStyle = .blank
         var lastDarkBackground: Bool = false
-        var lastEffectiveDarkScan: Bool = false
-        var lastCommittedDrawing: PKDrawing = PKDrawing()
 
         private var lastContentSignature: String = ""
         private var currentFitScale: CGFloat = 1.0
@@ -1845,43 +1192,21 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             }
 
             let shouldShowInk = parent.allowDrawing && controller.showOverlayInk
-            let effectiveDarkScan = controller.scanEyeCareMode.isDarkPaperEffective(systemIsDark: parent.isDarkBackground)
-            if lastEffectiveDarkScan != effectiveDarkScan {
-                lastEffectiveDarkScan = effectiveDarkScan
-                canvas.overrideUserInterfaceStyle = effectiveDarkScan ? .dark : .light
-                updateWritingPaperAppearance()
-                rebuildContentIfNeeded(
-                    images: parent.images,
-                    answerImages: parent.answerImages,
-                    showAnswer: parent.showAnswer,
-                    isLoadingAnswerImages: parent.isLoadingAnswerImages,
-                    hasAnswerMarkdown: parent.hasAnswerMarkdown,
-                    drawingBoundsMaxY: canvas.drawing.bounds.isNull ? 0 : canvas.drawing.bounds.maxY,
-                    force: true
-                )
-            }
-
-            if canvas.activeShapeMode != controller.activeShapeMode {
-                canvas.activeShapeMode = controller.activeShapeMode
-            }
-
             if lastShowOverlay != shouldShowInk {
                 cancelPendingDrawingSync()
                 lastShowOverlay = shouldShowInk
-                canvas.setDrawingEnabled(shouldShowInk)
+                canvas.drawingGestureRecognizer.isEnabled = shouldShowInk
                 suppressDelegate = true
                 canvas.drawing = shouldShowInk ? parent.overlayDrawing : PKDrawing()
-                lastCommittedDrawing = canvas.drawing
                 lastKnownStrokeCount = canvas.drawing.strokes.count
                 suppressDelegate = false
                 canvas.enforceScrollAndGesturePolicy()
-                publishUndoState(for: canvas)
             }
 
             if !controller.showSystemToolPicker && lastToolRevision != controller.toolRevision {
                 lastToolRevision = controller.toolRevision
                 canvas.setDrawingEnabled(shouldShowInk)
-                canvas.applyTool(controller.currentPKTool(isDarkPaper: effectiveDarkScan))
+                canvas.applyTool(controller.currentPKTool(isDarkPaper: false))
             }
 
             let shouldAttachToolPicker = parent.allowDrawing && parent.isActiveSurface && controller.showSystemToolPicker && controller.showOverlayInk
@@ -1898,7 +1223,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             lastToolRevision = parent.controller.toolRevision
             canvas.reactivateDrawingAfterPopover(
                 shouldEnableDrawing: shouldShowInk,
-                tool: parent.controller.currentPKTool(isDarkPaper: lastEffectiveDarkScan),
+                tool: parent.controller.currentPKTool(isDarkPaper: false),
                 isActiveSurface: parent.isActiveSurface
             )
         }
@@ -1912,7 +1237,6 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             }
         }
 
-        @discardableResult
         func rebuildContentIfNeeded(
             images: [UIImage],
             answerImages: [UIImage],
@@ -1921,19 +1245,17 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             hasAnswerMarkdown: Bool,
             drawingBoundsMaxY: @autoclosure () -> CGFloat,
             force: Bool
-        ) -> Bool {
+        ) {
             let qSig = images.map { "\(ObjectIdentifier($0).hashValue)" }.joined(separator: ",")
             let aSig = showAnswer ? answerImages.map { "\(ObjectIdentifier($0).hashValue)" }.joined(separator: ",") : ""
-            let effectiveDarkScan = parent.controller.scanEyeCareMode.isDarkPaperEffective(systemIsDark: parent.isDarkBackground)
-            lastEffectiveDarkScan = effectiveDarkScan
-            let sig = "\(qSig)|\(showAnswer)|\(isLoadingAnswerImages)|\(hasAnswerMarkdown)|\(parent.infiniteVerticalWriting)|\(effectiveDarkScan)|\(aSig)"
-            guard force || sig != lastContentSignature else { return false }
+            let sig = "\(qSig)|\(showAnswer)|\(isLoadingAnswerImages)|\(hasAnswerMarkdown)|\(parent.infiniteVerticalWriting)|\(aSig)"
+            guard force || sig != lastContentSignature else { return }
             let resolvedDrawingMaxY = drawingBoundsMaxY()
             let questionChanged = !lastContentSignature.hasPrefix("\(qSig)|")
             lastContentSignature = sig
 
             guard let cardsHost = cardsHost,
-                  let canvas = canvasView else { return questionChanged }
+                  let canvas = canvasView else { return }
 
             cardsHost.subviews.forEach { $0.removeFromSuperview() }
 
@@ -2007,196 +1329,15 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
                     syncBackgroundTransform(animated: false)
                 }
             }
-            return questionChanged
         }
 
         func updateWritingPaperAppearance() {
             guard let paper = paperBelowView else { return }
             paper.paperStyle = parent.writingPaperStyle
-            paper.isDarkPaper = lastEffectiveDarkScan
+            paper.isDarkPaper = parent.isDarkBackground
             paper.transparentWhenBlank = false
             paper.isHidden = !parent.infiniteVerticalWriting
             paper.setNeedsDisplay()
-        }
-
-        @MainActor
-        func wireHistoryUndoManager(for canvas: GoodNotesPKCanvasView) {
-            canvas.historyUndoManager.onBeforeUndo = { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.flushPendingDrawingSync(forceImmediate: true)
-                }
-            }
-            canvas.historyUndoManager.onApplySnapshot = { [weak self, weak canvas] snapshot in
-                MainActor.assumeIsolated {
-                    guard let self, let canvas else { return }
-                    self.cancelPendingDrawingSync()
-                    self.suppressDelegate = true
-                    canvas.drawing = snapshot
-                    self.lastCommittedDrawing = snapshot
-                    self.lastKnownStrokeCount = snapshot.strokes.count
-                    self.suppressDelegate = false
-                    self.parent.overlayDrawing = snapshot
-                    self.parent.onOverlayChanged(snapshot)
-                }
-            }
-            canvas.historyUndoManager.onUndoStateChanged = { [weak self] canUndo, canRedo in
-                MainActor.assumeIsolated {
-                    self?.parent.controller.updateUndoState(canvasID: "overlay", canUndo: canUndo, canRedo: canRedo)
-                }
-            }
-            canvas.onPerformUndoableClear = { [weak self, weak canvas] in
-                MainActor.assumeIsolated {
-                    guard let self, let canvas else { return }
-                    self.flushPendingDrawingSync(forceImmediate: true)
-                    guard !canvas.drawing.strokes.isEmpty else { return }
-                    let empty = PKDrawing()
-                    self.suppressDelegate = true
-                    canvas.drawing = empty
-                    self.lastCommittedDrawing = empty
-                    self.lastKnownStrokeCount = 0
-                    self.suppressDelegate = false
-                    canvas.historyUndoManager.recordSnapshot(empty)
-                    self.parent.overlayDrawing = empty
-                    self.parent.onOverlayChanged(empty)
-                    self.parent.controller.emitShapeFeedback("已清空（可撤销）")
-                }
-            }
-            publishUndoState(for: canvas)
-        }
-
-        @MainActor
-        func publishUndoState(for canvas: PKCanvasView) {
-            let canUndo = canvas.undoManager?.canUndo ?? false
-            let canRedo = canvas.undoManager?.canRedo ?? false
-            parent.controller.updateUndoState(canvasID: "overlay", canUndo: canUndo, canRedo: canRedo)
-        }
-
-        @MainActor
-        func handleHoverRingUpdate(pointInCanvas: CGPoint?, zOffset: CGFloat) {
-            guard let host = hostView else { return }
-            guard let pointInCanvas else {
-                host.updateHoverRing(pointInCanvas: nil, zOffset: 1.0, canonicalDiameter: 8, color: .clear, isEraser: false)
-                return
-            }
-            let controller = parent.controller
-            switch controller.activeTool {
-            case .bitmapEraser:
-                host.updateHoverRing(
-                    pointInCanvas: pointInCanvas,
-                    zOffset: zOffset,
-                    canonicalDiameter: CGFloat(controller.bitmapEraserWidth),
-                    color: .systemPink,
-                    isEraser: true
-                )
-            case .vectorEraser:
-                host.updateHoverRing(
-                    pointInCanvas: pointInCanvas,
-                    zOffset: zOffset,
-                    canonicalDiameter: 16.0,
-                    color: .systemPink,
-                    isEraser: true
-                )
-            case .lasso:
-                host.updateHoverRing(
-                    pointInCanvas: pointInCanvas,
-                    zOffset: zOffset,
-                    canonicalDiameter: 14.0,
-                    color: .systemIndigo,
-                    isEraser: true
-                )
-            case .preset:
-                let style = controller.currentInkVisualStyle(isEffectiveDark: lastEffectiveDarkScan)
-                host.updateHoverRing(
-                    pointInCanvas: pointInCanvas,
-                    zOffset: zOffset,
-                    canonicalDiameter: max(4.0, style.width),
-                    color: controller.activeShapeMode != nil ? .systemTeal : style.color,
-                    isEraser: false
-                )
-            }
-        }
-
-        @MainActor
-        func performGestureUndo() {
-            guard let canvas = canvasView, canvas.undoManager?.canUndo == true else { return }
-            canvas.undoManager?.undo()
-            let feedback = UIImpactFeedbackGenerator(style: .light)
-            feedback.impactOccurred()
-            publishUndoState(for: canvas)
-            parent.controller.emitShapeFeedback("撤销")
-        }
-
-        @MainActor
-        func performGestureRedo() {
-            guard let canvas = canvasView, canvas.undoManager?.canRedo == true else { return }
-            canvas.undoManager?.redo()
-            let feedback = UIImpactFeedbackGenerator(style: .light)
-            feedback.impactOccurred()
-            publishUndoState(for: canvas)
-            parent.controller.emitShapeFeedback("重做")
-        }
-
-        @MainActor
-        func commitSnappedShape(freehandPoints: [CGPoint]?, shape: RecognizedShape, strokes: [PKStroke]) {
-            guard let canvas = canvasView, !strokes.isEmpty else { return }
-            cancelPendingDrawingSync()
-
-            var baseDrawing = canvas.drawing
-            var freehandStroke: PKStroke? = nil
-
-            // If PencilKit committed a raw stroke just before snapping/lifting, pop it cleanly so
-            // there is never a duplicate freehand stroke underneath the snapped vector shape.
-            if baseDrawing.strokes.count > lastKnownStrokeCount {
-                freehandStroke = baseDrawing.strokes.last
-                baseDrawing = PKDrawing(strokes: Array(baseDrawing.strokes.dropLast()))
-                canvas.historyUndoManager.recordSnapshot(baseDrawing)
-            } else if let pts = freehandPoints, pts.count >= 2 {
-                // Reconstruct user's original freehand stroke so Undo #1 restores their handwritten sketch!
-                let pkStyle = parent.controller.currentShapePKInk()
-                let size = CGSize(width: pkStyle.width, height: pkStyle.width)
-                var ctrl: [PKStrokePoint] = []
-                ctrl.reserveCapacity(pts.count)
-                for (idx, pt) in pts.enumerated() {
-                    ctrl.append(PKStrokePoint(
-                        location: pt,
-                        timeOffset: TimeInterval(idx) * 0.008,
-                        size: size,
-                        opacity: pkStyle.opacity,
-                        force: 1.0,
-                        azimuth: 0,
-                        altitude: .pi / 2.0
-                    ))
-                }
-                freehandStroke = PKStroke(
-                    ink: pkStyle.ink,
-                    path: PKStrokePath(controlPoints: ctrl, creationDate: Date()),
-                    transform: .identity,
-                    mask: nil
-                )
-            }
-
-            let snappedDrawing = PKDrawing(strokes: baseDrawing.strokes + strokes)
-
-            suppressDelegate = true
-            canvas.drawing = snappedDrawing
-            lastCommittedDrawing = snappedDrawing
-            lastKnownStrokeCount = snappedDrawing.strokes.count
-            suppressDelegate = false
-
-            if let rawStroke = freehandStroke {
-                // 2-step Undo: Undo #1 reverts snapped shape -> user's raw freehand stroke; Undo #2 removes stroke completely!
-                let freehandDrawing = PKDrawing(strokes: baseDrawing.strokes + [rawStroke])
-                canvas.historyUndoManager.recordTwoStepShape(freehand: freehandDrawing, snapped: snappedDrawing)
-            } else {
-                canvas.historyUndoManager.recordSnapshot(snappedDrawing)
-            }
-
-            if !snappedDrawing.bounds.isNull {
-                ensureHeightCovers(strokeMaxY: snappedDrawing.bounds.maxY)
-            }
-            parent.overlayDrawing = snappedDrawing
-            parent.onOverlayChanged(snappedDrawing)
-            parent.controller.emitShapeFeedback("已规整：\(shape.displayName)")
         }
 
         func ensureHeightCovers(strokeMaxY: CGFloat) {
@@ -2561,22 +1702,16 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
 
             var updated = canvas.drawing
             updated = refineNewlyAddedStrokesIfNeeded(in: updated, on: canvas)
-            lastCommittedDrawing = updated
             lastKnownStrokeCount = updated.strokes.count
-            canvas.historyUndoManager.recordSnapshot(updated)
             if !updated.bounds.isNull {
                 ensureHeightCovers(strokeMaxY: updated.bounds.maxY)
             }
-            publishUndoState(for: canvas)
             parent.overlayDrawing = updated
             parent.onOverlayChanged(updated)
         }
 
         @MainActor
-        private func refineNewlyAddedStrokesIfNeeded(
-            in drawing: PKDrawing,
-            on canvas: GoodNotesPKCanvasView
-        ) -> PKDrawing {
+        private func refineNewlyAddedStrokesIfNeeded(in drawing: PKDrawing, on canvas: GoodNotesPKCanvasView) -> PKDrawing {
             let currentCount = drawing.strokes.count
             guard currentCount > lastKnownStrokeCount,
                   !parent.controller.showSystemToolPicker,
@@ -2649,7 +1784,7 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
             } else {
                 PencilToolPickerManager.shared.detach(
                     canvas: canvas,
-                    restoreTool: parent.controller.currentPKTool(isDarkPaper: lastEffectiveDarkScan)
+                    restoreTool: parent.controller.currentPKTool(isDarkPaper: false)
                 )
             }
         }
@@ -2657,22 +1792,18 @@ public struct AnnotatedQuestionCanvas: UIViewRepresentable {
         // MARK: Subview Builders
 
         private func makeImageCard(image: UIImage, frame: CGRect) -> UIView {
-            let darkEyeCare = lastEffectiveDarkScan
-            let displayImage = ScanEyeCareFilter.shared.processedImage(from: image, enabled: darkEyeCare)
-            let cardBg: UIColor = darkEyeCare ? ScanEyeCareFilter.darkPaperUIColor : .white
-
             let wrapper = UIView(frame: frame)
-            wrapper.backgroundColor = cardBg
+            wrapper.backgroundColor = .white
             wrapper.layer.cornerRadius = 14
             wrapper.layer.shadowColor = UIColor.black.cgColor
-            wrapper.layer.shadowOpacity = darkEyeCare ? 0.24 : 0.07
+            wrapper.layer.shadowOpacity = 0.07
             wrapper.layer.shadowRadius = 8
             wrapper.layer.shadowOffset = CGSize(width: 0, height: 2)
 
-            let iv = UIImageView(image: displayImage)
+            let iv = UIImageView(image: image)
             iv.frame = wrapper.bounds
             iv.contentMode = .scaleAspectFit
-            iv.backgroundColor = cardBg
+            iv.backgroundColor = .white
             iv.contentScaleFactor = UIScreen.main.scale
             iv.layer.cornerRadius = 14
             iv.clipsToBounds = true
@@ -2794,7 +1925,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
     var drawingRevision: Int
     let controller: PencilToolController
     var isDarkPaper: Bool
-    var isActiveSurface: Bool = true
     var bottomContentInset: CGFloat = 128
     var onDrawingChanged: (PKDrawing) -> Void
     var onCanvasReady: (PKCanvasView) -> Void
@@ -2803,14 +1933,12 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
     private let observedIsZoomLocked: Bool
     private let observedPaperStyle: ScratchpadPaperStyle
     private let observedShowSystemToolPicker: Bool
-    private let observedActiveShapeMode: ShapeToolKind?
 
     init(
         drawing: Binding<PKDrawing>,
         drawingRevision: Int,
         controller: PencilToolController,
         isDarkPaper: Bool,
-        isActiveSurface: Bool = true,
         bottomContentInset: CGFloat = 128,
         onDrawingChanged: @escaping (PKDrawing) -> Void,
         onCanvasReady: @escaping (PKCanvasView) -> Void
@@ -2819,7 +1947,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         self.drawingRevision = drawingRevision
         self.controller = controller
         self.isDarkPaper = isDarkPaper
-        self.isActiveSurface = isActiveSurface
         self.bottomContentInset = bottomContentInset
         self.onDrawingChanged = onDrawingChanged
         self.onCanvasReady = onCanvasReady
@@ -2828,7 +1955,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         self.observedIsZoomLocked = controller.isZoomLocked
         self.observedPaperStyle = controller.paperStyle
         self.observedShowSystemToolPicker = controller.showSystemToolPicker
-        self.observedActiveShapeMode = controller.activeShapeMode
     }
 
     func makeUIView(context: Context) -> GoodNotesCanvasHostView {
@@ -2853,15 +1979,12 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
 
         let canvas = host.canvasView
         canvas.delegate = context.coordinator
-        canvas.overrideUserInterfaceStyle = isDarkPaper ? .dark : .light
         canvas.minimumZoomScale = 0.2
         canvas.maximumZoomScale = 4.0
         canvas.zoomScale = 1.0
         canvas.expectedCanonicalSize = pageRect.size
         canvas.contentSize = pageRect.size
         canvas.drawing = drawing
-        canvas.historyUndoManager.resetHistory(to: drawing)
-        canvas.activeShapeMode = controller.activeShapeMode
         canvas.updateFingerPolicy(allowFingerDrawing: controller.allowFingerDrawing)
         canvas.setZoomLocked(controller.isZoomLocked)
         canvas.applyTool(controller.currentPKTool(isDarkPaper: isDarkPaper))
@@ -2879,8 +2002,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         coord.lastAllowFinger = controller.allowFingerDrawing
         coord.lastZoomLocked = controller.isZoomLocked
         coord.lastToolPickerAttached = false
-        coord.lastCommittedDrawing = drawing
-        coord.wireHistoryUndoManager(for: canvas)
 
         canvas.onViewportSizeChanged = { [weak coord] newSize in
             coord?.handleViewportResize(newSize)
@@ -2890,27 +2011,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         }
         canvas.onAnyTouchBegan = { [weak coord] in
             coord?.dismissFloatingPanelIfOpen()
-        }
-        canvas.onHoverUpdate = { [weak coord] point, zOffset in
-            coord?.handleHoverRingUpdate(pointInCanvas: point, zOffset: zOffset)
-        }
-        canvas.onGestureUndo = { [weak coord] in
-            coord?.performGestureUndo()
-        }
-        canvas.onGestureRedo = { [weak coord] in
-            coord?.performGestureRedo()
-        }
-        canvas.shapeStyleProvider = { [weak coord] in
-            guard let coord else { return (PKInk(.pen, color: .black), .black, 2.0, 1.0) }
-            let visual = coord.parent.controller.currentInkVisualStyle(isEffectiveDark: coord.parent.isDarkPaper)
-            let pk = coord.parent.controller.currentShapePKInk()
-            return (pk.ink, visual.color, pk.width, pk.opacity)
-        }
-        canvas.onShapeGhostChanged = { [weak host] canonicalPath, color, width in
-            host?.updateShapeGhost(canonicalPath: canonicalPath, color: color, canonicalLineWidth: width)
-        }
-        canvas.onCommitSnappedShape = { [weak coord] freehandPoints, shape, strokes in
-            coord?.commitSnappedShape(freehandPoints: freehandPoints, shape: shape, strokes: strokes)
         }
 
         if controller.showSystemToolPicker {
@@ -2933,7 +2033,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         if darkChanged {
             coord.lastDarkPaper = isDarkPaper
             paper.isDarkPaper = isDarkPaper
-            canvas.overrideUserInterfaceStyle = isDarkPaper ? .dark : .light
             host.backgroundColor = isDarkPaper ? UIColor(white: 0.08, alpha: 1) : UIColor.systemGroupedBackground
         }
 
@@ -2949,11 +2048,8 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             coord.lastDrawingRevision = drawingRevision
             coord.suppressDelegate = true
             canvas.drawing = drawing
-            coord.lastCommittedDrawing = drawing
             coord.resetStrokeCountTracking(canvas.drawing.strokes.count)
             coord.suppressDelegate = false
-            canvas.historyUndoManager.resetHistory(to: drawing)
-            coord.publishUndoState(for: canvas)
             let needed = max(Coordinator.basePageHeight, drawing.bounds.isNull ? 0 : drawing.bounds.maxY + 700)
             coord.resizePageHeight(needed, preserveScrollPosition: false)
             if canvas.bounds.width > 20 {
@@ -3009,8 +2105,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         private var controllerReactivationToken: UUID?
         private var feelSettingsToken: UUID?
         private var lastKnownStrokeCount: Int = 0
-        private var isApplyingHorizontalClamp: Bool = false
-        var lastCommittedDrawing: PKDrawing = PKDrawing()
 
         init(parent: GoodNotesScratchpadCanvasRepresentable) {
             self.parent = parent
@@ -3021,7 +2115,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             unregisterLiveControllerSync()
             if let canvas = canvasView {
                 lastKnownStrokeCount = canvas.drawing.strokes.count
-                applyFeelConfig(CanvasFeelSettingsStore.shared.config)
+                canvas.applyFeelConfig(CanvasFeelSettingsStore.shared.config)
             }
             controllerSyncToken = parent.controller.addCanvasSyncListener { [weak self] in
                 self?.syncLiveControllerState(forceToolRefresh: false)
@@ -3031,163 +2125,12 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
                 self.lastToolRevision = self.parent.controller.toolRevision
                 canvas.reactivateDrawingAfterPopover(
                     shouldEnableDrawing: true,
-                    tool: self.parent.controller.currentPKTool(isDarkPaper: self.parent.isDarkPaper),
-                    isActiveSurface: self.parent.isActiveSurface
+                    tool: self.parent.controller.currentPKTool(isDarkPaper: self.parent.isDarkPaper)
                 )
             }
             feelSettingsToken = CanvasFeelSettingsStore.shared.addListener { [weak self] newConfig in
-                self?.applyFeelConfig(newConfig)
+                self?.canvasView?.applyFeelConfig(newConfig)
             }
-        }
-
-        @MainActor
-        func applyFeelConfig(_ config: CanvasFeelConfig) {
-            guard let canvas = canvasView else { return }
-            canvas.applyFeelConfig(config)
-            if currentFitScale > 0 && hasAppliedInitialFit {
-                canvas.minimumZoomScale = max(0.15, currentFitScale * config.minZoomMultiplier)
-                canvas.maximumZoomScale = max(currentFitScale * config.maxZoomMultiplier, 3.0)
-                if canvas.bounds.width > 20 {
-                    updateInsetsAndCentering(viewportSize: canvas.bounds.size)
-                }
-            }
-        }
-
-        @MainActor
-        func wireHistoryUndoManager(for canvas: GoodNotesPKCanvasView) {
-            canvas.historyUndoManager.onBeforeUndo = { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.flushPendingDrawingSync(forceImmediate: true)
-                }
-            }
-            canvas.historyUndoManager.onApplySnapshot = { [weak self, weak canvas] snapshot in
-                MainActor.assumeIsolated {
-                    guard let self, let canvas else { return }
-                    self.cancelPendingDrawingSync()
-                    self.suppressDelegate = true
-                    canvas.drawing = snapshot
-                    self.lastCommittedDrawing = snapshot
-                    self.lastKnownStrokeCount = snapshot.strokes.count
-                    self.suppressDelegate = false
-                    self.parent.drawing = snapshot
-                    self.parent.onDrawingChanged(snapshot)
-                }
-            }
-            canvas.historyUndoManager.onUndoStateChanged = { [weak self] canUndo, canRedo in
-                MainActor.assumeIsolated {
-                    self?.parent.controller.updateUndoState(canvasID: "scratchpad", canUndo: canUndo, canRedo: canRedo)
-                }
-            }
-            canvas.onPerformUndoableClear = { [weak self, weak canvas] in
-                MainActor.assumeIsolated {
-                    guard let self, let canvas else { return }
-                    self.flushPendingDrawingSync(forceImmediate: true)
-                    guard !canvas.drawing.strokes.isEmpty else { return }
-                    let empty = PKDrawing()
-                    self.suppressDelegate = true
-                    canvas.drawing = empty
-                    self.lastCommittedDrawing = empty
-                    self.lastKnownStrokeCount = 0
-                    self.suppressDelegate = false
-                    canvas.historyUndoManager.recordSnapshot(empty)
-                    self.parent.drawing = empty
-                    self.parent.onDrawingChanged(empty)
-                    self.parent.controller.emitShapeFeedback("已清空草稿页（可撤销）")
-                }
-            }
-            publishUndoState(for: canvas)
-        }
-
-        @MainActor
-        func publishUndoState(for canvas: PKCanvasView) {
-            parent.controller.updateUndoState(
-                canvasID: "scratchpad",
-                canUndo: canvas.undoManager?.canUndo ?? false,
-                canRedo: canvas.undoManager?.canRedo ?? false
-            )
-        }
-
-        @MainActor
-        func handleHoverRingUpdate(pointInCanvas: CGPoint?, zOffset: CGFloat) {
-            guard let host = hostView else { return }
-            guard let pointInCanvas else {
-                host.updateHoverRing(pointInCanvas: nil, zOffset: 1.0, canonicalDiameter: 8, color: .clear, isEraser: false)
-                return
-            }
-            let controller = parent.controller
-            switch controller.activeTool {
-            case .bitmapEraser:
-                host.updateHoverRing(pointInCanvas: pointInCanvas, zOffset: zOffset, canonicalDiameter: CGFloat(controller.bitmapEraserWidth), color: .systemPink, isEraser: true)
-            case .vectorEraser:
-                host.updateHoverRing(pointInCanvas: pointInCanvas, zOffset: zOffset, canonicalDiameter: 16.0, color: .systemPink, isEraser: true)
-            case .lasso:
-                host.updateHoverRing(pointInCanvas: pointInCanvas, zOffset: zOffset, canonicalDiameter: 14.0, color: .systemIndigo, isEraser: true)
-            case .preset:
-                let style = controller.currentInkVisualStyle(isEffectiveDark: parent.isDarkPaper)
-                host.updateHoverRing(
-                    pointInCanvas: pointInCanvas,
-                    zOffset: zOffset,
-                    canonicalDiameter: max(4.0, style.width),
-                    color: controller.activeShapeMode != nil ? .systemTeal : style.color,
-                    isEraser: false
-                )
-            }
-        }
-
-        @MainActor
-        func performGestureUndo() {
-            guard let canvas = canvasView, canvas.undoManager?.canUndo == true else { return }
-            canvas.undoManager?.undo()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            publishUndoState(for: canvas)
-            parent.controller.emitShapeFeedback("撤销")
-        }
-
-        @MainActor
-        func performGestureRedo() {
-            guard let canvas = canvasView, canvas.undoManager?.canRedo == true else { return }
-            canvas.undoManager?.redo()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            publishUndoState(for: canvas)
-            parent.controller.emitShapeFeedback("重做")
-        }
-
-        @MainActor
-        func commitSnappedShape(freehandPoints: [CGPoint]?, shape: RecognizedShape, strokes: [PKStroke]) {
-            guard let canvas = canvasView, !strokes.isEmpty else { return }
-            cancelPendingDrawingSync()
-            var baseDrawing = canvas.drawing
-            var freehandStroke: PKStroke? = nil
-            if baseDrawing.strokes.count > lastKnownStrokeCount {
-                freehandStroke = baseDrawing.strokes.last
-                baseDrawing = PKDrawing(strokes: Array(baseDrawing.strokes.dropLast()))
-                canvas.historyUndoManager.recordSnapshot(baseDrawing)
-            } else if let pts = freehandPoints, pts.count >= 2 {
-                let pkStyle = parent.controller.currentShapePKInk()
-                let size = CGSize(width: pkStyle.width, height: pkStyle.width)
-                let ctrl = pts.enumerated().map { idx, pt in
-                    PKStrokePoint(location: pt, timeOffset: TimeInterval(idx) * 0.008, size: size, opacity: pkStyle.opacity, force: 1.0, azimuth: 0, altitude: .pi / 2.0)
-                }
-                freehandStroke = PKStroke(ink: pkStyle.ink, path: PKStrokePath(controlPoints: ctrl, creationDate: Date()), transform: .identity, mask: nil)
-            }
-            let snappedDrawing = PKDrawing(strokes: baseDrawing.strokes + strokes)
-            suppressDelegate = true
-            canvas.drawing = snappedDrawing
-            lastCommittedDrawing = snappedDrawing
-            lastKnownStrokeCount = snappedDrawing.strokes.count
-            suppressDelegate = false
-            if let rawStroke = freehandStroke {
-                let freehandDrawing = PKDrawing(strokes: baseDrawing.strokes + [rawStroke])
-                canvas.historyUndoManager.recordTwoStepShape(freehand: freehandDrawing, snapped: snappedDrawing)
-            } else {
-                canvas.historyUndoManager.recordSnapshot(snappedDrawing)
-            }
-            if !snappedDrawing.bounds.isNull, snappedDrawing.bounds.maxY > currentPageHeight - 600 {
-                resizePageHeight(max(currentPageHeight + 900, snappedDrawing.bounds.maxY + 800), preserveScrollPosition: true)
-            }
-            parent.drawing = snappedDrawing
-            parent.onDrawingChanged(snappedDrawing)
-            parent.controller.emitShapeFeedback("已规整：\(shape.displayName)")
         }
 
         @MainActor
@@ -3219,10 +2162,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             if lastZoomLocked != controller.isZoomLocked {
                 lastZoomLocked = controller.isZoomLocked
                 canvas.setZoomLocked(controller.isZoomLocked)
-            }
-
-            if canvas.activeShapeMode != controller.activeShapeMode {
-                canvas.activeShapeMode = controller.activeShapeMode
             }
 
             if !controller.showSystemToolPicker && (lastToolRevision != controller.toolRevision || forceToolRefresh) {
@@ -3293,14 +2232,12 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         func handleViewportResize(_ viewportSize: CGSize) {
             guard let canvas = canvasView, viewportSize.width > 20 else { return }
             let newFitScale = max(0.22, (viewportSize.width - Self.horizontalPadding) / Self.pageWidth)
-            let minZoomMult = max(0.3, min(1.0, canvas.feelConfig.minZoomMultiplier))
-            let maxZoomMult = canvas.feelConfig.maxZoomMultiplier
 
             if !hasAppliedInitialFit {
                 hasAppliedInitialFit = true
                 currentFitScale = newFitScale
-                canvas.minimumZoomScale = max(0.15, newFitScale * minZoomMult)
-                canvas.maximumZoomScale = max(newFitScale * maxZoomMult, 3.0)
+                canvas.minimumZoomScale = max(0.2, newFitScale * 0.5)
+                canvas.maximumZoomScale = max(newFitScale * 4.0, 3.0)
                 canvas.zoomScale = newFitScale
                 canvas.contentSize = CGSize(width: Self.pageWidth * newFitScale, height: currentPageHeight * newFitScale)
                 updateInsetsAndCentering(viewportSize: viewportSize)
@@ -3314,8 +2251,8 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
             if abs(relativeZoom - 1.0) < 0.08 { relativeZoom = 1.0 }
 
             currentFitScale = newFitScale
-            canvas.minimumZoomScale = max(0.15, newFitScale * minZoomMult)
-            canvas.maximumZoomScale = max(newFitScale * maxZoomMult, 3.0)
+            canvas.minimumZoomScale = max(0.2, newFitScale * 0.5)
+            canvas.maximumZoomScale = max(newFitScale * 4.0, 3.0)
             let targetZoom = min(canvas.maximumZoomScale, max(canvas.minimumZoomScale, newFitScale * relativeZoom))
             canvas.zoomScale = targetZoom
             canvas.contentSize = CGSize(width: Self.pageWidth * targetZoom, height: currentPageHeight * targetZoom)
@@ -3339,38 +2276,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
                 || abs(canvas.contentInset.bottom - desired.bottom) > 0.5 {
                 canvas.contentInset = desired
             }
-            switch canvas.feelConfig.scrollDirectionMode {
-            case .freeBoth:
-                canvas.alwaysBounceHorizontal = true
-            case .verticalOnly:
-                canvas.alwaysBounceHorizontal = false
-            case .autoHorizontalOnZoom:
-                canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
-            }
-        }
-
-        private func enforceScrollDirectionLockIfNeeded(_ scrollView: UIScrollView) {
-            guard !isApplyingHorizontalClamp,
-                  let canvas = canvasView,
-                  !canvas.isZooming,
-                  !canvas.isZoomBouncing else { return }
-            let mode = canvas.feelConfig.scrollDirectionMode
-            let scaledWidth = Self.pageWidth * canvas.zoomScale
-            let lockHorizontal: Bool = {
-                switch mode {
-                case .freeBoth: return false
-                case .verticalOnly: return true
-                case .autoHorizontalOnZoom: return scaledWidth <= canvas.bounds.width + 2.0
-                }
-            }()
-            if lockHorizontal {
-                let targetX = -canvas.contentInset.left
-                if abs(canvas.contentOffset.x - targetX) > 0.5 {
-                    isApplyingHorizontalClamp = true
-                    canvas.contentOffset = CGPoint(x: targetX, y: canvas.contentOffset.y)
-                    isApplyingHorizontalClamp = false
-                }
-            }
+            canvas.alwaysBounceHorizontal = scaledWidth > viewportSize.width - 4
         }
 
         func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
@@ -3378,7 +2284,6 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            enforceScrollDirectionLockIfNeeded(scrollView)
             syncBackgroundTransform(animated: false)
         }
 
@@ -3447,10 +2352,7 @@ private struct GoodNotesScratchpadCanvasRepresentable: UIViewRepresentable {
                 canvas.drawing = updated
                 suppressDelegate = false
             }
-            lastCommittedDrawing = updated
             lastKnownStrokeCount = updated.strokes.count
-            canvas.historyUndoManager.recordSnapshot(updated)
-            publishUndoState(for: canvas)
             if !updated.bounds.isNull, updated.bounds.maxY > currentPageHeight - 600 {
                 resizePageHeight(max(currentPageHeight + 900, updated.bounds.maxY + 800), preserveScrollPosition: true)
             }
@@ -3587,7 +2489,6 @@ public struct MultiPageScratchpadView: View {
                     drawingRevision: drawingRevision,
                     controller: controller,
                     isDarkPaper: colorScheme == .dark,
-                    isActiveSurface: showInlineToolbar || controller.activeCanvasID == "scratchpad",
                     bottomContentInset: showInlineToolbar ? 96 : 120,
                     onDrawingChanged: { updated in
                         scheduleSave(drawing: updated)
@@ -3603,8 +2504,8 @@ public struct MultiPageScratchpadView: View {
                         PencilFloatingPanelOverlay(controller: controller, bottomPadding: 8)
                         StudyPencilToolbar(
                             controller: controller,
-                            canUndo: controller.activeCanUndo,
-                            canRedo: controller.activeCanRedo,
+                            canUndo: canvasRef?.undoManager?.canUndo ?? true,
+                            canRedo: canvasRef?.undoManager?.canRedo ?? true,
                             onUndo: { canvasRef?.undoManager?.undo() },
                             onRedo: { canvasRef?.undoManager?.redo() },
                             onClear: { clearCurrentPage() },
@@ -3629,18 +2530,12 @@ public struct MultiPageScratchpadView: View {
     }
 
     private func clearCurrentPage() {
-        if let canvas = canvasRef {
-            canvas.clearDrawingUndoably()
-        } else {
-            drawing = PKDrawing()
-            drawingRevision += 1
-            scheduleSave(drawing: drawing)
-        }
+        drawing = PKDrawing()
+        drawingRevision += 1
+        scheduleSave(drawing: drawing)
     }
 
     private func loadDraftState() async {
-        saveTask?.cancel()
-        saveTask = nil
         currentPage = 0
         if let cloudMeta = await PencilDraftStore.shared.loadPortableMeta(scope: scope, questionUUID: questionUUID) {
             pageCount = max(1, cloudMeta.pageCount)
@@ -3661,8 +2556,6 @@ public struct MultiPageScratchpadView: View {
 
     private func switchPage(to next: Int) {
         guard next >= 0, next < pageCount, next != currentPage else { return }
-        saveTask?.cancel()
-        saveTask = nil
         let saving = canvasRef?.drawing ?? drawing
         drawing = saving
         let oldPage = currentPage
@@ -3675,8 +2568,6 @@ public struct MultiPageScratchpadView: View {
     }
 
     private func addNewPage() {
-        saveTask?.cancel()
-        saveTask = nil
         let saving = canvasRef?.drawing ?? drawing
         let oldPage = currentPage
         pageCount += 1
