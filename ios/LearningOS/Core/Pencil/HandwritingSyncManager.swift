@@ -408,17 +408,20 @@ public final class HandwritingSyncManager {
 
             let drawing = prepared.drawing
             let strokeCount = prepared.strokeCount
-            let renderedPayload: (png: Data, width: Int, height: Int) = await Task.detached(priority: .utility) {
-                guard strokeCount > 0 else { return (Data(), 0, 0) }
-                guard let img = ImageStitcher.renderHandwrittenDraftImage(
+            // PKDrawing.image(from:scale:) and UITraitCollection.performAsCurrent are MainActor UIKit APIs;
+            // render the UIImage on MainActor to avoid background-thread stalls, then PNG-encode off-main-thread.
+            let renderedImage: UIImage? = strokeCount > 0
+                ? ImageStitcher.renderHandwrittenDraftImage(
                     questionImages: [],
                     drawing: drawing,
                     includeQuestionImages: false,
                     renderScale: 2.0
-                ), let png = img.pngData() else {
-                    return (Data(), 0, 0)
-                }
-                return (png, Int(img.size.width.rounded()), Int(img.size.height.rounded()))
+                )
+                : nil
+            let renderedWidth = Int((renderedImage?.size.width ?? 0).rounded())
+            let renderedHeight = Int((renderedImage?.size.height ?? 0).rounded())
+            let renderedPNG: Data = await Task.detached(priority: .utility) {
+                renderedImage?.pngData() ?? Data()
             }.value
 
             guard !Task.isCancelled, questionGenerations[qKey] == generation else {
@@ -429,8 +432,8 @@ public final class HandwritingSyncManager {
                 "slot": prepared.slot,
                 "context_key": parsed.contextKey,
                 "stroke_count": String(prepared.strokeCount),
-                "preview_width": String(renderedPayload.width),
-                "preview_height": String(renderedPayload.height),
+                "preview_width": String(renderedWidth),
+                "preview_height": String(renderedHeight),
                 "client_updated_at": ISO8601DateFormatter().string(from: Date()),
             ]
             if let paperUUID = parsed.paperUUID {
@@ -445,12 +448,12 @@ public final class HandwritingSyncManager {
                     data: prepared.drawingData
                 ),
             ]
-            if !renderedPayload.png.isEmpty {
+            if !renderedPNG.isEmpty {
                 files.append(APIClient.MultipartFilePart(
                     fieldName: "preview_png",
                     filename: "\(prepared.slot).png",
                     mimeType: "image/png",
-                    data: renderedPayload.png
+                    data: renderedPNG
                 ))
             }
 
