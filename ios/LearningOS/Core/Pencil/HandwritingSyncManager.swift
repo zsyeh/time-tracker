@@ -5,13 +5,17 @@ import PencilKit
 import SwiftUI
 import UIKit
 
-/// Asynchronous background sync manager that uploads ALL non-empty Apple Pencil handwriting
-/// (both normal practice overlays/scratchpads and exam mode drafts) to the VPS
-/// so grading agents can read crisp rendered PNGs directly.
+/// Asynchronous background sync queue for Apple Pencil handwriting.
+/// - Practice & Exam question switching: enqueues the departed question with a 15-second delay
+///   only when non-empty strokes exist (0-ink questions never trigger sync).
+/// - Exam submission ("交卷"): immediately flushes all non-empty drawings across the entire paper (0s delay).
+/// - Badge state (`idle` / `syncing` / `synced`): always reflects the most recently departed question
+///   (or the exam submit batch upon submission).
 @MainActor
 @Observable
 public final class HandwritingSyncManager {
     public static let shared = HandwritingSyncManager()
+    public static let defaultDepartureDelaySeconds: Double = 15.0
 
     public enum SyncState: String, Equatable {
         case idle
@@ -25,15 +29,44 @@ public final class HandwritingSyncManager {
         public let contextKey: String
     }
 
+    public typealias UploadHandler = @Sendable (
+        _ workspace: LearningWorkspace,
+        _ questionUUID: String,
+        _ fields: [String: String],
+        _ files: [APIClient.MultipartFilePart]
+    ) async throws -> Void
+
     public private(set) var state: SyncState = .idle
+    public private(set) var trackedTargetKey: String? = nil
 
-    private var debounceTasks: [String: Task<Void, Never>] = [:]
-    private var inFlightTasks: [String: Task<Void, Never>] = [:]
-    private var generations: [String: Int] = [:]
+    private var questionStates: [String: SyncState] = [:]
+    private var questionTasks: [String: Task<Void, Never>] = [:]
+    private var questionGenerations: [String: Int] = [:]
+    private var pendingDelayQuestionKeys: Set<String> = []
+    private var pendingPaperByQuestionKey: [String: String] = [:]
     private var syncedContentDigests: [String: String] = [:]
-    private var pendingContentDigests: [String: String] = [:]
 
-    public init() {}
+    private let authTokenProvider: @Sendable () -> String?
+    private let uploadHandler: UploadHandler
+    private let retryDelaysSeconds: [UInt64]
+
+    public init(
+        authTokenProvider: @escaping @Sendable () -> String? = { APIClient.shared.authToken },
+        retryDelaysSeconds: [UInt64] = [0, 3, 8],
+        uploadHandler: UploadHandler? = nil
+    ) {
+        self.authTokenProvider = authTokenProvider
+        self.retryDelaysSeconds = retryDelaysSeconds
+        self.uploadHandler = uploadHandler ?? { workspace, questionUUID, fields, files in
+            _ = try await APIClient.shared.requestMultipart(
+                method: "PUT",
+                path: "/api/drill/questions/\(questionUUID)/handwriting/",
+                workspace: workspace,
+                fields: fields,
+                files: files
+            )
+        }
+    }
 
     /// Parses runtime scopes such as:
     /// - `https://47.95.10.128|u1|ei` -> (.ei, nil, "")
@@ -65,100 +98,316 @@ public final class HandwritingSyncManager {
         !drawing.strokes.isEmpty
     }
 
+    public static func questionKey(scope: String, questionUUID: String) -> String {
+        let parsed = parseScope(scope)
+        let cleanUUID = questionUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(parsed.workspace.rawValue)|\(parsed.contextKey)|\(cleanUUID)"
+    }
+
+    private static func slotKey(questionKey: String, slot: String) -> String {
+        "\(questionKey)|\(slot)"
+    }
+
     private static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    public func cancelPending(scope: String, questionUUID: String, slot: String = "overlay") {
-        let cleanUUID = questionUUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanUUID.isEmpty else { return }
-        let parsed = Self.parseScope(scope)
-        let key = "\(parsed.workspace.rawValue)|\(parsed.contextKey)|\(cleanUUID)|\(slot)"
-        guard debounceTasks[key] != nil || inFlightTasks[key] != nil else { return }
-        generations[key] = (generations[key] ?? 0) + 1
-        debounceTasks.removeValue(forKey: key)?.cancel()
-        inFlightTasks.removeValue(forKey: key)?.cancel()
-        pendingContentDigests.removeValue(forKey: key)
-        if debounceTasks.isEmpty && inFlightTasks.isEmpty {
-            state = .idle
+    private func updateState(_ newState: SyncState, for key: String) {
+        questionStates[key] = newState
+        if trackedTargetKey == key {
+            state = newState
         }
     }
 
-    public func enqueue(
-        drawing: PKDrawing,
+    private func focusBadge(on key: String, defaultState: SyncState = .idle) {
+        trackedTargetKey = key
+        state = questionStates[key] ?? defaultState
+    }
+
+    /// Cancels a pending 15-second wait if the user re-enters the same question before upload starts.
+    /// Does not cancel already-uploading tasks or other questions in the queue.
+    public func cancelPendingDelayIfReentered(scope: String, questionUUID: String) {
+        let cleanUUID = questionUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUUID.isEmpty else { return }
+        let qKey = Self.questionKey(scope: scope, questionUUID: cleanUUID)
+        guard pendingDelayQuestionKeys.contains(qKey) else { return }
+        questionGenerations[qKey] = (questionGenerations[qKey] ?? 0) + 1
+        questionTasks.removeValue(forKey: qKey)?.cancel()
+        pendingDelayQuestionKeys.remove(qKey)
+        pendingPaperByQuestionKey.removeValue(forKey: qKey)
+    }
+
+    /// Enqueues the departed question into the delayed upload queue (default 15 seconds).
+    /// - 0-ink questions never trigger sync and reset the previous-question indicator to `idle`.
+    /// - Identical already-synced strokes skip upload and show `synced`.
+    /// - Unsynced non-empty strokes start transferring after `delaySeconds` (`idle` -> `syncing` -> `synced`).
+    public func enqueueQuestionDeparture(
         scope: String,
         questionUUID: String,
-        slot: String = "overlay"
+        overlayDrawing: PKDrawing? = nil,
+        delaySeconds: Double = defaultDepartureDelaySeconds,
+        store: PencilDraftStore = .shared
     ) {
         let cleanUUID = questionUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanUUID.isEmpty else { return }
 
-        // Never sync empty drawings (user has not written on this question).
-        guard Self.shouldSync(drawing: drawing) else {
-            cancelPending(scope: scope, questionUUID: cleanUUID, slot: slot)
-            return
-        }
-
         let parsed = Self.parseScope(scope)
-        let key = "\(parsed.workspace.rawValue)|\(parsed.contextKey)|\(cleanUUID)|\(slot)"
+        let qKey = Self.questionKey(scope: scope, questionUUID: cleanUUID)
 
-        guard let token = APIClient.shared.authToken, !token.isEmpty else { return }
+        // Badge always displays the status of the most recently departed question.
+        focusBadge(on: qKey, defaultState: .idle)
 
-        let drawingData = drawing.dataRepresentation()
-        guard !drawingData.isEmpty else { return }
-        let digest = Self.sha256Hex(drawingData)
+        let nextGen = (questionGenerations[qKey] ?? 0) + 1
+        questionGenerations[qKey] = nextGen
+        questionTasks[qKey]?.cancel()
+        pendingDelayQuestionKeys.remove(qKey)
+        pendingPaperByQuestionKey.removeValue(forKey: qKey)
 
-        // Skip redundant sync if identical strokes were already synced or queued (e.g. exit flush without new writing).
-        if syncedContentDigests[key] == digest || pendingContentDigests[key] == digest {
-            return
-        }
+        questionTasks[qKey] = Task { [weak self] in
+            guard let self else { return }
 
-        let nextGen = (generations[key] ?? 0) + 1
-        generations[key] = nextGen
-        pendingContentDigests[key] = digest
+            let slots = await self.collectNonEmptySlots(
+                scope: scope,
+                questionUUID: cleanUUID,
+                explicitOverlay: overlayDrawing,
+                store: store
+            )
+            guard !Task.isCancelled, self.questionGenerations[qKey] == nextGen else { return }
 
-        debounceTasks[key]?.cancel()
-        inFlightTasks[key]?.cancel()
-        state = .syncing
+            // 0 ink: never trigger sync.
+            guard !slots.isEmpty else {
+                self.questionTasks.removeValue(forKey: qKey)
+                self.updateState(.idle, for: qKey)
+                return
+            }
 
-        let strokeCount = drawing.strokes.count
-        let drawingSnapshot = drawing
+            let dirtySlots = self.filterDirtySlots(qKey: qKey, slots: slots)
+            if dirtySlots.isEmpty {
+                self.questionTasks.removeValue(forKey: qKey)
+                self.updateState(.synced, for: qKey)
+                return
+            }
 
-        debounceTasks[key] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(900))
-            guard !Task.isCancelled, let self else { return }
-            self.debounceTasks.removeValue(forKey: key)
-            self.startUpload(
-                key: key,
+            guard let token = self.authTokenProvider(), !token.isEmpty else {
+                self.questionTasks.removeValue(forKey: qKey)
+                self.updateState(.idle, for: qKey)
+                return
+            }
+
+            if delaySeconds > 0 {
+                self.pendingDelayQuestionKeys.insert(qKey)
+                if let pUUID = parsed.paperUUID {
+                    self.pendingPaperByQuestionKey[qKey] = pUUID
+                }
+                self.updateState(.idle, for: qKey)
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                self.pendingDelayQuestionKeys.remove(qKey)
+                self.pendingPaperByQuestionKey.removeValue(forKey: qKey)
+                guard !Task.isCancelled, self.questionGenerations[qKey] == nextGen else { return }
+            }
+
+            self.updateState(.syncing, for: qKey)
+            let allSucceeded = await self.uploadSlots(
+                qKey: qKey,
                 generation: nextGen,
-                digest: digest,
                 parsed: parsed,
                 questionUUID: cleanUUID,
-                slot: slot,
-                drawing: drawingSnapshot,
-                drawingData: drawingData,
-                strokeCount: strokeCount
+                slots: dirtySlots
             )
+            guard !Task.isCancelled, self.questionGenerations[qKey] == nextGen else { return }
+            self.questionTasks.removeValue(forKey: qKey)
+            self.updateState(allSucceeded ? .synced : .idle, for: qKey)
         }
     }
 
-    private func startUpload(
-        key: String,
+    /// Immediately flushes ALL non-empty unsynced handwriting drawings across an entire exam paper (0s delay),
+    /// called when the user confirms exam submission ("交卷").
+    public func flushExamPaperNow(
+        scope: String,
+        paperUUID: String,
+        questionUUIDs: [String],
+        currentQuestionUUID: String? = nil,
+        currentOverlay: PKDrawing? = nil,
+        store: PencilDraftStore = .shared
+    ) async {
+        let cleanPaperUUID = paperUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPaperUUID.isEmpty else { return }
+
+        let parsed = Self.parseScope(scope)
+        let batchKey = "batch:\(cleanPaperUUID)"
+        focusBadge(on: batchKey, defaultState: .idle)
+
+        // Cancel any pending 15s wait timers belonging to this paper so they upload immediately now.
+        let pendingForPaper = pendingPaperByQuestionKey.filter { $0.value == cleanPaperUUID }.map(\.key)
+        for qKey in pendingForPaper {
+            questionGenerations[qKey] = (questionGenerations[qKey] ?? 0) + 1
+            questionTasks.removeValue(forKey: qKey)?.cancel()
+            pendingDelayQuestionKeys.remove(qKey)
+            pendingPaperByQuestionKey.removeValue(forKey: qKey)
+        }
+
+        // Deduplicate question UUIDs in order.
+        var uniqueUUIDs: [String] = []
+        var seen: Set<String> = []
+        for raw in questionUUIDs {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && seen.insert(clean).inserted {
+                uniqueUUIDs.append(clean)
+            }
+        }
+        if let cur = currentQuestionUUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cur.isEmpty, seen.insert(cur).inserted {
+            uniqueUUIDs.append(cur)
+        }
+
+        struct PaperDirtyItem {
+            let questionUUID: String
+            let qKey: String
+            let dirtySlots: [PreparedSlot]
+        }
+
+        var dirtyItems: [PaperDirtyItem] = []
+        var anyNonEmptyAlreadySynced = false
+
+        for qUUID in uniqueUUIDs {
+            let explicitOverlay = (qUUID == currentQuestionUUID) ? currentOverlay : nil
+            let slots = await collectNonEmptySlots(
+                scope: scope,
+                questionUUID: qUUID,
+                explicitOverlay: explicitOverlay,
+                store: store
+            )
+            guard !slots.isEmpty else { continue }
+            let qKey = Self.questionKey(scope: scope, questionUUID: qUUID)
+            let dirty = filterDirtySlots(qKey: qKey, slots: slots)
+            if dirty.isEmpty {
+                anyNonEmptyAlreadySynced = true
+                questionStates[qKey] = .synced
+            } else {
+                dirtyItems.append(PaperDirtyItem(questionUUID: qUUID, qKey: qKey, dirtySlots: dirty))
+            }
+        }
+
+        guard !dirtyItems.isEmpty else {
+            updateState(anyNonEmptyAlreadySynced ? .synced : .idle, for: batchKey)
+            return
+        }
+
+        guard let token = authTokenProvider(), !token.isEmpty else {
+            updateState(.idle, for: batchKey)
+            return
+        }
+
+        updateState(.syncing, for: batchKey)
+
+        var allSucceeded = true
+        for item in dirtyItems {
+            let nextGen = (questionGenerations[item.qKey] ?? 0) + 1
+            questionGenerations[item.qKey] = nextGen
+            questionTasks[item.qKey]?.cancel()
+            questionTasks.removeValue(forKey: item.qKey)
+            questionStates[item.qKey] = .syncing
+
+            let ok = await uploadSlots(
+                qKey: item.qKey,
+                generation: nextGen,
+                parsed: parsed,
+                questionUUID: item.questionUUID,
+                slots: item.dirtySlots
+            )
+            questionStates[item.qKey] = ok ? .synced : .idle
+            if !ok {
+                allSucceeded = false
+            }
+        }
+
+        updateState(allSucceeded ? .synced : .idle, for: batchKey)
+    }
+
+    /// Inspection helper for unit tests and diagnostics.
+    public var pendingDelayedCount: Int {
+        pendingDelayQuestionKeys.count
+    }
+
+    public func stateForQuestion(scope: String, questionUUID: String) -> SyncState {
+        let qKey = Self.questionKey(scope: scope, questionUUID: questionUUID)
+        return questionStates[qKey] ?? .idle
+    }
+
+    // MARK: - Internal Preparation & Upload
+
+    private struct PreparedSlot {
+        let slot: String
+        let drawing: PKDrawing
+        let drawingData: Data
+        let digest: String
+        let strokeCount: Int
+    }
+
+    private func collectNonEmptySlots(
+        scope: String,
+        questionUUID: String,
+        explicitOverlay: PKDrawing?,
+        store: PencilDraftStore
+    ) async -> [(slot: String, drawing: PKDrawing)] {
+        var result: [(slot: String, drawing: PKDrawing)] = []
+        if let explicitOverlay {
+            if Self.shouldSync(drawing: explicitOverlay) {
+                result.append((slot: "overlay", drawing: explicitOverlay))
+            }
+            let scratchpads = await store.loadNonEmptyDrawings(
+                scope: scope,
+                questionUUID: questionUUID,
+                includeOverlay: false
+            )
+            result.append(contentsOf: scratchpads)
+        } else {
+            result = await store.loadNonEmptyDrawings(
+                scope: scope,
+                questionUUID: questionUUID,
+                includeOverlay: true
+            )
+        }
+        return result
+    }
+
+    private func filterDirtySlots(qKey: String, slots: [(slot: String, drawing: PKDrawing)]) -> [PreparedSlot] {
+        var dirty: [PreparedSlot] = []
+        for entry in slots {
+            guard Self.shouldSync(drawing: entry.drawing) else { continue }
+            let data = entry.drawing.dataRepresentation()
+            guard !data.isEmpty else { continue }
+            let digest = Self.sha256Hex(data)
+            let sKey = Self.slotKey(questionKey: qKey, slot: entry.slot)
+            if syncedContentDigests[sKey] == digest {
+                continue
+            }
+            dirty.append(PreparedSlot(
+                slot: entry.slot,
+                drawing: entry.drawing,
+                drawingData: data,
+                digest: digest,
+                strokeCount: entry.drawing.strokes.count
+            ))
+        }
+        return dirty
+    }
+
+    private func uploadSlots(
+        qKey: String,
         generation: Int,
-        digest: String,
         parsed: ParsedScope,
         questionUUID: String,
-        slot: String,
-        drawing: PKDrawing,
-        drawingData: Data,
-        strokeCount: Int
-    ) {
-        state = .syncing
-        inFlightTasks[key]?.cancel()
-        inFlightTasks[key] = Task { [weak self] in
-            guard let self else { return }
+        slots: [PreparedSlot]
+    ) async -> Bool {
+        var allSucceeded = true
+        for prepared in slots {
+            guard !Task.isCancelled, questionGenerations[qKey] == generation else {
+                return false
+            }
 
-            // Render crisp white-background ink PNG off the main thread for Agent grading.
+            let drawing = prepared.drawing
+            let strokeCount = prepared.strokeCount
             let renderedPayload: (png: Data, width: Int, height: Int) = await Task.detached(priority: .utility) {
                 guard strokeCount > 0 else { return (Data(), 0, 0) }
                 guard let img = ImageStitcher.renderHandwrittenDraftImage(
@@ -172,12 +421,14 @@ public final class HandwritingSyncManager {
                 return (png, Int(img.size.width.rounded()), Int(img.size.height.rounded()))
             }.value
 
-            guard !Task.isCancelled, self.generations[key] == generation else { return }
+            guard !Task.isCancelled, questionGenerations[qKey] == generation else {
+                return false
+            }
 
             var fields: [String: String] = [
-                "slot": slot,
+                "slot": prepared.slot,
                 "context_key": parsed.contextKey,
-                "stroke_count": String(strokeCount),
+                "stroke_count": String(prepared.strokeCount),
                 "preview_width": String(renderedPayload.width),
                 "preview_height": String(renderedPayload.height),
                 "client_updated_at": ISO8601DateFormatter().string(from: Date()),
@@ -189,36 +440,31 @@ public final class HandwritingSyncManager {
             var files: [APIClient.MultipartFilePart] = [
                 APIClient.MultipartFilePart(
                     fieldName: "drawing_data",
-                    filename: "\(slot).pkdrawing",
+                    filename: "\(prepared.slot).pkdrawing",
                     mimeType: "application/octet-stream",
-                    data: drawingData
+                    data: prepared.drawingData
                 ),
             ]
             if !renderedPayload.png.isEmpty {
                 files.append(APIClient.MultipartFilePart(
                     fieldName: "preview_png",
-                    filename: "\(slot).png",
+                    filename: "\(prepared.slot).png",
                     mimeType: "image/png",
                     data: renderedPayload.png
                 ))
             }
 
-            let backoffSeconds: [UInt64] = [0, 3, 8]
-            var succeeded = false
-            for delay in backoffSeconds {
+            var slotSucceeded = false
+            for delay in retryDelaysSeconds {
                 if delay > 0 {
                     try? await Task.sleep(for: .seconds(delay))
                 }
-                guard !Task.isCancelled, self.generations[key] == generation else { return }
+                guard !Task.isCancelled, questionGenerations[qKey] == generation else {
+                    return false
+                }
                 do {
-                    _ = try await APIClient.shared.requestMultipart(
-                        method: "PUT",
-                        path: "/api/drill/questions/\(questionUUID)/handwriting/",
-                        workspace: parsed.workspace,
-                        fields: fields,
-                        files: files
-                    )
-                    succeeded = true
+                    try await uploadHandler(parsed.workspace, questionUUID, fields, files)
+                    slotSucceeded = true
                     break
                 } catch APIError.unauthorized {
                     break
@@ -227,23 +473,18 @@ public final class HandwritingSyncManager {
                 }
             }
 
-            guard self.generations[key] == generation else { return }
-            self.inFlightTasks.removeValue(forKey: key)
-            self.pendingContentDigests.removeValue(forKey: key)
-            if succeeded {
-                self.syncedContentDigests[key] = digest
-            }
-
-            if !self.debounceTasks.isEmpty || !self.inFlightTasks.isEmpty {
-                self.state = .syncing
+            if slotSucceeded {
+                let sKey = Self.slotKey(questionKey: qKey, slot: prepared.slot)
+                syncedContentDigests[sKey] = prepared.digest
             } else {
-                self.state = succeeded ? .synced : .idle
+                allSucceeded = false
             }
         }
+        return allSucceeded
     }
 }
 
-/// Minimal pill badge showing strictly `idle` / `syncing` / `synced` for handwriting VPS sync.
+/// Minimal pill badge showing strictly `idle` / `syncing` / `synced` for the previous question's handwriting sync.
 public struct HandwritingSyncBadge: View {
     private let manager = HandwritingSyncManager.shared
 

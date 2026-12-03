@@ -1503,8 +1503,119 @@ final class LearningOSTests: XCTestCase {
 
         // 3. Empty handwriting drawing MUST NOT trigger sync (stays .idle)
         XCTAssertFalse(HandwritingSyncManager.shouldSync(drawing: PKDrawing()))
-        let syncMgr = HandwritingSyncManager()
-        syncMgr.enqueue(drawing: PKDrawing(), scope: "https://47.95.10.128|u1|ei", questionUUID: "q-1", slot: "overlay")
+        XCTAssertEqual(HandwritingSyncManager.defaultDepartureDelaySeconds, 15.0, accuracy: 0.001)
+    }
+
+    private func makeNonEmptyTestDrawing(offsetX: CGFloat = 10) -> PKDrawing {
+        let ink = PKInk(.pen, color: .black)
+        let p0 = PKStrokePoint(location: CGPoint(x: offsetX, y: 10), timeOffset: 0, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        let p1 = PKStrokePoint(location: CGPoint(x: offsetX + 40, y: 35), timeOffset: 0.1, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        let path = PKStrokePath(controlPoints: [p0, p1], creationDate: Date())
+        return PKDrawing(strokes: [PKStroke(ink: ink, path: path)])
+    }
+
+    @MainActor
+    func testHandwritingDelayedQueuePreviousIndicatorAndExamFullFlush() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let store = PencilDraftStore(directoryURL: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var uploaded: [(questionUUID: String, slot: String)] = []
+            func append(_ q: String, _ s: String) {
+                lock.lock(); defer { lock.unlock() }
+                uploaded.append((q, s))
+            }
+            func snapshot() -> [(questionUUID: String, slot: String)] {
+                lock.lock(); defer { lock.unlock() }
+                return uploaded
+            }
+        }
+        let recorder = Recorder()
+
+        let syncMgr = HandwritingSyncManager(
+            authTokenProvider: { "test-token" },
+            retryDelaysSeconds: [0],
+            uploadHandler: { _, questionUUID, fields, _ in
+                recorder.append(questionUUID, fields["slot"] ?? "")
+            }
+        )
+
+        let practiceScope = "https://47.95.10.128|u1|ei"
+        let q1Drawing = makeNonEmptyTestDrawing(offsetX: 10)
+
+        // 1. Departing 0-ink question triggers zero uploads and shows idle
+        syncMgr.enqueueQuestionDeparture(
+            scope: practiceScope,
+            questionUUID: "q-empty",
+            overlayDrawing: PKDrawing(),
+            delaySeconds: 0.05,
+            store: store
+        )
+        try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(syncMgr.state, .idle)
+        XCTAssertTrue(recorder.snapshot().isEmpty)
+
+        // 2. Departing written Q1 waits for delay, then uploads and marks Q1 synced;
+        //    switching away from empty Q2 before Q1 finishes sets badge to idle (previous question = Q2),
+        //    while Q1 still uploads cleanly in the background queue.
+        syncMgr.enqueueQuestionDeparture(
+            scope: practiceScope,
+            questionUUID: "q-1",
+            overlayDrawing: q1Drawing,
+            delaySeconds: 0.15,
+            store: store
+        )
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(syncMgr.pendingDelayedCount, 1)
+        XCTAssertEqual(syncMgr.state, .idle)
+
+        // Now leave empty Q2 -> badge switches to Q2 (idle), Q1 remains queued
+        syncMgr.enqueueQuestionDeparture(
+            scope: practiceScope,
+            questionUUID: "q-2-empty",
+            overlayDrawing: PKDrawing(),
+            delaySeconds: 0.15,
+            store: store
+        )
+        try await Task.sleep(for: .milliseconds(260))
+        XCTAssertEqual(syncMgr.state, .idle, "Badge must track previous question (q-2-empty), not q-1")
+        XCTAssertEqual(syncMgr.stateForQuestion(scope: practiceScope, questionUUID: "q-1"), .synced)
+        XCTAssertEqual(recorder.snapshot().map(\.questionUUID), ["q-1"])
+
+        // 3. Exam submit immediately flushes ALL non-empty unsynced questions across the paper (0s delay),
+        //    cancels pending 15s timers, and skips 0-ink questions.
+        let paperUUID = "paper-abc"
+        let examScope = "https://47.95.10.128|u1|ei|paper_\(paperUUID)"
+        let examQ1 = makeNonEmptyTestDrawing(offsetX: 15)
+        let examQ3 = makeNonEmptyTestDrawing(offsetX: 25)
+        await store.saveOverlayDrawing(examQ1, scope: examScope, questionUUID: "eq-1")
+        // eq-2 has 0 ink
+        await store.saveOverlayDrawing(examQ3, scope: examScope, questionUUID: "eq-3")
+
+        // Queue eq-1 with full 15s delay, then submit immediately
+        syncMgr.enqueueQuestionDeparture(
+            scope: examScope,
+            questionUUID: "eq-1",
+            overlayDrawing: examQ1,
+            delaySeconds: 15.0,
+            store: store
+        )
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(syncMgr.pendingDelayedCount, 1)
+
+        await syncMgr.flushExamPaperNow(
+            scope: examScope,
+            paperUUID: paperUUID,
+            questionUUIDs: ["eq-1", "eq-2", "eq-3"],
+            currentQuestionUUID: "eq-3",
+            currentOverlay: examQ3,
+            store: store
+        )
+        XCTAssertEqual(syncMgr.pendingDelayedCount, 0)
+        XCTAssertEqual(syncMgr.state, .synced)
+        let examUploaded = recorder.snapshot().map(\.questionUUID).filter { $0.hasPrefix("eq-") }
+        XCTAssertEqual(examUploaded, ["eq-1", "eq-3"], "Exam submit must flush eq-1 & eq-3 and skip 0-ink eq-2")
     }
 }

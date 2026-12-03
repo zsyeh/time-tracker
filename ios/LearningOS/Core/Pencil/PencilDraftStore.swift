@@ -562,26 +562,6 @@ public actor PencilDraftStore {
         let hasStrokes = !drawing.strokes.isEmpty
         let data = hasStrokes ? drawing.dataRepresentation() : nil
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: "overlay.pkdrawing")
-        if enableRemoteSync {
-            if hasStrokes {
-                Task { @MainActor in
-                    HandwritingSyncManager.shared.enqueue(
-                        drawing: drawing,
-                        scope: scope,
-                        questionUUID: questionUUID,
-                        slot: "overlay"
-                    )
-                }
-            } else {
-                Task { @MainActor in
-                    HandwritingSyncManager.shared.cancelPending(
-                        scope: scope,
-                        questionUUID: questionUUID,
-                        slot: "overlay"
-                    )
-                }
-            }
-        }
     }
 
     public func loadScratchpadPage(scope: String, questionUUID: String, pageIndex: Int) -> PKDrawing {
@@ -599,26 +579,40 @@ public actor PencilDraftStore {
         let hasStrokes = !drawing.strokes.isEmpty
         let data = hasStrokes ? drawing.dataRepresentation() : nil
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: filename)
-        if enableRemoteSync {
-            if hasStrokes {
-                Task { @MainActor in
-                    HandwritingSyncManager.shared.enqueue(
-                        drawing: drawing,
-                        scope: scope,
-                        questionUUID: questionUUID,
-                        slot: "scratchpad_\(page)"
-                    )
-                }
-            } else {
-                Task { @MainActor in
-                    HandwritingSyncManager.shared.cancelPending(
-                        scope: scope,
-                        questionUUID: questionUUID,
-                        slot: "scratchpad_\(page)"
-                    )
-                }
-            }
+    }
+
+    /// Loads all non-empty drawings stored locally for a question (overlay + any scratchpad_page_N files).
+    /// Returns empty array if the user has never written any strokes on this question.
+    public func loadNonEmptyDrawings(scope: String, questionUUID: String, includeOverlay: Bool = true) -> [(slot: String, drawing: PKDrawing)] {
+        let dir = localQuestionDir(scope: scope, questionUUID: questionUUID)
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return []
         }
+        var result: [(slot: String, drawing: PKDrawing)] = []
+        let sorted = entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for fileURL in sorted {
+            let name = fileURL.lastPathComponent
+            let slot: String?
+            if includeOverlay && name == "overlay.pkdrawing" {
+                slot = "overlay"
+            } else if name.hasPrefix("scratchpad_page_") && name.hasSuffix(".pkdrawing") {
+                let rawIdx = name
+                    .dropFirst("scratchpad_page_".count)
+                    .dropLast(".pkdrawing".count)
+                slot = rawIdx.isEmpty ? nil : "scratchpad_\(rawIdx)"
+            } else {
+                slot = nil
+            }
+            guard let resolvedSlot = slot,
+                  let data = try? Data(contentsOf: fileURL),
+                  !data.isEmpty,
+                  let drawing = try? PKDrawing(data: data),
+                  !drawing.strokes.isEmpty else {
+                continue
+            }
+            result.append((slot: resolvedSlot, drawing: drawing))
+        }
+        return result
     }
 
     public func loadPortableMeta(scope: String, questionUUID: String) -> PortableDraftMeta? {

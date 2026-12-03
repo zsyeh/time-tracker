@@ -499,7 +499,15 @@ public struct QuestionWorkspaceView: View {
             }
         }
         .onDisappear {
+            let departingUUID = questionUUID
+            let departingDrawing = resolvedLiveOverlayDrawing()
+            let scope = draftScope
             flushOverlaySaveImmediately()
+            HandwritingSyncManager.shared.enqueueQuestionDeparture(
+                scope: scope,
+                questionUUID: departingUUID,
+                overlayDrawing: departingDrawing
+            )
             timerEngine.pauseAndStop()
         }
     }
@@ -1393,6 +1401,7 @@ public struct QuestionWorkspaceView: View {
     // MARK: - Core Data & Offline Lazy Loading
 
     private func loadQuestion() async {
+        HandwritingSyncManager.shared.cancelPendingDelayIfReentered(scope: draftScope, questionUUID: questionUUID)
         isLoading = true
         showAnswer = false
         viewedAnswerBeforeSubmit = false
@@ -2006,7 +2015,16 @@ public struct QuestionWorkspaceView: View {
 
     private func switchQuestion(to uuid: String) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let departingUUID = questionUUID
+        let departingDrawing = resolvedLiveOverlayDrawing()
+        let scope = draftScope
         flushOverlaySaveImmediately()
+        HandwritingSyncManager.shared.enqueueQuestionDeparture(
+            scope: scope,
+            questionUUID: departingUUID,
+            overlayDrawing: departingDrawing
+        )
+        HandwritingSyncManager.shared.cancelPendingDelayIfReentered(scope: scope, questionUUID: uuid)
         timerEngine.pauseAndStop()
         isAnswerPanelExpanded = false
         questionUUID = uuid

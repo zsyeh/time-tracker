@@ -335,6 +335,7 @@ public struct PaperExamRunnerView: View {
     @State private var loadError: String?
     @State private var itemLoadGeneration: Int = 0
     @State private var localFallbackStartedAt: Date? = nil
+    @State private var didFlushOnExit: Bool = false
 
     // Apple Pencil overlay state (auto-synced to VPS via PencilDraftStore -> HandwritingSyncManager)
     @State private var pencilController = PencilToolController()
@@ -809,7 +810,19 @@ public struct PaperExamRunnerView: View {
     }
 
     private func flushBeforeExit() {
+        guard !didFlushOnExit else { return }
+        didFlushOnExit = true
+        let departingUUID = currentItem?.resolvedQuestionUUID
+        let departingDrawing = overlayDrawing
+        let scope = draftScope
         flushOverlaySaveImmediately()
+        if !isCompleted, let departingUUID, !departingUUID.isEmpty {
+            HandwritingSyncManager.shared.enqueueQuestionDeparture(
+                scope: scope,
+                questionUUID: departingUUID,
+                overlayDrawing: departingDrawing
+            )
+        }
         if let item = currentItem, userAnswerDraft != savedAnswerDraft {
             autoSaveTask?.cancel()
             Task { await saveItemAnswer(item) }
@@ -839,7 +852,20 @@ public struct PaperExamRunnerView: View {
 
     private func switchPosition(to newPos: Int) {
         guard newPos != selectedPos else { return }
+        let departingUUID = currentItem?.resolvedQuestionUUID
+        let departingDrawing = overlayDrawing
+        let scope = draftScope
         flushOverlaySaveImmediately()
+        if let departingUUID, !departingUUID.isEmpty {
+            HandwritingSyncManager.shared.enqueueQuestionDeparture(
+                scope: scope,
+                questionUUID: departingUUID,
+                overlayDrawing: departingDrawing
+            )
+        }
+        if let targetUUID = orderedItems.first(where: { $0.position == newPos })?.resolvedQuestionUUID, !targetUUID.isEmpty {
+            HandwritingSyncManager.shared.cancelPendingDelayIfReentered(scope: scope, questionUUID: targetUUID)
+        }
         if let item = currentItem, userAnswerDraft != savedAnswerDraft {
             autoSaveTask?.cancel()
             Task { await saveItemAnswer(item) }
@@ -855,6 +881,7 @@ public struct PaperExamRunnerView: View {
     }
 
     private func loadPaper() async {
+        didFlushOnExit = false
         loadError = nil
         do {
             var loaded = try await APIClient.shared.request(
@@ -913,6 +940,7 @@ public struct PaperExamRunnerView: View {
 
         let uuid = item.resolvedQuestionUUID
         let scope = draftScope
+        HandwritingSyncManager.shared.cancelPendingDelayIfReentered(scope: scope, questionUUID: uuid)
         let loadedDrawing = await PencilDraftStore.shared.loadOverlayDrawing(scope: scope, questionUUID: uuid)
         guard gen == itemLoadGeneration else { return }
         overlayDrawing = loadedDrawing
@@ -1077,9 +1105,26 @@ public struct PaperExamRunnerView: View {
     }
 
     private func completePaper() async {
-        flushOverlaySaveImmediately()
+        overlaySaveTask?.cancel()
+        let curUUID = currentItem?.resolvedQuestionUUID
+        let curDrawing = overlayDrawing
+        let scope = draftScope
+        let allQuestionUUIDs = orderedItems.map(\.resolvedQuestionUUID)
+        if let curUUID, !curUUID.isEmpty {
+            await PencilDraftStore.shared.saveOverlayDrawing(curDrawing, scope: scope, questionUUID: curUUID)
+        }
         if let item = currentItem, userAnswerDraft != savedAnswerDraft {
             await saveItemAnswer(item)
+        }
+        // Immediately flush all non-empty unsynced drawings across the entire exam paper (0s delay).
+        Task {
+            await HandwritingSyncManager.shared.flushExamPaperNow(
+                scope: scope,
+                paperUUID: paperUUID,
+                questionUUIDs: allQuestionUUIDs,
+                currentQuestionUUID: curUUID,
+                currentOverlay: curDrawing
+            )
         }
         _ = try? await APIClient.shared.request(
             ExamPaperSummary.self,
