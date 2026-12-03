@@ -1219,6 +1219,8 @@ public struct ExamPaperSummary: Codable, Identifiable {
     public let durationMinutes: Int?
     public let totalScore: Double?
     public let earnedScore: Double?
+    public let hasGrading: Bool?
+    public let gradingDate: String?
     public let startedAt: String?
     public let completedAt: String?
     public let createdAt: String?
@@ -1233,13 +1235,247 @@ public struct ExamPaperSummary: Codable, Identifiable {
         case durationMinutes = "duration_minutes"
         case totalScore = "total_score"
         case earnedScore = "earned_score"
+        case hasGrading = "has_grading"
+        case gradingDate = "grading_date"
         case startedAt = "started_at"
         case completedAt = "completed_at"
         case createdAt = "created_at"
         case questionCount = "question_count"
     }
 
-    public var displayName: String { title ?? blueprintTitle ?? String(uuid.prefix(8)) }
+    public var displayName: String {
+        if let gt = parsedGrading?.title, !gt.isEmpty { return gt }
+        return title ?? blueprintTitle ?? String(uuid.prefix(8))
+    }
+
+    public var parsedGrading: ExamGradingReport? {
+        ExamGradingReport.parse(from: grading)
+    }
+
+    public var resolvedEarnedScore: Double? {
+        if let gs = parsedGrading?.score { return gs }
+        if let es = earnedScore { return es }
+        if let items, items.contains(where: { $0.selfScore != nil }) {
+            return items.reduce(0.0) { $0 + ($1.selfScore ?? 0) }
+        }
+        return nil
+    }
+
+    public var resolvedTotalScore: Double? {
+        if let gm = parsedGrading?.maximum, gm > 0 { return gm }
+        if let ts = totalScore, ts > 0 { return ts }
+        if let items, !items.isEmpty {
+            let sum = items.reduce(0.0) { $0 + ($1.score ?? 0) }
+            if sum > 0 { return sum }
+        }
+        return nil
+    }
+
+    public var hasAnyGradingData: Bool {
+        hasGrading == true || parsedGrading != nil
+    }
+}
+
+public enum ExamScoreFormatter {
+    public static func format(_ value: Double) -> String {
+        let rounded = (value * 10).rounded() / 10
+        if abs(rounded - rounded.rounded()) < 0.001 {
+            return String(Int(rounded.rounded()))
+        }
+        return String(format: "%.1f", rounded)
+    }
+
+    public static func fraction(earned: Double?, maximum: Double?) -> String? {
+        guard let maxVal = maximum, maxVal > 0 else {
+            return earned.map { "\(format($0))分" }
+        }
+        if let earned {
+            return "\(format(earned))/\(format(maxVal))"
+        }
+        return "-/\(format(maxVal))"
+    }
+}
+
+public enum ExamGradingVerdict: String, Hashable {
+    case correct
+    case partial
+    case incorrect
+    case incomplete
+    case ungraded
+
+    public var label: String {
+        switch self {
+        case .correct: return "正确"
+        case .partial: return "部分"
+        case .incorrect: return "错误"
+        case .incomplete: return "未做"
+        case .ungraded: return "未评"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .correct: return "checkmark.circle.fill"
+        case .partial: return "circle.lefthalf.filled"
+        case .incorrect: return "xmark.circle.fill"
+        case .incomplete: return "minus.circle.fill"
+        case .ungraded: return "questionmark.circle"
+        }
+    }
+
+    public var isFullCredit: Bool { self == .correct }
+    public var needsAttention: Bool { self == .incorrect || self == .partial || self == .incomplete }
+}
+
+public struct ExamGradingSubject: Identifiable, Hashable {
+    public var id: String { name }
+    public let name: String
+    public let earned: Double
+    public let maximum: Double
+    public var percent: Double { maximum > 0 ? min(100, earned / maximum * 100) : 0 }
+}
+
+public struct ExamGradingItem: Identifiable, Hashable {
+    public var id: Int { position }
+    public let position: Int
+    public let questionUuid: String
+    public let status: String
+    public let userAnswer: String
+    public let reference: String
+    public let note: String
+    public let priority: String
+    public let verification: String
+    public let earned: Double?
+    public let maximum: Double?
+
+    public var verdict: ExamGradingVerdict {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "correct", "right", "full":
+            return .correct
+        case "partial", "half":
+            return .partial
+        case "incorrect", "wrong":
+            return .incorrect
+        case "incomplete", "blank", "unanswered", "skipped":
+            return .incomplete
+        default:
+            if let earned, let maximum, maximum > 0 {
+                if earned >= maximum - 0.001 { return .correct }
+                if earned <= 0.001 { return .incorrect }
+                return .partial
+            }
+            return .ungraded
+        }
+    }
+}
+
+public struct ExamGradingWeakness: Identifiable, Hashable {
+    public var id: String { subject }
+    public let subject: String
+    public let text: String
+}
+
+public struct ExamGradingReport: Hashable {
+    public let title: String?
+    public let examDate: String?
+    public let score: Double?
+    public let maximum: Double?
+    public let actualDurationSeconds: Int?
+    public let summary: String
+    public let strategy: String
+    public let conflicts: [String]
+    public let weaknesses: [ExamGradingWeakness]
+    public let subjects: [ExamGradingSubject]
+    public let items: [ExamGradingItem]
+    public let itemsByPosition: [Int: ExamGradingItem]
+
+    public static func parse(from raw: [String: JSONValue]?) -> ExamGradingReport? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let title = raw["title"]?.stringValue
+        let examDate = raw["exam_date"]?.stringValue
+        let score = raw["score"]?.doubleValue ?? raw["earned"]?.doubleValue
+        let maximum = raw["maximum"]?.doubleValue ?? raw["total"]?.doubleValue ?? raw["max_score"]?.doubleValue
+        let duration = raw["actual_duration_seconds"]?.intValue
+        let summary = raw["summary"]?.stringValue ?? ""
+        let strategy = raw["strategy"]?.stringValue ?? ""
+
+        var conflicts: [String] = []
+        if let arr = raw["conflicts"]?.arrayValue {
+            conflicts = arr.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        } else if let str = raw["conflicts"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            conflicts = [str]
+        }
+
+        var weaknesses: [ExamGradingWeakness] = []
+        if let obj = raw["weaknesses"]?.objectValue {
+            for key in obj.keys.sorted() {
+                if let text = obj[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    weaknesses.append(ExamGradingWeakness(subject: key, text: text))
+                }
+            }
+        } else if let str = raw["weaknesses"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            weaknesses.append(ExamGradingWeakness(subject: "薄弱点诊断", text: str))
+        }
+
+        var subjects: [ExamGradingSubject] = []
+        if let arr = raw["subjects"]?.arrayValue {
+            for entry in arr {
+                guard let o = entry.objectValue else { continue }
+                let name = o["subject"]?.stringValue ?? o["label"]?.stringValue ?? o["name"]?.stringValue ?? ""
+                let earned = o["score"]?.doubleValue ?? o["earned"]?.doubleValue ?? 0
+                let maxVal = o["maximum"]?.doubleValue ?? o["total"]?.doubleValue ?? o["max_score"]?.doubleValue ?? 0
+                if !name.isEmpty && maxVal > 0 {
+                    subjects.append(ExamGradingSubject(name: name, earned: earned, maximum: maxVal))
+                }
+            }
+        } else if let obj = raw["subjects"]?.objectValue {
+            for key in obj.keys.sorted() {
+                guard let o = obj[key]?.objectValue else { continue }
+                let earned = o["score"]?.doubleValue ?? o["earned"]?.doubleValue ?? 0
+                let maxVal = o["maximum"]?.doubleValue ?? o["total"]?.doubleValue ?? o["max_score"]?.doubleValue ?? 0
+                if maxVal > 0 {
+                    subjects.append(ExamGradingSubject(name: key, earned: earned, maximum: maxVal))
+                }
+            }
+        }
+
+        var parsedItems: [ExamGradingItem] = []
+        var byPos: [Int: ExamGradingItem] = [:]
+        if let arr = raw["items"]?.arrayValue {
+            for entry in arr {
+                guard let o = entry.objectValue, let pos = o["position"]?.intValue else { continue }
+                let item = ExamGradingItem(
+                    position: pos,
+                    questionUuid: o["question_uuid"]?.stringValue ?? "",
+                    status: o["status"]?.stringValue ?? "",
+                    userAnswer: o["user_answer"]?.stringValue ?? "",
+                    reference: o["reference"]?.stringValue ?? "",
+                    note: o["note"]?.stringValue ?? "",
+                    priority: o["priority"]?.stringValue ?? "",
+                    verification: o["verification"]?.stringValue ?? "",
+                    earned: o["earned"]?.doubleValue ?? o["score"]?.doubleValue,
+                    maximum: o["maximum"]?.doubleValue ?? o["max_score"]?.doubleValue ?? o["total"]?.doubleValue
+                )
+                parsedItems.append(item)
+                byPos[pos] = item
+            }
+        }
+
+        return ExamGradingReport(
+            title: title,
+            examDate: examDate,
+            score: score,
+            maximum: maximum,
+            actualDurationSeconds: duration,
+            summary: summary,
+            strategy: strategy,
+            conflicts: conflicts,
+            weaknesses: weaknesses,
+            subjects: subjects,
+            items: parsedItems.sorted { $0.position < $1.position },
+            itemsByPosition: byPos
+        )
+    }
 }
 
 public struct ExamPaperQuestionPayload: Codable {
@@ -1323,6 +1559,40 @@ public struct ExamPaperItemPayload: Codable, Identifiable {
     public var resolvedAnswerMarkdown: String { question?.answerMarkdown ?? answerMarkdown ?? "" }
     public var resolvedPromptText: String { question?.promptText ?? "" }
     public var resolvedMasteryState: String { question?.masteryState ?? masteryState ?? result ?? "unattempted" }
+
+    public func resolvedEarnedScore(gradingItem: ExamGradingItem?) -> Double? {
+        gradingItem?.earned ?? selfScore
+    }
+
+    public func resolvedMaxScore(gradingItem: ExamGradingItem?) -> Double? {
+        gradingItem?.maximum ?? score
+    }
+
+    public func resolvedVerdict(gradingItem: ExamGradingItem?) -> ExamGradingVerdict {
+        if let gradingItem, gradingItem.verdict != .ungraded {
+            return gradingItem.verdict
+        }
+        if let sc = selfScore, let maxVal = score, maxVal > 0 {
+            if sc >= maxVal - 0.001 { return .correct }
+            if sc <= 0.001 { return .incorrect }
+            return .partial
+        }
+        switch result {
+        case "correct": return .correct
+        case "incorrect", "review": return .incorrect
+        default: return .ungraded
+        }
+    }
+
+    public func resolvedBriefComment(gradingItem: ExamGradingItem?) -> String {
+        if let note = gradingItem?.note.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            return note
+        }
+        if let selfNote = selfNote?.trimmingCharacters(in: .whitespacesAndNewlines), !selfNote.isEmpty {
+            return selfNote
+        }
+        return ""
+    }
 }
 
 public struct LearningShareItem: Codable, Identifiable, Hashable {

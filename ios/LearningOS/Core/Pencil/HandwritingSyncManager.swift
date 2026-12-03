@@ -1,10 +1,11 @@
+import CryptoKit
 import Foundation
 import Observation
 import PencilKit
 import SwiftUI
 import UIKit
 
-/// Asynchronous background sync manager that uploads ALL Apple Pencil handwriting
+/// Asynchronous background sync manager that uploads ALL non-empty Apple Pencil handwriting
 /// (both normal practice overlays/scratchpads and exam mode drafts) to the VPS
 /// so grading agents can read crisp rendered PNGs directly.
 @MainActor
@@ -29,6 +30,8 @@ public final class HandwritingSyncManager {
     private var debounceTasks: [String: Task<Void, Never>] = [:]
     private var inFlightTasks: [String: Task<Void, Never>] = [:]
     private var generations: [String: Int] = [:]
+    private var syncedContentDigests: [String: String] = [:]
+    private var pendingContentDigests: [String: String] = [:]
 
     public init() {}
 
@@ -58,6 +61,29 @@ public final class HandwritingSyncManager {
         return ParsedScope(workspace: workspace, paperUUID: paperUUID, contextKey: contextKey)
     }
 
+    public static func shouldSync(drawing: PKDrawing) -> Bool {
+        !drawing.strokes.isEmpty
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func cancelPending(scope: String, questionUUID: String, slot: String = "overlay") {
+        let cleanUUID = questionUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUUID.isEmpty else { return }
+        let parsed = Self.parseScope(scope)
+        let key = "\(parsed.workspace.rawValue)|\(parsed.contextKey)|\(cleanUUID)|\(slot)"
+        guard debounceTasks[key] != nil || inFlightTasks[key] != nil else { return }
+        generations[key] = (generations[key] ?? 0) + 1
+        debounceTasks.removeValue(forKey: key)?.cancel()
+        inFlightTasks.removeValue(forKey: key)?.cancel()
+        pendingContentDigests.removeValue(forKey: key)
+        if debounceTasks.isEmpty && inFlightTasks.isEmpty {
+            state = .idle
+        }
+    }
+
     public func enqueue(
         drawing: PKDrawing,
         scope: String,
@@ -66,18 +92,35 @@ public final class HandwritingSyncManager {
     ) {
         let cleanUUID = questionUUID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanUUID.isEmpty else { return }
-        guard let token = APIClient.shared.authToken, !token.isEmpty else { return }
+
+        // Never sync empty drawings (user has not written on this question).
+        guard Self.shouldSync(drawing: drawing) else {
+            cancelPending(scope: scope, questionUUID: cleanUUID, slot: slot)
+            return
+        }
 
         let parsed = Self.parseScope(scope)
         let key = "\(parsed.workspace.rawValue)|\(parsed.contextKey)|\(cleanUUID)|\(slot)"
+
+        guard let token = APIClient.shared.authToken, !token.isEmpty else { return }
+
+        let drawingData = drawing.dataRepresentation()
+        guard !drawingData.isEmpty else { return }
+        let digest = Self.sha256Hex(drawingData)
+
+        // Skip redundant sync if identical strokes were already synced or queued (e.g. exit flush without new writing).
+        if syncedContentDigests[key] == digest || pendingContentDigests[key] == digest {
+            return
+        }
+
         let nextGen = (generations[key] ?? 0) + 1
         generations[key] = nextGen
+        pendingContentDigests[key] = digest
 
         debounceTasks[key]?.cancel()
         inFlightTasks[key]?.cancel()
         state = .syncing
 
-        let drawingData = drawing.strokes.isEmpty ? Data() : drawing.dataRepresentation()
         let strokeCount = drawing.strokes.count
         let drawingSnapshot = drawing
 
@@ -88,6 +131,7 @@ public final class HandwritingSyncManager {
             self.startUpload(
                 key: key,
                 generation: nextGen,
+                digest: digest,
                 parsed: parsed,
                 questionUUID: cleanUUID,
                 slot: slot,
@@ -101,6 +145,7 @@ public final class HandwritingSyncManager {
     private func startUpload(
         key: String,
         generation: Int,
+        digest: String,
         parsed: ParsedScope,
         questionUUID: String,
         slot: String,
@@ -141,24 +186,21 @@ public final class HandwritingSyncManager {
                 fields["paper_uuid"] = paperUUID
             }
 
-            var files: [APIClient.MultipartFilePart] = []
-            if strokeCount > 0 {
-                if !drawingData.isEmpty {
-                    files.append(APIClient.MultipartFilePart(
-                        fieldName: "drawing_data",
-                        filename: "\(slot).pkdrawing",
-                        mimeType: "application/octet-stream",
-                        data: drawingData
-                    ))
-                }
-                if !renderedPayload.png.isEmpty {
-                    files.append(APIClient.MultipartFilePart(
-                        fieldName: "preview_png",
-                        filename: "\(slot).png",
-                        mimeType: "image/png",
-                        data: renderedPayload.png
-                    ))
-                }
+            var files: [APIClient.MultipartFilePart] = [
+                APIClient.MultipartFilePart(
+                    fieldName: "drawing_data",
+                    filename: "\(slot).pkdrawing",
+                    mimeType: "application/octet-stream",
+                    data: drawingData
+                ),
+            ]
+            if !renderedPayload.png.isEmpty {
+                files.append(APIClient.MultipartFilePart(
+                    fieldName: "preview_png",
+                    filename: "\(slot).png",
+                    mimeType: "image/png",
+                    data: renderedPayload.png
+                ))
             }
 
             let backoffSeconds: [UInt64] = [0, 3, 8]
@@ -187,6 +229,10 @@ public final class HandwritingSyncManager {
 
             guard self.generations[key] == generation else { return }
             self.inFlightTasks.removeValue(forKey: key)
+            self.pendingContentDigests.removeValue(forKey: key)
+            if succeeded {
+                self.syncedContentDigests[key] = digest
+            }
 
             if !self.debounceTasks.isEmpty || !self.inFlightTasks.isEmpty {
                 self.state = .syncing

@@ -1445,4 +1445,66 @@ final class LearningOSTests: XCTestCase {
         XCTAssertEqual(detail.isFavorite, true)
         XCTAssertEqual(detail.documentTitle, "892模电")
     }
+
+    @MainActor
+    func testExamGradingParsingAndEmptyHandwritingSkipsSync() throws {
+        // 1. Exact backend /api/drill/papers/<uuid>/review/ payload schema (earned_score lives inside grading!)
+        let reviewJSON = """
+        {
+          "uuid": "f2ab8798-0000-0000-0000-000000000001",
+          "title": "电子信息 · 3 小时标准训练",
+          "status": "completed",
+          "duration_minutes": 180,
+          "total_score": 150,
+          "grading": {
+            "title": "892第一次完整模拟考试",
+            "exam_date": "2026-11-24",
+            "score": 76.5,
+            "maximum": 150,
+            "actual_duration_seconds": 4200,
+            "summary": "整体稳健",
+            "strategy": "复习电路",
+            "conflicts": ["第8题选项核实"],
+            "weaknesses": {"电路原理": "参考方向易错"},
+            "subjects": [{"subject": "电路原理", "score": 12.5, "maximum": 30}],
+            "items": [
+              {"position": 1, "question_uuid": "q-1", "status": "correct", "user_answer": "A", "reference": "A", "note": "推导严谨", "priority": "P2", "verification": "已核对", "earned": 3, "maximum": 3},
+              {"position": 2, "question_uuid": "q-2", "status": "incorrect", "user_answer": "B", "reference": "C", "note": "译码器输出低有效\\n需要重写真值表", "priority": "P0", "verification": "原图核实", "earned": 0, "maximum": 3}
+            ]
+          },
+          "items": [
+            {"position": 1, "score": 3, "question": {"uuid": "q-1", "display_label": "Question 01", "document": "892数电", "topic": "组合逻辑", "question_assets": []}},
+            {"position": 2, "score": 3, "question": {"uuid": "q-2", "display_label": "Question 02", "document": "892数电", "topic": "译码器", "question_assets": []}}
+          ]
+        }
+        """
+        let paper = try JSONDecoder().decode(ExamPaperSummary.self, from: Data(reviewJSON.utf8))
+        XCTAssertEqual(paper.displayName, "892第一次完整模拟考试")
+        XCTAssertEqual(paper.resolvedEarnedScore ?? -1, 76.5, accuracy: 0.001)
+        XCTAssertEqual(paper.resolvedTotalScore ?? -1, 150, accuracy: 0.001)
+
+        let report = try XCTUnwrap(paper.parsedGrading)
+        XCTAssertEqual(report.subjects.count, 1)
+        XCTAssertEqual(report.subjects.first?.maximum, 30)
+        XCTAssertEqual(report.conflicts, ["第8题选项核实"])
+        XCTAssertEqual(report.weaknesses.first?.subject, "电路原理")
+
+        let q1 = try XCTUnwrap(paper.items?.first(where: { $0.position == 1 }))
+        let q2 = try XCTUnwrap(paper.items?.first(where: { $0.position == 2 }))
+        XCTAssertEqual(q1.resolvedVerdict(gradingItem: report.itemsByPosition[1]), .correct)
+        XCTAssertEqual(q2.resolvedVerdict(gradingItem: report.itemsByPosition[2]), .incorrect)
+        XCTAssertEqual(ExamScoreFormatter.fraction(earned: q1.resolvedEarnedScore(gradingItem: report.itemsByPosition[1]), maximum: q1.resolvedMaxScore(gradingItem: report.itemsByPosition[1])), "3/3")
+        XCTAssertEqual(ExamScoreFormatter.fraction(earned: q2.resolvedEarnedScore(gradingItem: report.itemsByPosition[2]), maximum: q2.resolvedMaxScore(gradingItem: report.itemsByPosition[2])), "0/3")
+        XCTAssertEqual(ExamScoreFormatter.fraction(earned: 76.5, maximum: 150), "76.5/150")
+
+        // 2. RichGradingTextView uses fast native Text for plain multiline notes and auto-height KaTeX for math
+        XCTAssertFalse(RichGradingTextView.needsKaTeXWebView("第一行评语\n第二行详细说明，无公式"))
+        XCTAssertTrue(RichGradingTextView.needsKaTeXWebView("公式 $V_{CC} = 12\\text{V}$ 推导正确"))
+
+        // 3. Empty handwriting drawing MUST NOT trigger sync (stays .idle)
+        XCTAssertFalse(HandwritingSyncManager.shouldSync(drawing: PKDrawing()))
+        let syncMgr = HandwritingSyncManager()
+        syncMgr.enqueue(drawing: PKDrawing(), scope: "https://47.95.10.128|u1|ei", questionUUID: "q-1", slot: "overlay")
+        XCTAssertEqual(syncMgr.state, .idle)
+    }
 }

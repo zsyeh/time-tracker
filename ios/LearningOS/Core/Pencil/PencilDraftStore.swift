@@ -559,16 +559,27 @@ public actor PencilDraftStore {
     }
 
     public func saveOverlayDrawing(_ drawing: PKDrawing, scope: String, questionUUID: String) {
-        let data = drawing.strokes.isEmpty ? nil : drawing.dataRepresentation()
+        let hasStrokes = !drawing.strokes.isEmpty
+        let data = hasStrokes ? drawing.dataRepresentation() : nil
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: "overlay.pkdrawing")
         if enableRemoteSync {
-            Task { @MainActor in
-                HandwritingSyncManager.shared.enqueue(
-                    drawing: drawing,
-                    scope: scope,
-                    questionUUID: questionUUID,
-                    slot: "overlay"
-                )
+            if hasStrokes {
+                Task { @MainActor in
+                    HandwritingSyncManager.shared.enqueue(
+                        drawing: drawing,
+                        scope: scope,
+                        questionUUID: questionUUID,
+                        slot: "overlay"
+                    )
+                }
+            } else {
+                Task { @MainActor in
+                    HandwritingSyncManager.shared.cancelPending(
+                        scope: scope,
+                        questionUUID: questionUUID,
+                        slot: "overlay"
+                    )
+                }
             }
         }
     }
@@ -585,16 +596,27 @@ public actor PencilDraftStore {
     public func saveScratchpadPage(_ drawing: PKDrawing, scope: String, questionUUID: String, pageIndex: Int) {
         let page = max(0, pageIndex)
         let filename = "scratchpad_page_\(page).pkdrawing"
-        let data = drawing.strokes.isEmpty ? nil : drawing.dataRepresentation()
+        let hasStrokes = !drawing.strokes.isEmpty
+        let data = hasStrokes ? drawing.dataRepresentation() : nil
         saveMirrorFile(data: data, scope: scope, questionUUID: questionUUID, filename: filename)
         if enableRemoteSync {
-            Task { @MainActor in
-                HandwritingSyncManager.shared.enqueue(
-                    drawing: drawing,
-                    scope: scope,
-                    questionUUID: questionUUID,
-                    slot: "scratchpad_\(page)"
-                )
+            if hasStrokes {
+                Task { @MainActor in
+                    HandwritingSyncManager.shared.enqueue(
+                        drawing: drawing,
+                        scope: scope,
+                        questionUUID: questionUUID,
+                        slot: "scratchpad_\(page)"
+                    )
+                }
+            } else {
+                Task { @MainActor in
+                    HandwritingSyncManager.shared.cancelPending(
+                        scope: scope,
+                        questionUUID: questionUUID,
+                        slot: "scratchpad_\(page)"
+                    )
+                }
             }
         }
     }

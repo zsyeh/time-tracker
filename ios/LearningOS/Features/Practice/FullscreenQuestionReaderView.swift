@@ -107,12 +107,15 @@ public struct FullscreenQuestionReaderView: View {
     public var onRetryLoadQuestion: (() -> Void)? = nil
     public var isLoadingAnswerImages: Bool = false
     public var isAnswerLocked: Bool = false
+    public var isExamMode: Bool = false
     @Binding public var overlayDrawing: PKDrawing
     public var drawingRevision: Int = 0
     @Bindable public var pencilController: PencilToolController
     public let timerEngine: WallTimerEngine?
     public var customTimerBadge: AnyView? = nil
+    public var examScoreBadge: AnyView? = nil
     public var examTopBarTrailing: AnyView? = nil
+    public var answerHeaderBanner: AnyView? = nil
     public var onTitleTap: (() -> Void)? = nil
     public var onDismissRequested: (() -> Void)? = nil
     @Binding public var showAnswer: Bool
@@ -234,44 +237,50 @@ public struct FullscreenQuestionReaderView: View {
                 .allowsHitTesting(!effectiveShowAnswer)
 
                 if effectiveShowAnswer {
-                    Group {
-                        if isLoadingAnswerImages && answerImages.isEmpty {
-                            ProgressView("加载答案解析图…")
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if !answerImages.isEmpty {
-                            VStack(spacing: 0) {
-                                AnnotatedQuestionCanvas(
-                                    images: answerImages,
-                                    overlayDrawing: .constant(PKDrawing()),
-                                    drawingRevision: 0,
-                                    controller: pencilController,
-                                    externalZoomMultiplier: zoomScale,
-                                    externalZoomCommandRevision: externalZoomCommandRevision,
-                                    bottomContentInset: 48,
-                                    allowDrawing: false,
-                                    isActiveSurface: false,
-                                    onOverlayChanged: { _ in }
-                                )
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 0) {
+                        if let answerHeaderBanner {
+                            answerHeaderBanner
+                            Divider()
+                        }
+                        Group {
+                            if isLoadingAnswerImages && answerImages.isEmpty {
+                                ProgressView("加载答案解析图…")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if !answerImages.isEmpty {
+                                VStack(spacing: 0) {
+                                    AnnotatedQuestionCanvas(
+                                        images: answerImages,
+                                        overlayDrawing: .constant(PKDrawing()),
+                                        drawingRevision: 0,
+                                        controller: pencilController,
+                                        externalZoomMultiplier: zoomScale,
+                                        externalZoomCommandRevision: externalZoomCommandRevision,
+                                        bottomContentInset: 48,
+                                        allowDrawing: false,
+                                        isActiveSurface: false,
+                                        onOverlayChanged: { _ in }
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                                if let md = detail?.answerMarkdown, !md.isEmpty {
-                                    Divider()
-                                    KaTeXMarkdownView(markdown: md)
-                                        .frame(height: 220)
-                                        .padding(.horizontal, 16)
+                                    if let md = detail?.answerMarkdown, !md.isEmpty {
+                                        Divider()
+                                        KaTeXMarkdownView(markdown: md)
+                                            .frame(height: 220)
+                                            .padding(.horizontal, 16)
+                                    }
                                 }
+                            } else if let md = detail?.answerMarkdown, !md.isEmpty {
+                                ScrollView {
+                                    KaTeXMarkdownView(markdown: md)
+                                        .frame(minHeight: 320)
+                                        .padding(16)
+                                }
+                            } else {
+                                Text("本题暂无答案解析。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
-                        } else if let md = detail?.answerMarkdown, !md.isEmpty {
-                            ScrollView {
-                                KaTeXMarkdownView(markdown: md)
-                                    .frame(minHeight: 320)
-                                    .padding(16)
-                            }
-                        } else {
-                            Text("本题暂无答案解析。")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
                     .background(Color(uiColor: .systemBackground))
@@ -329,7 +338,11 @@ public struct FullscreenQuestionReaderView: View {
                             .layoutPriority(0)
                     }
 
-                    if let state = detail?.latestResult {
+                    if isExamMode {
+                        if let examScoreBadge {
+                            examScoreBadge
+                        }
+                    } else if let state = detail?.latestResult {
                         QuestionStateBadge(state: state, overdue: detail?.reviewOverdue == true)
                     }
 
@@ -337,7 +350,7 @@ public struct FullscreenQuestionReaderView: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
-                            if isEnabled(.prevNext) {
+                            if isExamMode || isEnabled(.prevNext) {
                                 Button { dispatchAction(.previous) } label: { Image(systemName: "chevron.left") }
                                     .buttonStyle(.bordered).controlSize(.mini)
                                     .disabled(!canGoPrevious)
@@ -349,7 +362,7 @@ public struct FullscreenQuestionReaderView: View {
                                     .keyboardShortcut(.rightArrow, modifiers: [])
                             }
 
-                            if isEnabled(.answer) {
+                            if isExamMode || isEnabled(.answer) {
                                 Button {
                                     guard !isAnswerLocked else { return }
                                     flushLiveDrawingIfNeeded()
@@ -368,7 +381,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .keyboardShortcut("a", modifiers: [])
                             }
 
-                            if isEnabled(.zoom) {
+                            if !isExamMode && isEnabled(.zoom) {
                                 HStack(spacing: 1) {
                                     Button {
                                         updateZoomScale(zoomScale - 0.10, fromUserButton: true)
@@ -398,7 +411,7 @@ public struct FullscreenQuestionReaderView: View {
                                 }
                             }
 
-                            if isEnabled(.zoomLock) {
+                            if isExamMode || isEnabled(.zoomLock) {
                                 Button {
                                     pencilController.toggleZoomLocked()
                                 } label: {
@@ -422,7 +435,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .keyboardShortcut("l", modifiers: [])
                             }
 
-                            if isEnabled(.copyAnnotated) {
+                            if !isExamMode && isEnabled(.copyAnnotated) {
                                 Button { dispatchAction(.copyAnnotatedImage) } label: {
                                     Label("复制含批注", systemImage: "doc.on.clipboard")
                                         .font(.caption2.weight(.semibold))
@@ -431,7 +444,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .help("复制原题 + 手写批注高清图到剪贴板")
                             }
 
-                            if isEnabled(.copyCleanImage) {
+                            if !isExamMode && isEnabled(.copyCleanImage) {
                                 Button { dispatchAction(.copyImage) } label: {
                                     Label("复制题图", systemImage: "doc.on.doc")
                                         .font(.caption2.weight(.medium))
@@ -440,7 +453,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .help("仅复制原题高清图")
                             }
 
-                            if isEnabled(.exportDraft) {
+                            if !isExamMode && isEnabled(.exportDraft) {
                                 Button { dispatchAction(.exportDraft) } label: {
                                     Label(pencilController.draftExportDestination.shortLabel, systemImage: pencilController.draftExportDestination.systemImage)
                                         .font(.caption2.weight(.semibold))
@@ -448,7 +461,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .buttonStyle(.bordered).controlSize(.mini)
                             }
 
-                            if isEnabled(.favorite) {
+                            if (!isExamMode && isEnabled(.favorite)) || (isExamMode && !isAnswerLocked) {
                                 Button { dispatchAction(.toggleFavorite) } label: {
                                     Image(systemName: isFavorite ? "star.fill" : "star")
                                         .foregroundStyle(isFavorite ? .orange : .primary)
@@ -457,7 +470,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .keyboardShortcut("f", modifiers: [])
                             }
 
-                            if isEnabled(.undoVerdict) {
+                            if !isExamMode && isEnabled(.undoVerdict) {
                                 Button { dispatchAction(.undo) } label: {
                                     Image(systemName: "arrow.uturn.backward")
                                 }
@@ -466,7 +479,7 @@ public struct FullscreenQuestionReaderView: View {
                                 .keyboardShortcut("u", modifiers: [])
                             }
 
-                            if isEnabled(.verdictButtons) {
+                            if !isExamMode && isEnabled(.verdictButtons) {
                                 Button { dispatchAction(.mastered) } label: {
                                     Text("掌握")
                                         .font(.caption2.weight(.semibold))
@@ -495,7 +508,7 @@ public struct FullscreenQuestionReaderView: View {
 
                     HandwritingSyncBadge()
 
-                    if isEnabled(.timer) {
+                    if isExamMode || isEnabled(.timer) {
                         if let customTimerBadge {
                             customTimerBadge
                         } else if let timerEngine {
@@ -507,47 +520,49 @@ public struct FullscreenQuestionReaderView: View {
                         examTopBarTrailing
                     }
 
-                    Button {
-                        showCustomizePopover = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .background(Color.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("自定义全屏顶栏按钮")
-                    .popover(isPresented: $showCustomizePopover) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("自定义全屏顶栏按钮")
-                                    .font(.subheadline.weight(.bold))
-                                Spacer()
-                                Button("恢复默认") {
-                                    enabledButtons = Set(FullscreenTopBarButton.defaultEnabled)
-                                    FullscreenTopBarConfigStore.saveEnabled(enabledButtons)
-                                }
-                                .font(.caption)
-                            }
-                            Divider()
-                            ForEach(FullscreenTopBarButton.allCases) { item in
-                                Toggle(item.title, isOn: Binding(
-                                    get: { enabledButtons.contains(item) },
-                                    set: { on in
-                                        if on {
-                                            enabledButtons.insert(item)
-                                        } else {
-                                            enabledButtons.remove(item)
-                                        }
+                    if !isExamMode {
+                        Button {
+                            showCustomizePopover = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 26, height: 26)
+                                .background(Color.primary.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("自定义全屏顶栏按钮")
+                        .popover(isPresented: $showCustomizePopover) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("自定义全屏顶栏按钮")
+                                        .font(.subheadline.weight(.bold))
+                                    Spacer()
+                                    Button("恢复默认") {
+                                        enabledButtons = Set(FullscreenTopBarButton.defaultEnabled)
                                         FullscreenTopBarConfigStore.saveEnabled(enabledButtons)
                                     }
-                                ))
-                                .font(.caption)
+                                    .font(.caption)
+                                }
+                                Divider()
+                                ForEach(FullscreenTopBarButton.allCases) { item in
+                                    Toggle(item.title, isOn: Binding(
+                                        get: { enabledButtons.contains(item) },
+                                        set: { on in
+                                            if on {
+                                                enabledButtons.insert(item)
+                                            } else {
+                                                enabledButtons.remove(item)
+                                            }
+                                            FullscreenTopBarConfigStore.saveEnabled(enabledButtons)
+                                        }
+                                    ))
+                                    .font(.caption)
+                                }
                             }
+                            .padding(14)
+                            .frame(width: 260)
                         }
-                        .padding(14)
-                        .frame(width: 260)
                     }
                 }
                 .padding(.horizontal, 10)
