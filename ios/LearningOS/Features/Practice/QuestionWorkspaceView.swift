@@ -1615,14 +1615,30 @@ public struct QuestionWorkspaceView: View {
         }
 
         do {
-            let data = try await OfflineSyncEngine.shared.executeOrEnqueue(
-                method: "POST",
-                path: "/api/drill/questions/\(questionUUID)/attempts/",
-                workspace: workspace,
-                jsonBody: payload,
-                summary: summaryText,
-                idempotencyKey: submissionKey
-            )
+            let data: Data?
+            do {
+                data = try await OfflineSyncEngine.shared.executeOrEnqueue(
+                    method: "POST",
+                    path: "/api/drill/questions/\(questionUUID)/attempts/",
+                    workspace: workspace,
+                    jsonBody: payload,
+                    summary: summaryText,
+                    idempotencyKey: submissionKey
+                )
+            } catch APIError.conflict {
+                // Timing conflict or broken timing chain (409): silently ignore timing and auto-submit
+                // with Protocol-2 explicit timing_omit + fresh timing_key.
+                timerEngine.markOmitTiming()
+                let fallbackPayload = WallTimerEngine.stripTimingToOmit(from: payload, freshTimingKey: true)
+                data = try await OfflineSyncEngine.shared.executeOrEnqueue(
+                    method: "POST",
+                    path: "/api/drill/questions/\(questionUUID)/attempts/",
+                    workspace: workspace,
+                    jsonBody: fallbackPayload,
+                    summary: summaryText,
+                    idempotencyKey: submissionKey
+                )
+            }
             if let data {
                 if let resp = try? JSONDecoder().decode(AttemptStateResponse.self, from: data) {
                     applyAttemptResponse(resp)
@@ -1646,6 +1662,7 @@ public struct QuestionWorkspaceView: View {
                 return
             }
 
+            timerEngine.markFinalizedAfterSubmission()
             showToast(result == "correct" ? "已标记掌握" : "已标记待复习")
             if (result == "correct" && sessionStore.autoNextOnMastered) || (result == "review" && sessionStore.autoNextOnReview) {
                 navigateNext()

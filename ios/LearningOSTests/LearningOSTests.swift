@@ -1622,4 +1622,107 @@ final class LearningOSTests: XCTestCase {
         let examUploaded = recorder.snapshot().map(\.questionUUID).filter { $0.hasPrefix("eq-") }
         XCTAssertEqual(examUploaded, ["eq-1", "eq-3"], "Exam submit must flush eq-1 & eq-3 and skip 0-ink eq-2")
     }
+
+    @MainActor
+    func testWallTimerAutoOmitOnConflictBrokenChainAndFastWarmup() throws {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let baseNow = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Freshly created / unclaimed timer (never obtained server lease) -> auto-omits with valid UUIDs
+        let engine = WallTimerEngine()
+        let unclaimedFields = engine.attemptTimingFields(now: baseNow, isOnline: true)
+        XCTAssertEqual(unclaimedFields["timing_protocol"] as? Int, 2)
+        XCTAssertEqual(unclaimedFields["timing_omit"] as? Bool, true)
+        XCTAssertNil(unclaimedFields["time_spent_seconds"])
+        XCTAssertNotNil(UUID(uuidString: unclaimedFields["timing_key"] as? String ?? ""))
+        XCTAssertNotNil(UUID(uuidString: unclaimedFields["timing_owner"] as? String ?? ""))
+
+        // 2. Healthy live server lease during warmup (< 1s elapsed) -> timing_omit=false, NO time_spent_seconds=0
+        let serverKey = UUID().uuidString
+        let warmupRespJSON: [String: Any] = [
+            "protocol": 2,
+            "time_basis": "wall_v1",
+            "timing_key": serverKey,
+            "starts_at": iso.string(from: baseNow.addingTimeInterval(3)),
+            "sequence": 1,
+            "lease_until": iso.string(from: baseNow.addingTimeInterval(45)),
+            "finalized": false,
+        ]
+        let warmupResp = try JSONDecoder().decode(
+            QuestionTimingResponse.self,
+            from: JSONSerialization.data(withJSONObject: warmupRespJSON)
+        )
+        engine.applyServerTiming(warmupResp, now: baseNow)
+        XCTAssertTrue(engine.hasServerLease)
+        let warmupFields = engine.attemptTimingFields(now: baseNow, isOnline: true)
+        XCTAssertEqual(warmupFields["timing_omit"] as? Bool, false)
+        XCTAssertEqual(warmupFields["timing_key"] as? String, serverKey)
+        XCTAssertNil(warmupFields["time_spent_seconds"], "Must never send time_spent_seconds=0 (backend min_value=1)")
+
+        // 3. Healthy live server lease after 25s -> timing_omit=false and time_spent_seconds=22
+        let runningNow = baseNow.addingTimeInterval(25)
+        let runningFields = engine.attemptTimingFields(now: runningNow, isOnline: true)
+        XCTAssertEqual(runningFields["timing_omit"] as? Bool, false)
+        XCTAssertEqual(runningFields["timing_key"] as? String, serverKey)
+        XCTAssertEqual(runningFields["time_spent_seconds"] as? Int, 22)
+
+        // 4. Broken timing chain (lease_until expired after iPad sleep) -> auto-omits while preserving own key
+        let expiredNow = baseNow.addingTimeInterval(90)
+        let expiredFields = engine.attemptTimingFields(now: expiredNow, isOnline: true)
+        XCTAssertEqual(expiredFields["timing_omit"] as? Bool, true)
+        XCTAssertEqual(expiredFields["timing_key"] as? String, serverKey)
+        XCTAssertNil(expiredFields["time_spent_seconds"])
+
+        // 5. Offline submission -> auto-omits with fresh UUID key so outbox replay succeeds
+        let offlineFields = engine.attemptTimingFields(now: runningNow, isOnline: false)
+        XCTAssertEqual(offlineFields["timing_omit"] as? Bool, true)
+        XCTAssertNotEqual(offlineFields["timing_key"] as? String, serverKey)
+        XCTAssertNil(offlineFields["time_spent_seconds"])
+
+        // 6. Conflict state (e.g. another device owns timer) -> auto-omits with fresh UUID key
+        engine.applyConflictState(reason: "owner_mismatch", canReclaim: false)
+        let conflictFields = engine.attemptTimingFields(now: runningNow, isOnline: true)
+        XCTAssertEqual(conflictFields["timing_omit"] as? Bool, true)
+        XCTAssertNotEqual(conflictFields["timing_key"] as? String, serverKey)
+        XCTAssertNotNil(UUID(uuidString: conflictFields["timing_key"] as? String ?? ""))
+        XCTAssertNil(conflictFields["time_spent_seconds"])
+
+        // 7. Finalized after previous submit -> second submit on same question auto-omits with fresh UUID
+        engine.applyServerTiming(warmupResp, now: baseNow)
+        engine.markFinalizedAfterSubmission()
+        let secondSubmitFields = engine.attemptTimingFields(now: runningNow, isOnline: true)
+        XCTAssertEqual(secondSubmitFields["timing_omit"] as? Bool, true)
+        XCTAssertNotEqual(secondSubmitFields["timing_key"] as? String, serverKey)
+        XCTAssertNil(secondSubmitFields["time_spent_seconds"])
+
+        // 8. 409 fallback payload scrubber preserves submission_key & mastery payload, strips timing duration, mints fresh timing_key
+        let subKey = UUID().uuidString
+        let originalPayload: [String: Any] = [
+            "result": "correct",
+            "note": "keep my note",
+            "submission_key": subKey,
+            "timing_protocol": 2,
+            "timing_key": serverKey,
+            "timing_owner": engine.owner,
+            "timing_omit": false,
+            "timing_elapsed_ms": 22_000,
+            "timing_sequence": 3,
+            "time_spent_seconds": 22,
+            "used_hint": false,
+        ]
+        let scrubbed = WallTimerEngine.stripTimingToOmit(from: originalPayload, freshTimingKey: true)
+        XCTAssertEqual(scrubbed["result"] as? String, "correct")
+        XCTAssertEqual(scrubbed["note"] as? String, "keep my note")
+        XCTAssertEqual(scrubbed["submission_key"] as? String, subKey)
+        XCTAssertEqual(scrubbed["used_hint"] as? Bool, false)
+        XCTAssertEqual(scrubbed["timing_protocol"] as? Int, 2)
+        XCTAssertEqual(scrubbed["timing_omit"] as? Bool, true)
+        XCTAssertNotEqual(scrubbed["timing_key"] as? String, serverKey)
+        XCTAssertNotNil(UUID(uuidString: scrubbed["timing_key"] as? String ?? ""))
+        XCTAssertEqual(scrubbed["timing_owner"] as? String, engine.owner)
+        XCTAssertNil(scrubbed["time_spent_seconds"])
+        XCTAssertNil(scrubbed["timing_sequence"])
+        XCTAssertNil(scrubbed["timing_elapsed_ms"])
+    }
 }

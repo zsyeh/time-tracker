@@ -1046,6 +1046,8 @@ public struct PaperExamRunnerView: View {
             jsonBody: [
                 "result": result,
                 "timing_protocol": 2,
+                "timing_key": UUID().uuidString,
+                "timing_owner": UUID().uuidString,
                 "timing_omit": true,
                 "submission_key": submissionKey,
             ],

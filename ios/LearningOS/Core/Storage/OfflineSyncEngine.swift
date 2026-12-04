@@ -108,6 +108,29 @@ public final class OfflineSyncEngine {
                 lastSyncError = "网络已断开，将在恢复后继续同步"
                 break
             } catch APIError.conflict(_, _, let detail) {
+                if item.method.uppercased() == "POST",
+                   item.path.hasSuffix("/attempts/"),
+                   let obj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] {
+                    let fallback = WallTimerEngine.stripTimingToOmit(from: obj, freshTimingKey: true)
+                    if let fallbackData = try? JSONSerialization.data(withJSONObject: fallback) {
+                        do {
+                            _ = try await APIClient.shared.requestRaw(
+                                method: item.method,
+                                path: item.path,
+                                workspace: ws,
+                                body: fallbackData,
+                                idempotencyKey: item.idempotencyKey
+                            )
+                            await SQLiteStore.shared.removeMutation(id: item.id)
+                            continue
+                        } catch APIError.offline {
+                            lastSyncError = "网络已断开，将在恢复后继续同步"
+                            break
+                        } catch {
+                            // Fall through to mark conflict below if fallback also fails
+                        }
+                    }
+                }
                 await SQLiteStore.shared.updateMutationStatus(
                     id: item.id,
                     status: "conflict",
